@@ -1,0 +1,216 @@
+# 03 – Datenmodell
+
+Erster Entwurf. Namen und Felder sind zur Diskussion.
+
+## Dateisystem-Eintrag
+
+```rust
+pub struct Entry {
+    pub rel_path: PathBuf,      // relativ zur Job-Wurzel
+    pub kind: Kind,
+    pub size: u64,
+    pub mtime: Timestamp,       // Sekunden + Nanosekunden
+    pub mode: u32,              // Rechte
+    pub uid: u32,
+    pub gid: u32,
+    pub dev: u64,               // für Dateisystemgrenzen
+    pub ino: u64,               // für Hardlink-Erkennung
+    pub nlink: u64,
+}
+
+pub enum Kind {
+    File,
+    Dir,
+    Symlink { target: PathBuf },
+    Other,                      // FIFO, Socket, Gerätedatei → werden übersprungen
+}
+```
+
+Scan-Ergebnis: `ScanResult { root, entries: Vec<Entry> /* sortiert */, errors: Vec<ScanError> }`.
+
+## Unterschied
+
+```rust
+pub enum DiffKind {
+    OnlySource,                     // neu
+    OnlyTarget,                     // im Ziel überzählig
+    Differs(DiffReasons),           // beide vorhanden, Inhalt/Metadaten unterschiedlich
+    TypeMismatch { src: Kind, dst: Kind },
+    Equal,
+}
+
+bitflags! {
+    pub struct DiffReasons: u8 {
+        const SIZE  = 1 << 0;
+        const MTIME = 1 << 1;
+        const HASH  = 1 << 2;
+        const MODE  = 1 << 3;
+        const OWNER = 1 << 4;
+        const XATTR = 1 << 5;
+        const LINK_TARGET = 1 << 6;
+    }
+}
+```
+
+## Aktion und Plan
+
+```rust
+pub enum Action {
+    CreateDir,
+    CopyNew,
+    Overwrite,          // Inhalt neu kopieren
+    UpdateMeta,         // nur Metadaten anpassen
+    RenameCase,         // nur Schreibweise anpassen (Quelle hat Vorrang), siehe 04
+    DeleteFile,
+    DeleteDir,
+    Skip,
+    Conflict(String),   // erfordert Entscheidung
+}
+
+pub struct PlanItem {
+    pub rel_path: PathBuf,
+    pub diff: DiffKind,
+    pub action: Action,                 // vom Planer berechnet
+    pub user_override: Option<Action>,  // vom Benutzer gesetzt
+    pub bytes: u64,
+}
+
+pub struct Plan {
+    pub job_id: JobId,
+    pub items: Vec<PlanItem>,           // in Ausführungsreihenfolge
+    pub summary: PlanSummary,           // Anzahl + Bytes je Aktion
+    pub space_needed: i64,
+    pub warnings: Vec<SafetyWarning>,
+}
+```
+
+## Ablage der Jobs
+
+**Entschieden:** eine JSON-Datei pro Job, Ordner = Gruppe (angelehnt an die Struktur,
+in der die FreeFileSync-Jobs heute liegen, siehe 09).
+
+```
+~/.config/artsync/
+├── settings.json                 # globale Einstellungen (u. a. Logs, siehe unten)
+├── ui-state.json                 # Fenster, Spalten, Sortierung (siehe 06)
+└── jobs/
+    ├── Daily/                    # Gruppe „Daily“
+    │   ├── home-usb.json
+    │   └── projects-usb.json
+    ├── NAS/                      # Gruppe „NAS“
+    │   ├── photos-usb.json
+    │   └── music-usb.json
+    └── single-job.json           # Job ohne Gruppe
+```
+
+- Gruppenname = Ordnername, Jobname = `name` in der Datei (Dateiname ist nur der Schlüssel).
+- Unterordner sind verschachtelte Gruppen (z. B. `NAS/Fotos/`).
+- Die Reihenfolge in einer Gruppe steht optional in `jobs/<Gruppe>/group.json`
+  (`order`, `run_sequential`, Zeitplan der Gruppe).
+- Jede Job-Datei trägt `format_version`, damit spätere Formatänderungen migriert werden können.
+
+### settings.json (Auszug)
+
+```json
+{
+  "format_version": 1,
+  "logs": {
+    "dir": "~/.local/state/artsync/logs",
+    "keep_successful": false,
+    "keep_days": 90
+  }
+}
+```
+
+## Job (Konfiguration)
+
+```json
+{
+  "format_version": 1,
+  "name": "Home → USB-HDD",
+  "source": "/home/user",
+  "target": "/media/user/usb-backup/home",
+
+  "target_device": { "fs_uuid": "1234-ABCD" },
+
+  "compare": {
+    "method": "size_mtime",
+    "mtime_tolerance_ms": 2000,
+    "ignore_time_shift_hours": [1]
+  },
+
+  "filter": {
+    "syntax": "glob",
+    "include": ["*"],
+    "exclude": ["**/.cache/**", "**/node_modules/**", "**/target/**"],
+    "case_sensitive": false,
+    "delete_excluded_in_target": false
+  },
+
+  "delete": {
+    "mode": "delete",
+    "version_dir": ".artsync-versions",
+    "version_overwritten": false,
+    "keep_days": 30
+  },
+
+  "metadata": {
+    "times": true,
+    "mode": true,
+    "owner": "if_possible",
+    "xattr": false,
+    "acl": false
+  },
+
+  "behaviour": {
+    "symlinks": "copy_link",
+    "one_filesystem": true,
+    "hardlinks": false,
+    "parallel_copies": 2,
+    "fsync": "end_of_run",
+    "on_target_full": "pause"
+  },
+
+  "safety": {
+    "max_delete_percent": 20,
+    "abort_if_source_empty": true
+  },
+
+  "hooks": {
+    "pre": [],
+    "post": ["btrfs subvolume snapshot -r /media/user/usb-backup /media/user/usb-backup/.snap/{date}"]
+  },
+
+  "logs": { "keep_successful": null },
+
+  "enabled": true,
+  "imported_from": null
+}
+```
+
+### Feldbeschreibung (Auswahl)
+
+| Feld | Werte | Bedeutung |
+|---|---|---|
+| `compare.method` | `size_mtime` · `hash` · `size_only` | Vergleichsmethode |
+| `compare.ignore_time_shift_hours` | z. B. `[1]` | mtime-Versatz um genau ±n h ignorieren (Sommerzeit/FAT) |
+| `filter.syntax` | `glob` · `ffs` | Mustersyntax; `ffs` für importierte Jobs (siehe 09) |
+| `filter.delete_excluded_in_target` | `false` (Standard) | ausgeschlossene Dateien im Ziel liegen lassen |
+| `delete.mode` | `delete` (Standard) · `versioned` · `never` | Umgang mit überzähligen Dateien im Ziel; `version_*` und `keep_days` gelten nur bei `versioned` |
+| `logs.keep_successful` | `null` (global) · `true` · `false` | überschreibt die globale Einstellung für diesen Job (05) |
+| `metadata.owner` | `never` · `if_possible` · `always` | `if_possible`: kopieren, wenn erlaubt (root oder `CAP_CHOWN`), sonst still überspringen; `always`: fehlender Owner gilt als Fehler |
+| `behaviour.symlinks` | `copy_link` · `follow` · `skip` | Symlinks als Link kopieren, auflösen oder ignorieren |
+| `behaviour.fsync` | `per_file` · `end_of_run` · `off` | siehe 05 |
+| `behaviour.on_target_full` | `pause` · `abort` | `pause` nur mit GUI wirksam, CLI bricht ab (siehe 05) |
+| `imported_from` | Pfad oder `null` | Quelle bei FFS-Import (siehe 09) |
+
+Für den FFS-Import kommen noch hinzu (siehe 09): `filter.size_min`, `filter.size_max`,
+`filter.time_span`, `behaviour.retry`, `behaviour.retry_delay_s`, `notes`.
+
+Hinweis: JSON kennt keine Kommentare. Wer Job-Dateien von Hand pflegt, findet die
+Erklärung der Felder hier bzw. später in einem JSON-Schema (`artsync schema`), das Editoren
+wie VS Code zur Vervollständigung nutzen können.
+
+## Ergänzungen
+
+<!-- Platz für eigene Punkte -->

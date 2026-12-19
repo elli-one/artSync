@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+
+# IDE
+/.idea/
+/.vscode/
+
+# Real FreeFileSync configs (contain local paths), kept local only
+/tests/fixtures/ffs/

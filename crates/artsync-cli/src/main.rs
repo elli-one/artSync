@@ -1,0 +1,271 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use artsync_config::{FilterOptions, FilterSyntax, Paths, SymlinkMode, load_job, load_tree};
+use artsync_core::scan::{ScanControl, scan_with_control};
+use artsync_core::{Filter, ScanOptions, ScanStats};
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Parser)]
+#[command(name = "artsync", version, about = "Mirror backup tool for Linux")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Scan a directory and print statistics (benchmark).
+    Scan(ScanArgs),
+    /// List configured jobs.
+    Jobs {
+        /// Job directory (default: ~/.config/artsync/jobs).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Check a job file for errors.
+    Check {
+        /// Path to a job file (.json).
+        file: PathBuf,
+    },
+}
+
+#[derive(clap::Args)]
+struct ScanArgs {
+    /// Directory to scan.
+    path: Option<PathBuf>,
+    /// Use source and filters of this job file instead of PATH.
+    #[arg(long, conflicts_with_all = ["include", "exclude", "syntax"])]
+    job: Option<PathBuf>,
+    /// Include pattern (repeatable). Default: everything.
+    #[arg(long)]
+    include: Vec<String>,
+    /// Exclude pattern (repeatable).
+    #[arg(long)]
+    exclude: Vec<String>,
+    /// Pattern syntax.
+    #[arg(long, value_enum, default_value_t = Syntax::Glob)]
+    syntax: Syntax,
+    /// Match patterns case-sensitively.
+    #[arg(long)]
+    case_sensitive: bool,
+    /// Number of threads (default: number of CPUs).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Descend into other filesystems (mount points).
+    #[arg(long)]
+    cross_fs: bool,
+    /// How to treat symlinks.
+    #[arg(long, value_enum, default_value_t = Links::CopyLink)]
+    symlinks: Links,
+    /// Print every entry.
+    #[arg(long)]
+    list: bool,
+    /// Print statistics as JSON.
+    #[arg(long)]
+    json: bool,
+    /// Show the first N errors.
+    #[arg(long, default_value_t = 10)]
+    show_errors: usize,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Syntax {
+    Glob,
+    Ffs,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Links {
+    CopyLink,
+    Follow,
+    Skip,
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    match cli.command {
+        Command::Scan(a) => cmd_scan(a),
+        Command::Jobs { dir } => cmd_jobs(dir),
+        Command::Check { file } => {
+            let job = load_job(&file)?;
+            println!(
+                "ok: {} ({} → {})",
+                job.name,
+                job.source.display(),
+                job.target.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn cmd_jobs(dir: Option<PathBuf>) -> Result<ExitCode> {
+    let dir = match dir {
+        Some(d) => d,
+        None => Paths::from_env().context("HOME is not set")?.jobs_dir(),
+    };
+    let tree = load_tree(&dir);
+    if tree.jobs.is_empty() && tree.errors.is_empty() {
+        println!("no jobs in {}", dir.display());
+    }
+    for e in &tree.jobs {
+        let state = if e.job.enabled { "" } else { "  [disabled]" };
+        println!(
+            "{:<40} {} → {}{state}",
+            e.id(),
+            e.job.source.display(),
+            e.job.target.display()
+        );
+    }
+    for err in &tree.errors {
+        eprintln!("error: {err}");
+    }
+    Ok(if tree.errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn cmd_scan(a: ScanArgs) -> Result<ExitCode> {
+    let (root, filter_opts, mut opts) = if let Some(job_file) = &a.job {
+        let job = load_job(job_file)?;
+        let opts = ScanOptions {
+            one_filesystem: job.behaviour.one_filesystem,
+            symlinks: job.behaviour.symlinks,
+            threads: None,
+        };
+        (job.source, job.filter, opts)
+    } else {
+        let Some(path) = a.path.clone() else {
+            bail!("either PATH or --job is required");
+        };
+        let filter = FilterOptions {
+            syntax: match a.syntax {
+                Syntax::Glob => FilterSyntax::Glob,
+                Syntax::Ffs => FilterSyntax::Ffs,
+            },
+            include: if a.include.is_empty() {
+                vec!["*".into()]
+            } else {
+                a.include.clone()
+            },
+            exclude: a.exclude.clone(),
+            case_sensitive: a.case_sensitive,
+            ..FilterOptions::default()
+        };
+        let opts = ScanOptions {
+            one_filesystem: !a.cross_fs,
+            symlinks: match a.symlinks {
+                Links::CopyLink => SymlinkMode::CopyLink,
+                Links::Follow => SymlinkMode::Follow,
+                Links::Skip => SymlinkMode::Skip,
+            },
+            threads: None,
+        };
+        (path, filter, opts)
+    };
+    opts.threads = a.threads;
+    let filter = Filter::new(&filter_opts)?;
+
+    // Show progress on stderr while scanning.
+    let control = Arc::new(ScanControl::default());
+    let show_progress = !a.json && !a.list && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let ticker = show_progress.then(|| {
+        let c = Arc::clone(&control);
+        std::thread::spawn(move || {
+            let mut last = 0;
+            while !c.cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                let n = c.entries_seen.load(Ordering::Relaxed);
+                if n != last {
+                    eprint!("\r  {n} entries …");
+                    last = n;
+                }
+            }
+            eprint!("\r\x1b[K");
+        })
+    });
+
+    let result = scan_with_control(&root, &filter, &opts, &control);
+    control.cancel.store(true, Ordering::Relaxed);
+    if let Some(t) = ticker {
+        let _ = t.join();
+    }
+    let result = result?;
+
+    if a.list {
+        for e in &result.entries {
+            println!("{}", e.rel_path.display());
+        }
+    }
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&result.stats)?);
+    } else {
+        print_stats(&root, &result.stats);
+    }
+    for err in result.errors.iter().take(a.show_errors) {
+        eprintln!("error: {err}");
+    }
+    if result.errors.len() > a.show_errors {
+        eprintln!("… {} more errors", result.errors.len() - a.show_errors);
+    }
+    Ok(if result.errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn print_stats(root: &std::path::Path, s: &ScanStats) {
+    let secs = s.duration.as_secs_f64().max(1e-9);
+    println!("{}", root.display());
+    println!("  files      {:>12}", s.files);
+    println!("  dirs       {:>12}", s.dirs);
+    println!("  symlinks   {:>12}", s.symlinks);
+    if s.others > 0 {
+        println!("  special    {:>12}", s.others);
+    }
+    println!("  size       {:>12}", human_bytes(s.bytes));
+    println!("  excluded   {:>12}", s.excluded);
+    if s.other_fs_skipped > 0 {
+        println!("  other fs   {:>12}  (not entered)", s.other_fs_skipped);
+    }
+    if s.errors > 0 {
+        println!("  errors     {:>12}", s.errors);
+    }
+    println!(
+        "  time       {:>12}  ({:.0} entries/s)",
+        format!("{:.3} s", s.duration.as_secs_f64()),
+        s.entries() as f64 / secs
+    );
+}
+
+fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.2} {}", UNITS[i])
+    }
+}

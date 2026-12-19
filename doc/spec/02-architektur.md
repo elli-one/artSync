@@ -1,0 +1,145 @@
+# 02 – Architektur
+
+## Grundsatz
+
+Die gesamte Logik liegt in `artsync-core`. GUI, CLI und Daemon sind dünne Schichten, die
+nur die Core-API benutzen. Jede Stufe der Pipeline erzeugt Daten, die man anzeigen,
+serialisieren und testen kann.
+
+## Sprachkonvention
+
+Code, Kommentare (auch Doc-Kommentare), Bezeichner, Commit-Meldungen, Fehlermeldungen
+und die Oberfläche sind **englisch**, weil das Projekt öffentlich werden soll. Die
+Spezifikation in `doc/spec/` ist vorerst deutsch.
+
+## Pipeline
+
+```
+ Job (Config)
+    │
+    ▼
+ ┌────────┐   ┌───────────┐   ┌────────┐   ┌──────────────┐   ┌────────────┐   ┌─────┐
+ │  Scan  │──▶│ Vergleich │──▶│  Plan  │──▶│ Vorschau +   │──▶│ Ausführung │──▶│ Log │
+ │ Q + Z  │   │  (Diff)   │   │        │   │ Overrides    │   │            │   │     │
+ └────────┘   └───────────┘   └────────┘   └──────────────┘   └────────────┘   └─────┘
+```
+
+- **Scan:** liefert für Quelle und Ziel je einen sortierten Baum aus `Entry`.
+- **Vergleich:** Merge-Join der beiden Bäume → `Vec<DiffItem>`.
+- **Plan:** übersetzt Diffs in geordnete `PlanItem`s (Aktionen), berechnet Summen und Platzbedarf.
+- **Vorschau/Overrides:** Benutzer sieht den Plan, kann einzelne Aktionen ändern.
+- **Ausführung:** arbeitet den Plan ab, meldet Fortschritt, ist abbrechbar und pausierbar.
+- **Log:** strukturiertes Protokoll jedes Laufs.
+
+## Cargo-Workspace
+
+```
+artsync/
+├── Cargo.toml              # [workspace]
+├── crates/
+│   ├── artsync-core/       # Scan, Diff, Plan, Executor, Safety
+│   ├── artsync-config/     # Job-/Gruppen-Definitionen (JSON, serde), UI-State
+│   ├── artsync-import-ffs/ # Import von FreeFileSync-XML (.ffs_batch/.ffs_gui), siehe 09
+│   ├── artsync-cli/        # Binary `artsync`
+│   ├── artsync-gui/        # Binary `artsync-gui` (egui)
+│   └── artsync-daemon/     # später: Queue, Zeitpläne, IPC
+├── doc/spec/               # diese Dokumente
+└── tests/                  # Integrationstests mit temporären Verzeichnisbäumen
+```
+
+## CLI (früh verfügbar)
+
+```
+artsync scan       <pfad>                 # Statistik, Benchmark
+artsync plan       <job> [--json]         # Dry-Run: zeigt Aktionen
+artsync run        <job> [--yes]          # führt aus
+artsync jobs                              # listet konfigurierte Jobs und Gruppen
+artsync log        <job> [--last]         # Historie
+artsync import-ffs <ordner> [--dry-run]   # FreeFileSync-Jobs übernehmen (09)
+```
+
+`<job>` ist entweder ein Jobname (`Gruppe/Job`) oder ein Pfad zu einer Job-Datei.
+
+## Threading / Nebenläufigkeit
+
+**Entschieden:** Core mit Threads + rayon + Channels, kein tokio im Core.
+
+- **Scan:** parallel; Quelle und Ziel gleichzeitig.
+- **Ausführung:** ein Worker-Pool pro Job; Anzahl paralleler Kopien konfigurierbar
+  (HDD: 1–2, SSD/NVMe: mehr).
+- **Mehrere Jobs:** Job-Queue mit Limit pro physischem Ziel-Datenträger
+  (zwei Jobs auf dieselbe HDD konkurrieren sonst um die Kopfbewegungen).
+- **Kommunikation:** Fortschritt und Ereignisse über `crossbeam-channel`,
+  Abbruch und Pause über einen gemeinsamen Steuer-Zustand (Cancel-/Pause-Token).
+- **io_uring:** wird getestet (Benchmark-Phase), hinter einer Abstraktion, damit der
+  normale Pfad (`copy_file_range` bzw. read/write) unverändert bleibt.
+
+## Walker
+
+### Bewertung walkrs (immich-app/walkrs)
+
+Quellcode angesehen (Stand 2026-12-19):
+
+- Komplett in **Rust** geschrieben, **MIT-Lizenz** (`LICENSE`). Ausgeliefert wird es als
+  Node.js-Paket: Die öffentlichen Funktionen sind über `napi` für JavaScript exportiert,
+  und das Crate ist nicht auf crates.io (`publish = false`). Als normale Cargo-Abhängigkeit
+  ginge es nur per Git und zieht dann `napi` und `tokio` mit. Sinnvoller ist es, die Teile
+  zu übernehmen (MIT erlaubt das, mit Copyright-Hinweis).
+- Baut auf dem `ignore`-Crate aus ripgrep auf (`WalkBuilder::build_parallel`).
+- Interessant ist `walk_ordered.rs`: ein eigener paralleler Walker, der **sortiert**
+  ausgibt, mit Read-Ahead-Fenster pro Thread. Genau das braucht der Merge-Join.
+- Exclusion-Patterns mit eigenem Matcher, **case-insensitive**. Das passt gut zu den
+  FreeFileSync-Filtern, die ebenfalls case-insensitive sind (siehe 09).
+- Liefert nur Pfade (und mtime für Dateien), keine vollständigen stat-Daten
+  (Größe, mode, uid/gid, dev/ino).
+- Gemessen: 11 Mio. Dateien über NFS in < 30 s mit 32 Threads (laut README).
+- Weitere Ideen in `walk_ordered.rs`, die sich lohnen:
+  - sehr große Verzeichnisse werden in Stücke (512 Einträge) geteilt und parallel bearbeitet,
+  - Verzeichnisse werden ohne Folgen von Symlinks geöffnet (`O_NOFOLLOW`), sicher gegen
+    Austausch während des Scans,
+  - gestreamte, sortierte Ausgabe mit begrenztem Read-Ahead-Fenster statt Gesamtliste
+    im Speicher (interessant für den Fast Mode und sehr große Bäume).
+
+### Entscheidung
+
+walkrs nicht als Abhängigkeit nutzen, sondern als **Vorlage**:
+
+- Eigener Walker in `artsync-core`, aufgebaut auf `ignore` (MIT/Unlicense) oder direkt auf
+  `rustix` (`getdents64` + `statx`).
+- Den Ansatz von `walk_ordered.rs` übernehmen (paralleles Lesen, sortierte Ausgabe,
+  Read-Ahead), erweitert um vollständige `statx`-Daten und `st_dev`-Prüfung.
+- Übernommener Code wird mit Herkunft und Copyright-Hinweis (Immich, MIT) gekennzeichnet.
+- Benchmark in Phase 1: eigener Walker gegen `jwalk`, `ignore` und FreeFileSync.
+
+## IPC GUI ↔ Daemon
+
+**Entschieden:** kein D-Bus. Unix-Socket mit JSON.
+
+Vorschlag: HTTP/REST über den Unix-Socket (`$XDG_RUNTIME_DIR/artsync.sock`), z. B. mit
+`axum` + `hyperlocal`. Fortschritt als Server-Sent Events oder WebSocket.
+Vorteile: mit `curl --unix-socket` testbar, klar dokumentierbare API, später bei Bedarf
+auch über TCP erreichbar. Siehe 08, Frage 6.
+
+## Kandidaten für Crates
+
+| Zweck | Crate |
+|---|---|
+| Verzeichnis-Walk | eigener Walker auf `ignore` oder `rustix`; Vorlage walkrs |
+| Filter | `globset` oder eigener Matcher (case-insensitive, FFS-kompatibel) |
+| Zeitstempel | `filetime` |
+| xattrs | `xattr` |
+| Low-level FS (copy_file_range, FICLONE, statx) | `rustix`, `nix` |
+| io_uring (Test) | `io-uring` |
+| Hash | `blake3` |
+| Config | `serde`, `serde_json` |
+| FFS-Import | `quick-xml` (mit serde) |
+| Zustand-DB (Fast Mode) | `redb` oder `rusqlite` |
+| Logging | `tracing`, `tracing-subscriber` |
+| Fehler | `thiserror` (core), `anyhow` (bins) |
+| Tests | `tempfile`, `proptest`, `assert_fs` |
+| IPC (später) | `axum` + `hyperlocal` (HTTP über Unix-Socket) |
+| Benachrichtigung | `notify-rust` |
+
+## Ergänzungen
+
+<!-- Platz für eigene Punkte -->

@@ -1,0 +1,22 @@
+[package]
+name = "artsync-cli"
+description = "Command line interface for artsync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "artsync"
+path = "src/main.rs"
+
+[dependencies]
+artsync-config.workspace = true
+artsync-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "artsync-core"
+description = "Scan, compare, plan and execute for artsync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+artsync-config.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+rayon.workspace = true
+globset.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,61 @@
+{
+  "format_version": 1,
+  "name": "Disk-games",
+  "source": "/home/user/data/games/library",
+  "target": "/mnt/disk2/mirror/games/library",
+  "target_device": null,
+  "compare": {
+    "method": "size_mtime",
+    "mtime_tolerance_ms": 2000,
+    "ignore_time_shift_hours": []
+  },
+  "filter": {
+    "syntax": "ffs",
+    "include": [
+      "*"
+    ],
+    "exclude": [
+      "*/.Trash-*/",
+      "*/.recycle/"
+    ],
+    "case_sensitive": false,
+    "delete_excluded_in_target": false
+  },
+  "delete": {
+    "mode": "delete",
+    "version_dir": ".artsync-versions",
+    "version_overwritten": false,
+    "keep_days": 30
+  },
+  "metadata": {
+    "times": true,
+    "mode": true,
+    "owner": "if_possible",
+    "xattr": false,
+    "acl": false
+  },
+  "behaviour": {
+    "symlinks": "skip",
+    "one_filesystem": true,
+    "hardlinks": false,
+    "parallel_copies": 2,
+    "fsync": "end_of_run",
+    "on_target_full": "pause",
+    "retry": 0,
+    "retry_delay_s": 5
+  },
+  "safety": {
+    "max_delete_percent": 20,
+    "abort_if_source_empty": true
+  },
+  "hooks": {
+    "pre": [],
+    "post": []
+  },
+  "notes": "",
+  "logs": {
+    "keep_successful": null
+  },
+  "enabled": true,
+  "imported_from": "ffs-sample/Disk-Backup/Disk-games.ffs_gui"
+}
