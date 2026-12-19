@@ -205,7 +205,7 @@ Systemseitig (ohne artsync, ab Kernel 6.2) lässt sich der Dirty-Speicher pro Ge
 `/sys/class/bdi/<maj:min>/strict_limit = 1` und `max_bytes` (z. B. 256 MiB), dauerhaft per
 udev-Regel. Ein Hinweis darauf gehört in die Doku.
 
-## Fast Mode (später)
+## Fast Mode (Phase 3b, direkt nach der Ausführung)
 
 Wie „Fast Backup“ bei SyncBack: Zustand des Ziels nach jedem Lauf in einer DB speichern.
 Beim nächsten Lauf wird nur die Quelle gescannt und gegen die DB verglichen. Das ist

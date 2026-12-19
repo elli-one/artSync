@@ -124,7 +124,8 @@ Format: Frage · Optionen · **Entscheidung** · Umsetzung
     Kontrollscan.
     Vorschlag: direkt nach Phase 3 (Ausführung) umsetzen, statt in Phase 7, weil die
     Zustandsdatei erst nach einem echten Lauf sinnvoll geschrieben werden kann.
-    **Entscheidung:**
+    **Entscheidung:** wie Vorschlag. Umsetzung: neue Phase 3b in 07.
+    lt Vorschlag
 
 21. **Langsame Ziele: Standardwert für `behaviour.slow_target`?** Vorschlag: `off` für neue
     Jobs, bis `auto` zuverlässig ist; für Jobs auf die SMR-Platte von Hand `smr`.

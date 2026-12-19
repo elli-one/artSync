@@ -84,6 +84,17 @@ Ergebnis:
 
 **Meilenstein:** `artsync run <job>` wird für echte Backups eingesetzt.
 
+## Phase 3b – Fast Mode (vorgezogen, Entscheidung 08/20)
+
+- [ ] Zustand des Ziels nach jedem erfolgreichen Lauf speichern (`redb` oder SQLite,
+      pro Job unter `~/.local/state/artsync/state/`)
+- [ ] Lauf im Fast Mode: nur Quelle scannen, gegen gespeicherten Zustand vergleichen
+- [ ] Zustand verwerfen bei abgebrochenem/fehlgeschlagenem Lauf oder anderem Ziel-Datenträger (UUID)
+- [ ] Regelmäßiger voller Kontrollscan (jeder n-te Lauf, einstellbar); Abweichungen im Log
+- [ ] Messung: NAS-Ziel und SMR-Platte mit/ohne Fast Mode
+
+**Meilenstein:** Wiederholte Läufe auf NAS- und USB-Ziele lesen das Ziel nicht mehr komplett.
+
 ## Phase 4 – Jobs, Logs, Hooks, FFS-Import
 
 - [ ] Mehrere Jobs, Gruppen (Ordnerstruktur)
@@ -113,7 +124,6 @@ Ergebnis:
 
 ## Phase 7 – Extras
 
-- [ ] Fast Mode (Zustands-DB)
 - [ ] Hash-Verifikation
 - [ ] Vergleich per Hash
 - [ ] SFTP-/SMB-Ziele direkt
