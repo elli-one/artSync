@@ -13,6 +13,7 @@ serde.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
 globset.workspace = true
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile.workspace = true

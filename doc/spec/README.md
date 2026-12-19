@@ -60,3 +60,9 @@ Phase 0 fertig, Phase 1 (Scanner) in erster Version. Siehe Projekt-README im Wur
 - Workspace mit `artsync-config`, `artsync-core`, `artsync-cli`
 - Phase 0 abgehakt, Phase 1 weitgehend (07)
 - Sortierung komponentenweise und Include-Semantik festgehalten (04)
+
+### Runde 5 (2026-12-19) – Messungen und langsame Ziele
+
+- Scan-Messungen auf NAS (SMB) in 07; Grenze liegt beim Server, nicht im Scanner
+- Fast Mode vorziehen? (08, Frage 20)
+- Neu: Langsame Ziele (SMR/USB) – begrenzte Dirty-Daten, Schreiben in Schüben (05, 07, 08 Frage 21)

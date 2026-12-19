@@ -153,6 +153,58 @@ Entschieden in 08/19, angelehnt an SyncBack.
 - Jeder übersprungene Eintrag mit Pfad, geplanter Aktion, errno und Klartext;
   in der GUI filterbar („nur Fehler“)
 
+## Langsame Ziele (SMR-Platten, USB)
+
+Hintergrund: Bei Backups auf USB-HDDs ist das **Schreiben** der Engpass, nicht der Scan.
+Besonders SMR-Platten (z. B. WD50NDZW) schreiben zuerst in einen kleinen CMR-Puffer und
+sortieren später in die überlappenden SMR-Spuren um. Ist der Puffer voll, bricht der
+Durchsatz auf wenige MB/s ein. Der Page-Cache verschleiert das: Das Programm schreibt mit
+RAM-Geschwindigkeit, danach staut sich ein großer Berg ungeschriebener Daten, und das
+ganze System hängt beim Writeback. Drosseln von außen (z. B. SIGSTOP/SIGCONT bei rsync)
+hilft deshalb nicht.
+
+Maßnahmen im Executor:
+
+1. **Dirty-Daten begrenzen:** nach jedem Block (Standard 16 MiB, einstellbar)
+   `sync_file_range(SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER)`. Es liegt nie mehr
+   als ein kleiner Rest im RAM; die gemessene Rate ist die echte Plattenrate.
+   Ersetzt bei diesem Modus das `fsync` pro Datei.
+2. **Einbruch erkennen, in Schüben schreiben:** Schreiblatenz pro Block messen (gleitender
+   Mittelwert). Steigt sie deutlich über den Ausgangswert, ist der Puffer voll: Pause
+   (Standard 30 s, einstellbar), dann mit voller Rate weiter. Pausen und Rate werden geloggt.
+3. **Sequenziell schreiben:** `parallel_copies = 1` für solche Ziele.
+4. **Reihenfolge:** neue Dateien vor überschriebenen (Überschreiben ist für SMR am teuersten);
+   innerhalb dessen in Plan-Reihenfolge, damit Verzeichnisse zusammenhängend geschrieben werden.
+5. **Ziel nicht unnötig lesen:** Mit Fast Mode entfällt der Ziel-Scan, während die Platte
+   noch umsortiert (zweiter Grund für 08, Frage 20).
+6. **Ehrliche Anzeige:** echte Plattenrate statt RAM-Rate; Pausen als *Target busy, waiting*
+   in der GUI und im Log.
+
+Konfiguration (Job, `behaviour.slow_target`):
+
+| Wert | Verhalten |
+|---|---|
+| `off` | normales Schreiben (Page-Cache, `fsync` gemäß `behaviour.fsync`) |
+| `bounded` | Dirty-Daten begrenzen (1), sequenziell (3) |
+| `smr` | wie `bounded`, zusätzlich Einbruch-Erkennung mit Pausen (2) und Reihenfolge (4) |
+| `auto` | später: Erkennung aus Gerät und Verhalten (siehe unten) |
+
+Erkennung für `auto` (Entscheidung 08/21):
+- **Gerät:** Über `/sys/dev/block/<maj:min>` bzw. udev (`ID_BUS=usb`, `ID_MODEL`) feststellen,
+  ob das Ziel auf einer USB-Platte liegt und welches Modell es ist. Rotierend erkennt man an
+  `queue/rotational = 1`.
+- **Bekannte SMR-Modelle:** mitgelieferte Liste (Datei, erweiterbar), z. B.
+  `WDC WD50NDZW-11BCSS1`. Treffer → `smr`, mit Hinweis in der GUI.
+- **USB, rotierend, nicht in der Liste** → `bounded`.
+- **Verhalten:** Erkennt der Executor bei `bounded` einen typischen SMR-Einbruch
+  (Latenz steigt nach einigen GiB stark und bleibt hoch), schaltet er für den Rest des
+  Laufs auf `smr` und schlägt vor, den Job dauerhaft auf `smr` zu stellen.
+- Ergebnis der Erkennung steht im Log, damit nachvollziehbar ist, warum ein Lauf gedrosselt war.
+
+Systemseitig (ohne artsync, ab Kernel 6.2) lässt sich der Dirty-Speicher pro Gerät begrenzen:
+`/sys/class/bdi/<maj:min>/strict_limit = 1` und `max_bytes` (z. B. 256 MiB), dauerhaft per
+udev-Regel. Ein Hinweis darauf gehört in die Doku.
+
 ## Fast Mode (später)
 
 Wie „Fast Backup“ bei SyncBack: Zustand des Ziels nach jedem Lauf in einer DB speichern.

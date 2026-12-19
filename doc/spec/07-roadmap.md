@@ -25,6 +25,31 @@ Jede Phase endet mit einem benutzbaren, getesteten Stand.
 
 **Meilenstein:** Scan ist mindestens so schnell wie FreeFileSync.
 
+### Messungen (2026-12-19)
+
+| Ziel | Einträge | Lauf | Zeit | Einträge/s |
+|---|---|---|---|---|
+| lokal, generierter Baum (Entwicklungsumgebung, 2 Kerne) | 201 040 | warm | 0,18 s | ~1 100 000 |
+| NAS 1 (SMB) | ~55 000 | kalt | 32 s | ~1 700 |
+| NAS 1 (SMB) | ~55 000 | warm | 3,3 s | ~16 600 |
+| NAS 2 (SMB 3.0, `cache=strict`) | 107 931 | kalt | 36,9 s | ~2 900 |
+| NAS 2 | 107 931 | warm, 32 Threads | 13,0 s | ~8 300 |
+| NAS 2 | 107 931 | warm, 128 Threads | 17,9 s | ~6 000 |
+| NAS 2 | 107 931 | warm, 1 Thread | 15,0 s | ~7 200 |
+| NAS 2 | 107 931 | warm, `--cached-stat` | 13,0 s | ~8 300 |
+| NAS 2, `find -printf '%s\n'` (1 Thread) | 107 932 | warm | 14,9 s | ~7 200 |
+
+Ergebnis:
+- Auf NAS 2 sind artsync und `find` gleich schnell. Mehr Threads helfen kaum, zu viele
+  bremsen sogar. Das NAS bearbeitet die Anfragen einer SMB-Verbindung weitgehend
+  nacheinander; die Grenze liegt beim Server, nicht im Scanner.
+- `--cached-stat` (`AT_STATX_DONT_SYNC`) bringt hier nichts: Die Einzelabfragen kommen
+  ohnehin aus dem Cache. Teuer sind die Rundreisen pro Verzeichnis (öffnen, auflisten,
+  schließen), etwa 1,5 ms je Verzeichnis. Die Option bleibt für andere Mounts (NFS) erhalten.
+- Kalte Läufe sind 3–10× langsamer als warme (Cache auf NAS-Seite).
+- Folge: Für NAS-Ziele hilft pro Lauf nur, weniger zu fragen → Fast Mode (siehe 08, Frage 20).
+- Offen: Vergleich mit der Vergleichsphase von FreeFileSync auf demselben Ordner.
+
 ## Phase 2 – Vergleich und Plan (Dry-Run)
 
 - [ ] Merge-Join, DiffKind/DiffReasons
@@ -47,6 +72,13 @@ Jede Phase endet mit einem benutzbaren, getesteten Stand.
 - [ ] Platzmangel (`ENOSPC`): Pause bzw. sauberer Abbruch in der CLI
 - [ ] Fehler überspringen, Lauf-Status `success`/`warnings`/`failed`/`aborted`, Exit-Codes
 - [ ] fsync-Modi (`per_file`, `end_of_run`, `off`)
+- [ ] Langsame Ziele (05, „Langsame Ziele“), `behaviour.slow_target`:
+  - [ ] `bounded`: Dirty-Daten per `sync_file_range` je Block begrenzen, sequenziell schreiben
+  - [ ] Messung der echten Schreibrate und Latenz pro Block, Anzeige und Log
+  - [ ] `smr`: Einbruch-Erkennung (Latenz über Ausgangswert) mit Pausen, Reihenfolge neue vor überschriebenen Dateien
+  - [ ] Test auf der SMR-Platte (WD50NDZW): Vergleich `off` / `bounded` / `smr` gegen rsync bzw. FreeFileSync
+  - [ ] `auto`: USB/rotierend über sysfs/udev erkennen, Liste bekannter SMR-Modelle
+        (erster Eintrag `WDC WD50NDZW-11BCSS1`), Umschalten auf `smr` bei erkanntem Einbruch
 - [ ] Property-Tests: zufällige Bäume → nach Lauf Ziel == Quelle
 - [ ] Tests: Abbruch mitten im Lauf, Toleranzfälle, Typwechsel
 

@@ -62,6 +62,9 @@ struct ScanArgs {
     /// How to treat symlinks.
     #[arg(long, value_enum, default_value_t = Links::CopyLink)]
     symlinks: Links,
+    /// Use attributes cached by the kernel (AT_STATX_DONT_SYNC); much faster on SMB/NFS.
+    #[arg(long)]
+    cached_stat: bool,
     /// Print every entry.
     #[arg(long)]
     list: bool,
@@ -147,7 +150,7 @@ fn cmd_scan(a: ScanArgs) -> Result<ExitCode> {
         let opts = ScanOptions {
             one_filesystem: job.behaviour.one_filesystem,
             symlinks: job.behaviour.symlinks,
-            threads: None,
+            ..ScanOptions::default()
         };
         (job.source, job.filter, opts)
     } else {
@@ -175,11 +178,12 @@ fn cmd_scan(a: ScanArgs) -> Result<ExitCode> {
                 Links::Follow => SymlinkMode::Follow,
                 Links::Skip => SymlinkMode::Skip,
             },
-            threads: None,
+            ..ScanOptions::default()
         };
         (path, filter, opts)
     };
     opts.threads = a.threads;
+    opts.cached_metadata = a.cached_stat;
     let filter = Filter::new(&filter_opts)?;
 
     // Show progress on stderr while scanning.

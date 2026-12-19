@@ -3,22 +3,28 @@
 //! The output is sorted by `rel_path` in the ordering of [`Path`], i.e. component-wise
 //! (`a`, `a/b`, `a-b`). The merge join that follows must use the same ordering.
 //!
-//! Approach: each directory is read, its entries are sorted by name (bytes) and
-//! examined in parallel with `lstat`. Subdirectories are processed recursively and in
-//! parallel (rayon work stealing); the partial results are then concatenated in sorted
-//! order. This yields sorted output without sorting the complete list afterwards.
+//! Approach: each directory is opened (`openat` relative to its parent, `O_NOFOLLOW`),
+//! its entries are read and sorted by name (bytes) and examined in parallel with
+//! `statx` relative to the directory handle. Subdirectories are processed recursively
+//! and in parallel (rayon work stealing); the partial results are then concatenated in
+//! sorted order. This yields sorted output without sorting the complete list afterwards.
+//!
+//! Working relative to directory handles avoids resolving the full path for every
+//! entry, which matters on deep trees and on network filesystems. With
+//! [`ScanOptions::cached_metadata`] the attributes that SMB/NFS already delivered with
+//! the directory listing are used instead of asking the server again for every entry.
 
-use std::ffi::OsString;
-use std::fs;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use artsync_config::SymlinkMode;
 use rayon::prelude::*;
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Statx, StatxFlags};
 use serde::Serialize;
 
 use crate::entry::{Entry, Kind};
@@ -31,6 +37,10 @@ pub struct ScanOptions {
     pub symlinks: SymlinkMode,
     /// Number of threads; `None` = rayon default (number of CPUs).
     pub threads: Option<usize>,
+    /// Use attributes cached by the kernel instead of revalidating them with the
+    /// server (`AT_STATX_DONT_SYNC`). Much faster on SMB/NFS; values may be a few
+    /// seconds old. No effect on local filesystems.
+    pub cached_metadata: bool,
 }
 
 impl Default for ScanOptions {
@@ -39,6 +49,7 @@ impl Default for ScanOptions {
             one_filesystem: true,
             symlinks: SymlinkMode::CopyLink,
             threads: None,
+            cached_metadata: false,
         }
     }
 }
@@ -59,6 +70,15 @@ pub enum ScanError {
     ThreadPool(String),
     #[error("scan cancelled")]
     Cancelled,
+}
+
+impl ScanError {
+    fn io(path: PathBuf, err: impl Into<io::Error>) -> Self {
+        Self::Io {
+            path,
+            source: err.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -105,13 +125,30 @@ pub struct ScanControl {
 }
 
 struct Ctx<'a> {
+    root: &'a Path,
     root_dev: u64,
     filter: &'a Filter,
     opts: &'a ScanOptions,
     control: &'a ScanControl,
+    stat_flags: AtFlags,
     excluded: AtomicU64,
     other_fs: AtomicU64,
 }
+
+impl Ctx<'_> {
+    fn abs(&self, rel: &Path) -> PathBuf {
+        self.root.join(rel)
+    }
+}
+
+const STATX_MASK: StatxFlags = StatxFlags::TYPE
+    .union(StatxFlags::MODE)
+    .union(StatxFlags::NLINK)
+    .union(StatxFlags::UID)
+    .union(StatxFlags::GID)
+    .union(StatxFlags::MTIME)
+    .union(StatxFlags::INO)
+    .union(StatxFlags::SIZE);
 
 /// Scans `root` completely. Errors on individual entries end up in `ScanResult::errors`.
 pub fn scan(root: &Path, filter: &Filter, opts: &ScanOptions) -> Result<ScanResult, ScanError> {
@@ -125,23 +162,32 @@ pub fn scan_with_control(
     control: &ScanControl,
 ) -> Result<ScanResult, ScanError> {
     let started = Instant::now();
-    let md = fs::metadata(root).map_err(|source| ScanError::Io {
-        path: root.to_owned(),
-        source,
-    })?;
-    if !md.is_dir() {
+    raise_fd_limit();
+
+    // The root itself may be reached through a symlink.
+    let st = rustix::fs::statx(CWD, root, AtFlags::empty(), STATX_MASK)
+        .map_err(|e| ScanError::io(root.to_owned(), e))?;
+    if FileType::from_raw_mode(st.stx_mode.into()) != FileType::Directory {
         return Err(ScanError::RootNotDir(root.to_owned()));
     }
+    let root_fd = open_dir(CWD, root, true).map_err(|e| ScanError::io(root.to_owned(), e))?;
+
+    let mut stat_flags = AtFlags::SYMLINK_NOFOLLOW;
+    if opts.cached_metadata {
+        stat_flags |= AtFlags::STATX_DONT_SYNC;
+    }
     let ctx = Ctx {
-        root_dev: md.dev(),
+        root,
+        root_dev: dev_of(&st),
         filter,
         opts,
         control,
+        stat_flags,
         excluded: AtomicU64::new(0),
         other_fs: AtomicU64::new(0),
     };
-    let ancestors = vec![(md.dev(), md.ino())];
-    let run = || scan_dir(&ctx, root.to_owned(), PathBuf::new(), &ancestors);
+    let ancestors = vec![(dev_of(&st), st.stx_ino)];
+    let run = || scan_dir(&ctx, root_fd, PathBuf::new(), &ancestors);
     let (entries, errors) = match opts.threads {
         Some(n) => rayon::ThreadPoolBuilder::new()
             .num_threads(n.max(1))
@@ -180,10 +226,12 @@ pub fn scan_with_control(
     })
 }
 
-/// Returns all entries below `abs` (excluding `abs` itself), sorted.
+/// Returns all entries below the directory `fd` (excluding the directory itself), sorted.
+/// `fd` stays open while the subtree is processed, because children are opened relative
+/// to it.
 fn scan_dir(
     ctx: &Ctx<'_>,
-    abs: PathBuf,
+    fd: OwnedFd,
     rel: PathBuf,
     ancestors: &[(u64, u64)],
 ) -> (Vec<Entry>, Vec<ScanError>) {
@@ -191,29 +239,34 @@ fn scan_dir(
         return (Vec::new(), Vec::new());
     }
     let mut errors = Vec::new();
-    let mut names: Vec<OsString> = match fs::read_dir(&abs) {
-        Ok(rd) => rd
-            .filter_map(|r| match r {
-                Ok(e) => Some(e.file_name()),
-                Err(source) => {
-                    errors.push(ScanError::Io {
-                        path: abs.clone(),
-                        source,
-                    });
-                    None
+    let mut names: Vec<OsString> = Vec::new();
+    match Dir::read_from(&fd) {
+        Ok(mut dir) => {
+            while let Some(item) = dir.read() {
+                match item {
+                    Ok(e) => {
+                        let name = e.file_name().to_bytes();
+                        if name != b"." && name != b".." {
+                            names.push(OsStr::from_bytes(name).to_owned());
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(ScanError::io(ctx.abs(&rel), e));
+                        break;
+                    }
                 }
-            })
-            .collect(),
-        Err(source) => {
-            errors.push(ScanError::Io { path: abs, source });
+            }
+        }
+        Err(e) => {
+            errors.push(ScanError::io(ctx.abs(&rel), e));
             return (Vec::new(), errors);
         }
-    };
+    }
     names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 
     let children: Vec<(Vec<Entry>, Vec<ScanError>)> = names
         .into_par_iter()
-        .map(|name| scan_child(ctx, &abs, &rel, name, ancestors))
+        .map(|name| scan_child(ctx, &fd, &rel, name, ancestors))
         .collect();
 
     let total: usize = children.iter().map(|(e, _)| e.len()).sum();
@@ -228,51 +281,51 @@ fn scan_dir(
 /// One child entry, plus its subtree for directories.
 fn scan_child(
     ctx: &Ctx<'_>,
-    parent_abs: &Path,
+    parent: &OwnedFd,
     parent_rel: &Path,
     name: OsString,
     ancestors: &[(u64, u64)],
 ) -> (Vec<Entry>, Vec<ScanError>) {
-    let abs = parent_abs.join(&name);
     let rel = parent_rel.join(&name);
     ctx.control.entries_seen.fetch_add(1, Ordering::Relaxed);
 
-    let lmd = match fs::symlink_metadata(&abs) {
-        Ok(m) => m,
-        Err(source) => {
-            // Vanished between readdir and lstat: not an error, it is simply gone.
-            if source.kind() == io::ErrorKind::NotFound {
-                return (Vec::new(), Vec::new());
-            }
-            return (Vec::new(), vec![ScanError::Io { path: abs, source }]);
-        }
+    let lst = match rustix::fs::statx(parent, name.as_os_str(), ctx.stat_flags, STATX_MASK) {
+        Ok(st) => st,
+        // Vanished between readdir and statx: not an error, it is simply gone.
+        Err(rustix::io::Errno::NOENT) => return (Vec::new(), Vec::new()),
+        Err(e) => return (Vec::new(), vec![ScanError::io(ctx.abs(&rel), e)]),
     };
-
     let rel_str = rel.to_string_lossy();
-    let ft = lmd.file_type();
 
-    // Symlinks
-    let (md, kind) = if ft.is_symlink() {
+    let (st, kind, follow) = if file_type(&lst) == FileType::Symlink {
         match ctx.opts.symlinks {
             SymlinkMode::Skip => {
                 ctx.excluded.fetch_add(1, Ordering::Relaxed);
                 return (Vec::new(), Vec::new());
             }
-            SymlinkMode::CopyLink => match fs::read_link(&abs) {
-                Ok(target) => (lmd, Kind::Symlink { target }),
-                Err(source) => return (Vec::new(), vec![ScanError::Io { path: abs, source }]),
-            },
-            SymlinkMode::Follow => match fs::metadata(&abs) {
-                Ok(m) => {
-                    let k = kind_of(&m);
-                    (m, k)
+            SymlinkMode::CopyLink => {
+                match rustix::fs::readlinkat(parent, name.as_os_str(), Vec::new()) {
+                    Ok(target) => {
+                        let target = PathBuf::from(OsStr::from_bytes(target.to_bytes()));
+                        (lst, Kind::Symlink { target }, false)
+                    }
+                    Err(e) => return (Vec::new(), vec![ScanError::io(ctx.abs(&rel), e)]),
                 }
-                Err(source) => return (Vec::new(), vec![ScanError::Io { path: abs, source }]),
-            },
+            }
+            SymlinkMode::Follow => {
+                let flags = ctx.stat_flags & !AtFlags::SYMLINK_NOFOLLOW;
+                match rustix::fs::statx(parent, name.as_os_str(), flags, STATX_MASK) {
+                    Ok(st) => {
+                        let k = kind_of(&st);
+                        (st, k, true)
+                    }
+                    Err(e) => return (Vec::new(), vec![ScanError::io(ctx.abs(&rel), e)]),
+                }
+            }
         }
     } else {
-        let k = kind_of(&lmd);
-        (lmd, k)
+        let k = kind_of(&lst);
+        (lst, k, false)
     };
 
     if kind.is_dir() {
@@ -280,41 +333,76 @@ fn scan_child(
             ctx.excluded.fetch_add(1, Ordering::Relaxed);
             return (Vec::new(), Vec::new());
         }
-        let entry = Entry::from_metadata(rel.clone(), Kind::Dir, &md);
-        if ctx.opts.one_filesystem && md.dev() != ctx.root_dev {
+        let entry = Entry::from_statx(rel.clone(), Kind::Dir, &st);
+        if ctx.opts.one_filesystem && dev_of(&st) != ctx.root_dev {
             // Mount point: keep the directory itself, but do not enter it.
             ctx.other_fs.fetch_add(1, Ordering::Relaxed);
             return (vec![entry], Vec::new());
         }
-        let id = (md.dev(), md.ino());
+        let id = (dev_of(&st), st.stx_ino);
         if ancestors.contains(&id) {
-            return (Vec::new(), vec![ScanError::SymlinkLoop(abs)]);
+            return (Vec::new(), vec![ScanError::SymlinkLoop(ctx.abs(&rel))]);
         }
+        let fd = match open_dir(parent, name.as_os_str(), follow) {
+            Ok(fd) => fd,
+            Err(e) => return (vec![entry], vec![ScanError::io(ctx.abs(&rel), e)]),
+        };
         let mut chain = ancestors.to_vec();
         chain.push(id);
-        let (mut sub, errs) = scan_dir(ctx, abs, rel, &chain);
+        let (mut sub, errs) = scan_dir(ctx, fd, rel, &chain);
         let mut out = Vec::with_capacity(sub.len() + 1);
         out.push(entry);
         out.append(&mut sub);
         (out, errs)
     } else {
-        let size = matches!(kind, Kind::File).then(|| md.len());
+        let size = matches!(kind, Kind::File).then_some(st.stx_size);
         if !ctx.filter.file_allowed(&rel_str, size) {
             ctx.excluded.fetch_add(1, Ordering::Relaxed);
             return (Vec::new(), Vec::new());
         }
-        (vec![Entry::from_metadata(rel, kind, &md)], Vec::new())
+        (vec![Entry::from_statx(rel, kind, &st)], Vec::new())
     }
 }
 
-fn kind_of(md: &fs::Metadata) -> Kind {
-    let ft = md.file_type();
-    if ft.is_dir() {
-        Kind::Dir
-    } else if ft.is_file() {
-        Kind::File
-    } else {
-        Kind::Other
+/// Opens a directory relative to `dirfd`. Without `follow`, a symlink in place of the
+/// directory is refused (`O_NOFOLLOW`), so a directory swapped for a link during the
+/// scan cannot redirect it.
+fn open_dir<P: rustix::path::Arg, Fd: std::os::fd::AsFd>(
+    dirfd: Fd,
+    path: P,
+    follow: bool,
+) -> rustix::io::Result<OwnedFd> {
+    let mut flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    if !follow {
+        flags |= OFlags::NOFOLLOW;
+    }
+    rustix::fs::openat(dirfd, path, flags, Mode::empty())
+}
+
+fn file_type(st: &Statx) -> FileType {
+    FileType::from_raw_mode(st.stx_mode.into())
+}
+
+fn kind_of(st: &Statx) -> Kind {
+    match file_type(st) {
+        FileType::Directory => Kind::Dir,
+        FileType::RegularFile => Kind::File,
+        _ => Kind::Other,
+    }
+}
+
+fn dev_of(st: &Statx) -> u64 {
+    rustix::fs::makedev(st.stx_dev_major, st.stx_dev_minor)
+}
+
+/// Every directory being processed keeps a handle open. Raise the soft limit for open
+/// files to the hard limit so deep, wide trees with many threads do not hit `EMFILE`.
+fn raise_fd_limit() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let mut lim = getrlimit(Resource::Nofile);
+    if lim.current < lim.maximum {
+        lim.current = lim.maximum;
+        let _ = setrlimit(Resource::Nofile, lim);
     }
 }
 
@@ -322,7 +410,8 @@ fn kind_of(md: &fs::Metadata) -> Kind {
 mod tests {
     use super::*;
     use artsync_config::{FilterOptions, FilterSyntax};
-    use std::os::unix::fs::symlink;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, symlink};
 
     fn tree() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
@@ -459,6 +548,28 @@ mod tests {
         };
         let b = scan(d.path(), &Filter::all(), &one).unwrap();
         assert_eq!(a.entries, b.entries);
+    }
+
+    #[test]
+    fn cached_metadata_gives_same_result_locally() {
+        let d = tree();
+        let a = scan(d.path(), &Filter::all(), &ScanOptions::default()).unwrap();
+        let cached = ScanOptions {
+            cached_metadata: true,
+            ..ScanOptions::default()
+        };
+        let b = scan(d.path(), &Filter::all(), &cached).unwrap();
+        assert_eq!(a.entries, b.entries);
+    }
+
+    #[test]
+    fn root_may_be_a_symlink_to_a_directory() {
+        let d = tree();
+        let outer = tempfile::tempdir().unwrap();
+        let link = outer.path().join("root-link");
+        symlink(d.path(), &link).unwrap();
+        let r = scan(&link, &Filter::all(), &ScanOptions::default()).unwrap();
+        assert_eq!(r.stats.files, 6);
     }
 
     #[test]

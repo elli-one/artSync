@@ -1,5 +1,3 @@
-use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -53,9 +51,9 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub(crate) fn from_metadata(rel_path: PathBuf, kind: Kind, md: &Metadata) -> Self {
+    pub(crate) fn from_statx(rel_path: PathBuf, kind: Kind, st: &rustix::fs::Statx) -> Self {
         let size = if matches!(kind, Kind::File) {
-            md.size()
+            st.stx_size
         } else {
             0
         };
@@ -64,15 +62,15 @@ impl Entry {
             kind,
             size,
             mtime: Timestamp {
-                secs: md.mtime(),
-                nanos: u32::try_from(md.mtime_nsec()).unwrap_or(0),
+                secs: st.stx_mtime.tv_sec,
+                nanos: st.stx_mtime.tv_nsec,
             },
-            mode: md.mode() & 0o7777,
-            uid: md.uid(),
-            gid: md.gid(),
-            dev: md.dev(),
-            ino: md.ino(),
-            nlink: md.nlink(),
+            mode: u32::from(st.stx_mode) & 0o7777,
+            uid: st.stx_uid,
+            gid: st.stx_gid,
+            dev: rustix::fs::makedev(st.stx_dev_major, st.stx_dev_minor),
+            ino: st.stx_ino,
+            nlink: u64::from(st.stx_nlink),
         }
     }
 }

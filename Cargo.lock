@@ -95,6 +95,7 @@ dependencies = [
  "artsync-config",
  "globset",
  "rayon",
+ "rustix",
  "serde",
  "tempfile",
  "thiserror",

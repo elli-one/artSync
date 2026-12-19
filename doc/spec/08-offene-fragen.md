@@ -112,6 +112,25 @@ Format: Frage · Optionen · **Entscheidung** · Umsetzung
     **Offen:** Ist `~/.local/state/artsync/logs/` (Linux-Standard für solche Daten) recht,
     oder sollen die Logs sichtbarer liegen, z. B. `~/artsync/logs/`?
     **Entscheidung:**
+    `~/artsync/logs/` ist link nach ~/.local/state/artsync/logs/
+    
+
+## Neu aus den Messungen (07, Phase 1)
+
+20. **Fast Mode vorziehen?** Auf dem NAS ist der Scan an der Grenze des Servers (so schnell
+    wie `find`); ein Lauf mit NAS als Ziel kostet jedes Mal den vollen Ziel-Scan.
+    Fast Mode: Zustand des Ziels nach jedem Lauf speichern, beim nächsten Lauf nur die
+    Quelle scannen und gegen den gespeicherten Zustand vergleichen; regelmäßig ein voller
+    Kontrollscan.
+    Vorschlag: direkt nach Phase 3 (Ausführung) umsetzen, statt in Phase 7, weil die
+    Zustandsdatei erst nach einem echten Lauf sinnvoll geschrieben werden kann.
+    **Entscheidung:**
+
+21. **Langsame Ziele: Standardwert für `behaviour.slow_target`?** Vorschlag: `off` für neue
+    Jobs, bis `auto` zuverlässig ist; für Jobs auf die SMR-Platte von Hand `smr`.
+    **Entscheidung:** wie Vorschlag (`off` als Standard, `smr` von Hand). Zusätzlich bei
+    USB-Platten prüfen, ob sie ins Schema „langsames Ziel“ passen, z. B. anhand des Modells
+    (bekanntes SMR-Modell: `WDC WD50NDZW-11BCSS1`). Umsetzung: 05, Modus `auto`.
 
 ## Ergänzungen
 

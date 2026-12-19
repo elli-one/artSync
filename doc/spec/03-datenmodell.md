@@ -201,6 +201,7 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
 | `metadata.owner` | `never` · `if_possible` · `always` | `if_possible`: kopieren, wenn erlaubt (root oder `CAP_CHOWN`), sonst still überspringen; `always`: fehlender Owner gilt als Fehler |
 | `behaviour.symlinks` | `copy_link` · `follow` · `skip` | Symlinks als Link kopieren, auflösen oder ignorieren |
 | `behaviour.fsync` | `per_file` · `end_of_run` · `off` | siehe 05 |
+| `behaviour.slow_target` | `off` · `bounded` · `smr` · `auto` | Schreibverhalten für langsame Ziele (SMR/USB), siehe 05; kommt mit Phase 3 |
 | `behaviour.on_target_full` | `pause` · `abort` | `pause` nur mit GUI wirksam, CLI bricht ab (siehe 05) |
 | `imported_from` | Pfad oder `null` | Quelle bei FFS-Import (siehe 09) |
 
