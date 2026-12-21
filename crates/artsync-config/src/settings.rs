@@ -72,6 +72,15 @@ impl Paths {
         self.config_dir.join("settings.json")
     }
 
+    /// One line per run.
+    pub fn history_file(&self) -> PathBuf {
+        self.state_dir.join("history.jsonl")
+    }
+
+    pub fn locks_dir(&self) -> PathBuf {
+        self.state_dir.join("locks")
+    }
+
     pub fn logs_dir(&self, settings: &Settings) -> PathBuf {
         settings
             .logs

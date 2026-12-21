@@ -14,6 +14,7 @@ use crate::compare::{
 use crate::entry::{Entry, Kind, ser_opt_path, ser_path};
 use crate::filter::{Filter, FilterError};
 use crate::format::human_bytes;
+use crate::mounts::{Mounts, resolve};
 use crate::scan::{ScanControl, ScanError, ScanOptions, ScanResult, scan_with_control};
 use crate::target::TargetInfo;
 
@@ -62,6 +63,20 @@ pub struct PlanItem {
     pub bytes: u64,
     /// Bytes that become available on the target through this item.
     pub frees: u64,
+    /// For deletions at the beginning: the entry of another type that takes the place.
+    #[serde(
+        serialize_with = "ser_opt_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub makes_way_for: Option<PathBuf>,
+}
+
+impl PlanItem {
+    /// Deletes something that is missing in the source (and does not merely make way).
+    pub fn is_surplus_deletion(&self) -> bool {
+        matches!(self.action, Action::DeleteFile | Action::DeleteDir)
+            && self.makes_way_for.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -95,7 +110,7 @@ pub struct PlanSummary {
 }
 
 impl PlanSummary {
-    fn add(&mut self, item: &PlanItem) {
+    pub(crate) fn add(&mut self, item: &PlanItem) {
         let c = match item.action {
             Action::CreateDir => &mut self.create_dir,
             Action::CopyNew => &mut self.copy_new,
@@ -136,7 +151,47 @@ impl PlanSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyWarning {
+    /// The source contains nothing, or nothing but directories although files would be
+    /// deleted from the target.
     SourceEmpty,
+    /// The path belongs to a device that is not mounted; what is there now is on another
+    /// filesystem, usually the system disk.
+    NotMounted {
+        side: Side,
+        #[serde(serialize_with = "ser_path")]
+        path: PathBuf,
+        /// Where the device should be mounted, or a directory above it.
+        #[serde(serialize_with = "ser_path")]
+        expected: PathBuf,
+    },
+    /// Nothing is mounted on a configured mount point within the source or target, and
+    /// the plan deletes (or writes) entries below it.
+    NestedNotMounted {
+        side: Side,
+        #[serde(serialize_with = "ser_path")]
+        path: PathBuf,
+    },
+    /// The target is not on the device given in `target_device`.
+    WrongDevice {
+        expected: String,
+        found: Option<String>,
+    },
+    /// Another device than in the last run.
+    DeviceChanged {
+        side: Side,
+        before: String,
+        now: Option<String>,
+    },
+    /// Not everything in the source can be read or copied. Nothing is deleted then: the
+    /// missing entries might be the new location of what would be deleted.
+    DeletionsPostponed {
+        errors: u64,
+        conflicts: u64,
+    },
+    /// `behaviour.hardlinks` is not implemented yet.
+    HardlinksNotPreserved,
+    /// Hooks are not implemented yet.
+    HooksNotExecuted,
     /// More than `safety.max_delete_percent` of the target would be deleted.
     ManyDeletions {
         deletions: u64,
@@ -147,6 +202,8 @@ pub enum SafetyWarning {
         needed: u64,
         reserve: u64,
         available: u64,
+        /// The space would suffice if surplus entries were deleted before copying.
+        fits_if_deleted_first: bool,
     },
     /// The target does not exist yet; is the right device mounted?
     TargetMissing,
@@ -159,12 +216,35 @@ pub enum SafetyWarning {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Source,
+    Target,
+}
+
+impl std::fmt::Display for Side {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Source => "source",
+            Self::Target => "target",
+        })
+    }
+}
+
 impl SafetyWarning {
     /// Would executing the plan be stopped or go wrong?
     pub fn is_serious(&self) -> bool {
         matches!(
             self,
-            Self::SourceEmpty | Self::ManyDeletions { .. } | Self::NotEnoughSpace { .. }
+            Self::SourceEmpty
+                | Self::NotMounted { .. }
+                | Self::NestedNotMounted { .. }
+                | Self::WrongDevice { .. }
+                | Self::DeviceChanged { .. }
+                | Self::DeletionsPostponed { .. }
+                | Self::ManyDeletions { .. }
+                | Self::NotEnoughSpace { .. }
         )
     }
 }
@@ -173,6 +253,43 @@ impl std::fmt::Display for SafetyWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SourceEmpty => f.write_str("the source is empty; is it mounted?"),
+            Self::NotMounted {
+                side,
+                path,
+                expected,
+            } => write!(
+                f,
+                "the {side} is NOT MOUNTED: no device at {} (expected at or below {}); \
+                 the path is on another filesystem instead, probably the system disk",
+                path.display(),
+                expected.display()
+            ),
+            Self::NestedNotMounted { side, path } => write!(
+                f,
+                "nothing is mounted at {} in the {side}, but entries below it would be changed",
+                path.display()
+            ),
+            Self::WrongDevice { expected, found } => write!(
+                f,
+                "the target is on the wrong device: {} instead of uuid:{expected}",
+                found.as_deref().unwrap_or("unknown")
+            ),
+            Self::DeviceChanged { side, before, now } => write!(
+                f,
+                "the {side} is on another device than in the last run: {} instead of {before}",
+                now.as_deref().unwrap_or("unknown")
+            ),
+            Self::DeletionsPostponed { errors, conflicts } => write!(
+                f,
+                "nothing will be deleted, because not everything in the source can be copied \
+                 ({errors} read errors, {conflicts} conflicts)"
+            ),
+            Self::HardlinksNotPreserved => f.write_str(
+                "hard links are not supported yet; each one is copied as a separate file",
+            ),
+            Self::HooksNotExecuted => {
+                f.write_str("hooks are not supported yet and are not executed")
+            }
             Self::ManyDeletions {
                 deletions,
                 total,
@@ -185,12 +302,18 @@ impl std::fmt::Display for SafetyWarning {
                 needed,
                 reserve,
                 available,
+                fits_if_deleted_first,
             } => write!(
                 f,
-                "not enough space in the target: {} needed plus {} reserve, {} available",
+                "not enough space in the target: {} needed plus {} reserve, {} available{}",
                 human_bytes(*needed),
                 human_bytes(*reserve),
-                human_bytes(*available)
+                human_bytes(*available),
+                if *fits_if_deleted_first {
+                    "; it would fit if surplus files were deleted before copying (--delete-first)"
+                } else {
+                    ""
+                }
             ),
             Self::TargetMissing => {
                 f.write_str("the target does not exist and would be created; is it mounted?")
@@ -241,9 +364,40 @@ pub struct Plan {
     pub warnings: Vec<SafetyWarning>,
     /// Entries that could not be read while scanning. They are left alone.
     pub errors: Vec<String>,
+    /// How many of `errors` concern the source.
+    pub source_errors: u64,
+    /// Surplus entries are deleted before anything is copied.
+    pub delete_first: bool,
+    /// Devices of source and target, see [`Mounts::device_id`].
+    pub source_device: Option<String>,
+    pub target_device: Option<String>,
+    /// Leftovers of interrupted runs in the target. They are removed by the next run and
+    /// are not part of `items`.
+    #[serde(skip)]
+    pub temp_files: Vec<PathBuf>,
+    #[serde(skip)]
+    pub(crate) info: TargetInfo,
+    /// The directories that were scanned; the executor refuses to work on others.
+    #[serde(skip)]
+    pub(crate) roots: Option<Roots>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Roots {
+    pub source: (u64, u64),
+    /// `None` if the target did not exist.
+    pub target: Option<(u64, u64)>,
+    /// Filesystem of the target or, if it did not exist, of its closest existing parent.
+    pub target_dev: u64,
 }
 
 impl Plan {
+    /// Surplus entries are kept in this run, because something in the source cannot be
+    /// copied (see [`SafetyWarning::DeletionsPostponed`]).
+    pub fn deletions_postponed(&self) -> bool {
+        self.source_errors > 0 || self.summary.conflict.count > 0
+    }
+
     /// No errors, no conflicts and no serious warnings.
     pub fn is_clean(&self) -> bool {
         self.errors.is_empty()
@@ -266,6 +420,8 @@ pub enum PlanError {
         #[source]
         source: std::io::Error,
     },
+    #[error("source and target overlap: {} and {} (after resolving links and mounts)", src.display(), dst.display())]
+    Overlap { src: PathBuf, dst: PathBuf },
     #[error("compare.method \"hash\" is not implemented yet")]
     HashNotImplemented,
 }
@@ -274,6 +430,28 @@ pub enum PlanError {
 pub struct PlanOptions {
     /// Number of threads per scan; `None` = rayon default (number of CPUs).
     pub threads: Option<usize>,
+    /// Delete surplus entries before copying, if there is not enough space otherwise.
+    pub delete_first: bool,
+    /// Devices used in the last run of the job, if known.
+    pub last_source_device: Option<String>,
+    pub last_target_device: Option<String>,
+}
+
+/// Device and inode of a directory.
+pub(crate) fn dir_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map(|m| (m.dev(), m.ino()))
+}
+
+/// Does one of the directories contain the other one? Compares the directories themselves,
+/// not their names, so links and bind mounts do not hide anything.
+fn overlap(source: &Path, target: &Path) -> bool {
+    let contains = |outer: &Path, inner: &Path| {
+        let Ok(id) = dir_id(outer) else { return false };
+        // Below a symlink, `ancestors` has to follow the real path.
+        resolve(inner).is_ok_and(|p| p.ancestors().any(|a| dir_id(a).is_ok_and(|i| i == id)))
+    };
+    contains(source, target) || contains(target, source)
 }
 
 /// Scans source and target of a job, compares them and creates the plan. Reads only.
@@ -286,6 +464,28 @@ pub fn plan_job(
     if job.compare.method == CompareMethod::Hash {
         return Err(PlanError::HashNotImplemented);
     }
+    if overlap(&job.source, &job.target) {
+        return Err(PlanError::Overlap {
+            src: job.source.clone(),
+            dst: job.target.clone(),
+        });
+    }
+    let target_info_error = |source| PlanError::TargetInfo {
+        path: job.target.clone(),
+        source,
+    };
+    let source_error = |source| {
+        PlanError::Source(ScanError::Io {
+            path: job.source.clone(),
+            source,
+        })
+    };
+    // Determined before the scan: if something else is mounted meanwhile, the executor
+    // notices the difference.
+    let source_id = dir_id(&job.source).map_err(source_error)?;
+    let existing = crate::target::closest_existing(&job.target).map_err(target_info_error)?;
+    let target_dev = dir_id(&existing).map_err(target_info_error)?.0;
+
     let src_filter = Filter::new(&job.filter)?;
     let dst_filter = target_filter(job)?;
     let src_opts = ScanOptions {
@@ -300,7 +500,8 @@ pub fn plan_job(
         reserved: version_dir_in_target(job).into_iter().collect(),
         ..src_opts.clone()
     };
-    let target_missing = match std::fs::symlink_metadata(&job.target) {
+    // A link that leads nowhere counts as missing, too.
+    let target_missing = match std::fs::metadata(&job.target) {
         Ok(_) => false,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(source) => {
@@ -341,11 +542,107 @@ pub fn plan_job(
         path: job.target.clone(),
         source,
     })?;
-    let mut plan = build_plan(job_id, job, &src, &dst, &info);
+    let mut plan = build_plan_in_order(job_id, job, &src, &dst, &info, opts.delete_first);
     if target_missing {
         plan.warnings.insert(0, SafetyWarning::TargetMissing);
     }
+    let mounts = Mounts::read();
+    let source = resolve(&job.source).map_err(source_error)?;
+    let target = resolve(&job.target).map_err(target_info_error)?;
+    plan.source_device = mounts.device_id(&source);
+    plan.target_device = mounts.device_id(&existing);
+    let found = check_devices(job, opts, &mounts, &source, &target, &plan);
+    plan.warnings.splice(0..0, found);
+    plan.roots = Some(Roots {
+        source: source_id,
+        target: if target_missing {
+            None
+        } else {
+            Some(dir_id(&job.target).map_err(target_info_error)?)
+        },
+        target_dev,
+    });
     Ok(plan)
+}
+
+/// Are the right filesystems mounted? `source` and `target` are resolved paths.
+fn check_devices(
+    job: &Job,
+    opts: &PlanOptions,
+    mounts: &Mounts,
+    source: &Path,
+    target: &Path,
+    plan: &Plan,
+) -> Vec<SafetyWarning> {
+    let mut out = Vec::new();
+    // A device named in the job is more reliable than any guess.
+    let mut target_confirmed = false;
+    if let Some(d) = &job.target_device {
+        let expected = d.fs_uuid.trim();
+        target_confirmed = plan
+            .target_device
+            .as_deref()
+            .and_then(|d| d.strip_prefix("uuid:"))
+            .is_some_and(|u| u.eq_ignore_ascii_case(expected));
+        if !target_confirmed {
+            out.push(SafetyWarning::WrongDevice {
+                expected: expected.to_owned(),
+                found: plan.target_device.clone(),
+            });
+        }
+    }
+    for (side, path, given) in [
+        (Side::Source, source, &job.source),
+        (Side::Target, target, &job.target),
+    ] {
+        if side == Side::Target && target_confirmed {
+            continue;
+        }
+        if let Some(expected) = mounts.missing_mount(path) {
+            out.push(SafetyWarning::NotMounted {
+                side,
+                path: given.clone(),
+                expected,
+            });
+        }
+    }
+    for (side, last, now) in [
+        (Side::Source, &opts.last_source_device, &plan.source_device),
+        (Side::Target, &opts.last_target_device, &plan.target_device),
+    ] {
+        if let Some(before) = last
+            && now.as_ref() != Some(before)
+            && !(side == Side::Target && target_confirmed)
+        {
+            out.push(SafetyWarning::DeviceChanged {
+                side,
+                before: before.clone(),
+                now: now.clone(),
+            });
+        }
+    }
+    let changes = |rel: &Path, only_deletions: bool| {
+        plan.items.iter().any(|i| {
+            i.rel_path != rel
+                && i.rel_path.starts_with(rel)
+                && match i.action {
+                    Action::DeleteFile | Action::DeleteDir => true,
+                    Action::Skip(_) | Action::Conflict(_) => false,
+                    _ => !only_deletions,
+                }
+        })
+    };
+    for (side, root) in [(Side::Source, source), (Side::Target, target)] {
+        for rel in mounts.missing_below(root) {
+            if changes(&rel, side == Side::Source) {
+                out.push(SafetyWarning::NestedNotMounted {
+                    side,
+                    path: root.join(rel),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Creates the plan from two scans. The target must have been scanned without size
@@ -357,8 +654,22 @@ pub fn build_plan(
     dst: &ScanResult,
     info: &TargetInfo,
 ) -> Plan {
+    build_plan_in_order(job_id, job, src, dst, info, false)
+}
+
+fn build_plan_in_order(
+    job_id: &str,
+    job: &Job,
+    src: &ScanResult,
+    dst: &ScanResult,
+    info: &TargetInfo,
+    delete_first: bool,
+) -> Plan {
     let comparison = compare(src, dst, &compare_options(job, info));
-    let (items, equal) = Planner::new(job, info).run(&comparison);
+    let (mut items, equal) = Planner::new(job, info).run(&comparison);
+    if delete_first {
+        items = deletions_first(items);
+    }
 
     let mut summary = PlanSummary {
         equal,
@@ -369,7 +680,11 @@ pub fn build_plan(
     }
     let space = check_space(&items, info);
     let mut warnings = Vec::new();
-    if src.entries.is_empty() && job.safety.abort_if_source_empty {
+    // Mount points usually contain nothing or, for several shares, only empty directories.
+    let no_files = src.entries.iter().all(|e| e.kind.is_dir());
+    if (src.entries.is_empty() && job.safety.abort_if_source_empty)
+        || (no_files && summary.deletions() > 0)
+    {
         warnings.push(SafetyWarning::SourceEmpty);
     }
     let total = dst.entries.len() as u64;
@@ -386,7 +701,23 @@ pub fn build_plan(
             needed: space.needed,
             reserve: space.reserve,
             available: space.available,
+            fits_if_deleted_first: !delete_first
+                && check_space(&deletions_first(items.clone()), info).sufficient,
         });
+    }
+    let source_errors = src.errors.len() as u64;
+    let conflicts = summary.conflict.count;
+    if source_errors + conflicts > 0 && items.iter().any(PlanItem::is_surplus_deletion) {
+        warnings.push(SafetyWarning::DeletionsPostponed {
+            errors: source_errors,
+            conflicts,
+        });
+    }
+    if job.behaviour.hardlinks {
+        warnings.push(SafetyWarning::HardlinksNotPreserved);
+    }
+    if !job.hooks.pre.is_empty() || !job.hooks.post.is_empty() {
+        warnings.push(SafetyWarning::HooksNotExecuted);
     }
     let m = &job.metadata;
     if !info.unix_permissions && (m.mode || m.owner != OwnerMode::Never) {
@@ -415,7 +746,27 @@ pub fn build_plan(
             .map(|e| format!("source: {e}"))
             .chain(dst.errors.iter().map(|e| format!("target: {e}")))
             .collect(),
+        source_errors,
+        delete_first,
+        source_device: None,
+        target_device: None,
+        temp_files: dst.temp_files.clone(),
+        info: info.clone(),
+        roots: None,
     }
+}
+
+/// Moves the deletion of surplus entries before everything that needs space. Renames stay
+/// in front, because the paths of all other items are based on them.
+fn deletions_first(items: Vec<PlanItem>) -> Vec<PlanItem> {
+    let (mut out, rest): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|i| i.action == Action::RenameCase);
+    let (deletions, rest): (Vec<_>, Vec<_>) =
+        rest.into_iter().partition(PlanItem::is_surplus_deletion);
+    out.extend(deletions);
+    out.extend(rest);
+    out
 }
 
 /// The filter for the target. Size limits are left out, because the size of a file on
@@ -516,8 +867,8 @@ struct State {
     kept: bool,
     /// In conflict or below such an entry.
     blocked: bool,
-    /// Removed at the beginning to make way for an entry of another type.
-    makes_way: bool,
+    /// Removed at the beginning to make way for this item, which has another type.
+    makes_way: Option<usize>,
     /// Entries are created or removed directly in this directory.
     touched: bool,
 }
@@ -577,12 +928,13 @@ impl<'j> Planner<'j> {
                     true
                 }
                 DiffKind::OnlyTarget => {
-                    state[i].makes_way = d.parent.is_some_and(|p| state[p].makes_way);
-                    self.delete(d, state[i], &mut steps)
+                    state[i].makes_way = d.parent.and_then(|p| state[p].makes_way);
+                    let way_for = state[i].makes_way.map(|m| diffs[m].rel_path.as_path());
+                    self.delete(d, state[i].kept, way_for, &mut steps)
                 }
                 DiffKind::TypeMismatch { .. } => {
-                    state[i].makes_way = true;
-                    self.delete(d, state[i], &mut steps);
+                    state[i].makes_way = Some(i);
+                    self.delete(d, state[i].kept, Some(&d.rel_path), &mut steps);
                     self.create(d, &mut steps);
                     true
                 }
@@ -696,14 +1048,21 @@ impl<'j> Planner<'j> {
     }
 
     /// Returns whether the entry is actually removed.
-    fn delete(&self, d: &DiffItem<'_>, state: State, steps: &mut Steps) -> bool {
+    fn delete(
+        &self,
+        d: &DiffItem<'_>,
+        kept: bool,
+        makes_way_for: Option<&Path>,
+        steps: &mut Steps,
+    ) -> bool {
         let Some(dst) = d.dst else { return false };
         let mut it = PlanItem {
             rel_path: d.target_path.clone().unwrap_or_else(|| d.rel_path.clone()),
             kind: dst.kind.clone(),
+            makes_way_for: makes_way_for.map(Path::to_owned),
             ..item(d, Action::DeleteFile)
         };
-        if state.kept {
+        if kept {
             it.action = Action::Skip(if self.job.delete.mode == DeleteMode::Never {
                 SkipReason::DeleteDisabled
             } else {
@@ -721,7 +1080,7 @@ impl<'j> Planner<'j> {
                 it.frees = freed_by(dst);
             }
         }
-        if state.makes_way {
+        if makes_way_for.is_some() {
             steps.blocking.push(it);
         } else if is_dir {
             steps.delete_dirs.push(it);
@@ -802,6 +1161,7 @@ fn item(d: &DiffItem<'_>, action: Action) -> PlanItem {
         user_override: None,
         bytes: 0,
         frees: 0,
+        makes_way_for: None,
     }
 }
 

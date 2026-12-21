@@ -105,7 +105,7 @@ Liegt ein solcher Eintrag einem Eintrag der Quelle im Weg, ist das ein `Conflict
 
 - CLI: farbige Liste + Zusammenfassung, optional JSON (`artsync plan <job>`, `--summary`, `--all`, `--json`)
   - Exit-Code 1 bei Scan-Fehlern, Konflikten oder ernsten Warnungen (Quelle leer, zu viele
-    Löschungen, zu wenig Platz), sonst 0; 2 = Abbruch (z. B. Quelle fehlt)
+    Löschungen, zu wenig Platz, nicht eingehängt), sonst 0; 2 = Abbruch (z. B. Quelle fehlt)
 - GUI: Tabelle/Baum (siehe [06](06-gui.md))
 
 ## Ergänzungen

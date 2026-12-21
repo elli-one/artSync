@@ -154,6 +154,8 @@ pub struct ScanResult {
     pub excluded: Vec<Excluded>,
     /// Directories listed in `entries` but not entered because of `one_filesystem`.
     pub other_fs: Vec<PathBuf>,
+    /// Temporary files of interrupted runs (see [`crate::exec`]); not part of `entries`.
+    pub temp_files: Vec<PathBuf>,
     pub stats: ScanStats,
 }
 
@@ -166,6 +168,7 @@ impl ScanResult {
             errors: Vec::new(),
             excluded: Vec::new(),
             other_fs: Vec::new(),
+            temp_files: Vec::new(),
             stats: ScanStats::default(),
         }
     }
@@ -187,6 +190,7 @@ struct Ctx<'a> {
     stat_flags: AtFlags,
     excluded: Mutex<Vec<Excluded>>,
     other_fs: Mutex<Vec<PathBuf>>,
+    temp_files: Mutex<Vec<PathBuf>>,
 }
 
 impl Ctx<'_> {
@@ -200,6 +204,21 @@ impl Ctx<'_> {
     fn abs(&self, rel: &Path) -> PathBuf {
         self.root.join(rel)
     }
+}
+
+const TEMP_PREFIX: &str = ".artsync-tmp-";
+
+/// Name of the temporary file a new version is written to before it is renamed.
+pub(crate) fn temp_name(id: u64) -> String {
+    format!("{TEMP_PREFIX}{id:016x}")
+}
+
+pub(crate) fn is_temp_name(name: &OsStr) -> bool {
+    name.as_bytes()
+        .strip_prefix(TEMP_PREFIX.as_bytes())
+        .is_some_and(|id| {
+            id.len() == 16 && id.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 const STATX_MASK: StatxFlags = StatxFlags::TYPE
@@ -246,6 +265,7 @@ pub fn scan_with_control(
         stat_flags,
         excluded: Mutex::default(),
         other_fs: Mutex::default(),
+        temp_files: Mutex::default(),
     };
     let ancestors = vec![(dev_of(&st), st.stx_ino)];
     let run = || scan_dir(&ctx, root_fd, PathBuf::new(), &ancestors);
@@ -263,6 +283,7 @@ pub fn scan_with_control(
 
     let excluded = ctx.excluded.into_inner().expect("scan threads are done");
     let other_fs = ctx.other_fs.into_inner().expect("scan threads are done");
+    let temp_files = ctx.temp_files.into_inner().expect("scan threads are done");
     let mut stats = ScanStats {
         excluded: excluded.len() as u64,
         other_fs_skipped: other_fs.len() as u64,
@@ -287,6 +308,7 @@ pub fn scan_with_control(
         errors,
         excluded,
         other_fs,
+        temp_files,
         stats,
     })
 }
@@ -360,6 +382,13 @@ fn scan_child(
         Err(rustix::io::Errno::NOENT) => return (Vec::new(), Vec::new()),
         Err(e) => return (Vec::new(), vec![ScanError::io(ctx.abs(&rel), e)]),
     };
+    if is_temp_name(&name) && matches!(file_type(&lst), FileType::RegularFile | FileType::Symlink) {
+        ctx.temp_files
+            .lock()
+            .expect("no panic while holding the lock")
+            .push(rel);
+        return (Vec::new(), Vec::new());
+    }
     if ctx.opts.reserved.contains(&rel) {
         ctx.exclude(rel, ExcludeReason::Reserved);
         return (Vec::new(), Vec::new());

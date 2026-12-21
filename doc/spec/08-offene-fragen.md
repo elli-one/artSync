@@ -146,6 +146,21 @@ Format: Frage · Optionen · **Entscheidung** · Umsetzung
 24. **`RenameCase` auf Zielen, die Groß-/Kleinschreibung unterscheiden?**
     **Entscheidung:** ja, bei gleichem Typ und eindeutiger Zuordnung. Umsetzung: 04.
 
+## Neu aus Phase 3
+
+25. **Mehr Löschungen als `max_delete_percent`:**
+    **Entscheidung:** extra bestätigen. Im Terminal die Zahl der Löschungen eintippen;
+    `--yes` reicht nicht, zusätzlich ist `--allow-deletions <Zahl>` nötig. Umsetzung: 05.
+
+26. **Löschen, wenn beim Kopieren Fehler auftraten?**
+    **Entscheidung:** nein. Die Löschungen entfallen in diesem Lauf und werden beim nächsten
+    fehlerfreien nachgeholt, weil die nicht kopierte Datei die verschobene Fassung einer zu
+    löschenden sein kann. Das gilt auch bei Lesefehlern im Scan und bei Konflikten.
+    Nachteil: Eine dauerhaft unlesbare Datei verhindert das Aufräumen.
+
+27. **Platz reicht nur, wenn zuerst gelöscht wird:**
+    **Entscheidung:** Der Lauf startet nicht; `--delete-first` löscht bewusst vor dem Kopieren.
+
 ## Ergänzungen
 
 <!-- Platz für eigene Fragen -->

@@ -1,5 +1,33 @@
 # 05 – Ausführung und Sicherheit
 
+## Stand der Umsetzung (Phase 3)
+
+`artsync run <job>` zeigt Quelle, Ziel, Löschungen und Zusammenfassung, fragt nach und führt
+den Plan aus (`artsync-core`: `exec`, `safety`, `mounts`, `versions`, `history`). Was von diesem
+Dokument noch fehlt, steht in 07. Festlegungen, die über die Abschnitte unten hinausgehen:
+
+- **Nicht eingehängt:** Liegt ein Pfad unter einem Mountpoint aus `/etc/fstab` oder unter
+  `/mnt`, `/media`, `/run/media`, ohne dass dort ein Datenträger eingehängt ist, startet der
+  Lauf nicht. Für das Ziel gibt es keine Option dagegen, nur die Angabe von `target_device`.
+  Für die Quelle: `--allow-unmounted-source`.
+- **Datenträger merken:** Jeder Lauf speichert die UUID (bzw. die Freigabe) von Quelle und Ziel
+  in der Historie. Weicht sie beim nächsten Lauf ab, startet er nur mit `--allow-changed-device`.
+- **Leere Quelle:** Enthält die Quelle nur Verzeichnisse und würden Einträge gelöscht, gilt sie
+  auch als leer, unabhängig von `abort_if_source_empty`.
+- **Verschwindet etwas während des Laufs:** Quelle und Ziel werden einmal geöffnet; alles läuft
+  relativ dazu. Wird etwas ausgehängt, landet nichts auf der Systemplatte. Symlinks im Ziel wird
+  nie gefolgt. Unmittelbar vor jedem Löschen wird geprüft, dass der Eintrag in der Quelle fehlt.
+- **Löschen nach Fehlern:** entfällt (08/26). Ein Eintrag anderen Typs macht nur Platz, wenn
+  sein Ersatz lesbar ist.
+- **Datei ändert sich beim Kopieren:** Warnung; sie bekommt eine falsche Zeit, damit der
+  nächste Lauf sie sicher erneut kopiert.
+- **Netzlaufwerke:** Dateien ab 8 MiB werden sofort per `fsync` geschrieben, weil Schreibfehler
+  dort sonst erst am Ende auffallen und keiner Datei zuzuordnen sind (außer bei `fsync = off`).
+- **Versionsordner:** `<version_dir>/<JJJJ-MM-TT_hhmmss>-<Nanosekunden>/<rel_path>`, bei einem
+  absoluten Pfad mit dem Namen des Jobs davor. `keep_days = 0` hebt alles auf.
+- **Abbruch:** Strg+C verwirft die laufende Datei, das zweite Strg+C beendet sofort.
+- **Historie:** Läufe, die nicht gestartet sind, werden nicht eingetragen.
+
 ## Kopieren
 
 1. In eine Temp-Datei im Zielverzeichnis schreiben (`.artsync-tmp-<random>`).

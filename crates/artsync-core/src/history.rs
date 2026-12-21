@@ -1,0 +1,88 @@
+//! One line per run in `history.jsonl` in the state directory. Dry runs and runs that were
+//! refused before anything was changed are not recorded.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::exec::{Report, RunStatus};
+use crate::plan::Plan;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    /// Identifies the job: the same ID may exist in several job directories.
+    pub job_file: PathBuf,
+    pub job_id: String,
+    pub job_name: String,
+    pub source: PathBuf,
+    pub target: PathBuf,
+    /// See [`crate::mounts::Mounts::device_id`].
+    pub source_device: Option<String>,
+    pub target_device: Option<String>,
+    pub started: jiff::Timestamp,
+    pub duration_ms: u64,
+    pub status: RunStatus,
+    /// Why the run was aborted.
+    pub reason: Option<String>,
+    pub created_dirs: u64,
+    pub copied: u64,
+    pub overwritten: u64,
+    pub deleted: u64,
+    pub bytes: u64,
+    pub errors: u64,
+    pub warnings: u64,
+}
+
+impl Record {
+    pub fn new(job_file: &Path, plan: &Plan, report: &Report) -> Self {
+        let d = &report.done;
+        Self {
+            job_file: job_file.to_owned(),
+            job_id: plan.job_id.clone(),
+            job_name: plan.job_name.clone(),
+            source: plan.source.clone(),
+            target: plan.target.clone(),
+            source_device: plan.source_device.clone(),
+            target_device: plan.target_device.clone(),
+            started: report.started,
+            duration_ms: u64::try_from(report.duration.as_millis()).unwrap_or(u64::MAX),
+            status: report.status(),
+            reason: report.aborted.as_ref().map(ToString::to_string),
+            created_dirs: d.create_dir.count,
+            copied: d.copy_new.count,
+            overwritten: d.overwrite.count,
+            deleted: d.deletions(),
+            bytes: d.copy_new.bytes + d.overwrite.bytes,
+            errors: report.failures.len() as u64 + report.conflicts,
+            warnings: report.warnings.len() as u64,
+        }
+    }
+}
+
+/// Adds a line. A single write, so parallel runs do not mix their lines.
+pub fn append(file: &Path, record: &Record) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    let mut f = OpenOptions::new().create(true).append(true).open(file)?;
+    f.write_all(&line)?;
+    f.sync_data()
+}
+
+/// The last run of every job, by job file. Lines that cannot be read are left out.
+pub fn last_runs(file: &Path) -> io::Result<HashMap<PathBuf, Record>> {
+    let text = match fs::read(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        r => r?,
+    };
+    Ok(text
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
+        .map(|r| (r.job_file.clone(), r))
+        .collect())
+}

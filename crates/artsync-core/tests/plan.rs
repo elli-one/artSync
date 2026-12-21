@@ -1,8 +1,7 @@
 //! Tests of comparison and plan with temporary directories.
 //!
-//! `apply` executes a plan item by item in the given order with plain `std::fs` calls.
-//! It is a stand-in for the executor (phase 3) and proves that the plan is complete and
-//! correctly ordered: after applying it, planning again must find nothing to do.
+//! Most tests also execute the plan. Afterwards, planning again must find nothing to do,
+//! which proves that the plan is complete and correctly ordered.
 
 use std::fs::{self, File, FileTimes, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -10,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use artsync_config::{CompareMethod, DeleteMode, Job, SymlinkMode};
+use artsync_config::{CompareMethod, DeleteMode, FsyncMode, Job, SymlinkMode};
 use artsync_core::compare::SkipReason;
-use artsync_core::plan::{PlanError, SafetyWarning, build_plan};
+use artsync_core::plan::{PlanError, PlanSummary, SafetyWarning, build_plan};
 use artsync_core::scan::ScanControl;
 use artsync_core::{
-    Action, DiffKind, DiffReasons, Filter, Kind, Plan, PlanOptions, ScanOptions, TargetInfo,
-    plan_job, scan,
+    Action, Allow, DiffKind, DiffReasons, Filter, Kind, Plan, PlanOptions, RunControl, RunStatus,
+    ScanOptions, TargetInfo, execute, plan_job, scan,
 };
 use tempfile::TempDir;
 
@@ -36,6 +35,8 @@ impl Fixture {
         let mut job = Job::new("test", s, t);
         // Small trees exceed the limit all the time.
         job.safety.max_delete_percent = 100;
+        // Waiting for the disk hundreds of times would take half a minute.
+        job.behaviour.fsync = FsyncMode::Off;
         Self { _dir: dir, job }
     }
 
@@ -83,9 +84,27 @@ impl Fixture {
 
     /// Applies the plan and checks that the target is then a mirror of the source.
     fn apply_and_verify(&self, plan: &Plan) {
-        apply(plan);
+        let allow = Allow {
+            create_target: true,
+            ..Allow::default()
+        };
+        let report = execute(plan, &self.job, &allow, &RunControl::default(), &|e| {
+            panic!("{e:?}")
+        })
+        .unwrap();
+        assert_eq!(report.status(), RunStatus::Success, "{report:?}");
+        assert_eq!(done(&report.done), done(&plan.summary));
         let again = self.plan();
         assert!(!again.summary.has_changes(), "{:#?}", again.items);
+    }
+}
+
+/// Everything that is executed; the rest is only counted by the plan.
+fn done(s: &PlanSummary) -> PlanSummary {
+    PlanSummary {
+        skip: Default::default(),
+        equal: 0,
+        ..s.clone()
     }
 }
 
@@ -132,60 +151,6 @@ fn snapshot(root: &Path) -> Vec<String> {
     }
     out.sort();
     out
-}
-
-fn apply(plan: &Plan) {
-    fs::create_dir_all(&plan.target).unwrap();
-    for item in &plan.items {
-        let from = plan.source.join(&item.rel_path);
-        let to = plan.target.join(&item.rel_path);
-        let times = || {
-            let m = fs::metadata(&from).unwrap();
-            let t = FileTimes::new().set_modified(m.modified().unwrap());
-            File::open(&to).unwrap().set_times(t).unwrap();
-        };
-        let mode = || {
-            let m = fs::metadata(&from).unwrap();
-            fs::set_permissions(&to, m.permissions()).unwrap();
-        };
-        match &item.action {
-            Action::RenameCase => {
-                let old = plan.target.join(item.rename_from.as_ref().unwrap());
-                let tmp = to.with_file_name(".artsync-tmp");
-                fs::rename(&old, &tmp).unwrap();
-                fs::rename(&tmp, &to).unwrap();
-            }
-            // Neither `create_dir_all` nor `remove_dir_all`: the order must be right.
-            Action::CreateDir => {
-                fs::create_dir(&to).unwrap();
-                mode();
-            }
-            Action::CopyNew | Action::Overwrite => {
-                assert_eq!(
-                    item.action == Action::CopyNew,
-                    fs::symlink_metadata(&to).is_err(),
-                    "{item:?}"
-                );
-                let tmp = to.with_file_name(".artsync-tmp");
-                if let Kind::Symlink { target } = &item.kind {
-                    symlink(target, &tmp).unwrap();
-                    fs::rename(&tmp, &to).unwrap();
-                } else {
-                    assert_eq!(item.bytes, fs::copy(&from, &tmp).unwrap());
-                    fs::rename(&tmp, &to).unwrap();
-                    times();
-                }
-            }
-            Action::UpdateMeta => {
-                mode();
-                times();
-            }
-            Action::SetDirTimes => times(),
-            Action::DeleteFile => fs::remove_file(&to).unwrap(),
-            Action::DeleteDir => fs::remove_dir(&to).unwrap(),
-            Action::Skip(_) | Action::Conflict(_) => {}
-        }
-    }
 }
 
 /// `action path` for all items except times of directories.

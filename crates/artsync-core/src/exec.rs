@@ -1,0 +1,1196 @@
+//! Executes a plan (see `doc/spec/05-ausfuehrung-und-sicherheit.md`).
+//!
+//! - A file is written to a temporary file next to its destination and then renamed, so
+//!   the destination has either the old or the new contents, never something in between.
+//! - An error concerns only its entry, but if anything could not be copied, surplus
+//!   entries are not deleted in this run.
+//! - A full or vanished target and a cancellation stop the run at once. What has been done
+//!   up to then stays valid; the next run does the rest.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use artsync_config::{CompareMethod, DeleteMode, FsyncMode, Job, OwnerMode, SymlinkMode};
+use rustix::fs::{AtFlags, Gid, Mode, OFlags, Stat, Timespec, Timestamps, UTIME_OMIT, Uid};
+use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
+
+use crate::entry::Kind;
+use crate::mounts::{Mounts, resolve};
+use crate::plan::{Action, Plan, PlanItem, PlanSummary, dir_id};
+use crate::safety::{Allow, blockers};
+use crate::scan::temp_name;
+use crate::target_fs::{Dirs, Place, Unlocked, open_root, proc_path};
+use crate::versions::Versions;
+use crate::xattr::{self, XattrSelection};
+
+/// Progress and cancellation, readable and settable from outside.
+#[derive(Debug, Default)]
+pub struct RunControl {
+    /// Stops the run; a file that is being copied is discarded.
+    pub cancel: Arc<AtomicBool>,
+    pub items_done: AtomicU64,
+    pub bytes_done: AtomicU64,
+    /// The entry that was started last.
+    pub current: Mutex<PathBuf>,
+}
+
+/// Reported while the run is in progress, possibly from several threads.
+#[derive(Debug)]
+pub enum Event<'a> {
+    Failed(&'a Problem),
+    Warning(&'a Problem),
+}
+
+/// Something that went wrong with an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// Relative to source and target; empty if the run as a whole is concerned.
+    pub rel_path: PathBuf,
+    pub message: String,
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.rel_path.as_os_str().is_empty() {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "{}: {}", self.rel_path.display(), self.message)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AbortReason {
+    Cancelled,
+    TargetFull,
+    TargetLost(String),
+    SourceLost(String),
+}
+
+impl std::fmt::Display for AbortReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("cancelled by the user"),
+            Self::TargetFull => f.write_str("the target is full"),
+            Self::TargetLost(e) => write!(f, "the target is no longer accessible: {e}"),
+            Self::SourceLost(e) => write!(f, "the source is no longer accessible: {e}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Success,
+    /// Done, but something should be looked at.
+    Warnings,
+    /// At least one entry could not be processed.
+    Failed,
+    Aborted,
+}
+
+impl std::fmt::Display for RunStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Success => "success",
+            Self::Warnings => "warnings",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Report {
+    pub started: jiff::Timestamp,
+    pub duration: Duration,
+    /// What was actually done.
+    pub done: PlanSummary,
+    /// Entries that could not be processed, including those that could not be scanned.
+    pub failures: Vec<Problem>,
+    pub warnings: Vec<Problem>,
+    /// Entries that were not processed, because they need a decision by the user.
+    pub conflicts: u64,
+    /// Surplus entries that were kept because of failures or conflicts.
+    pub deletions_postponed: u64,
+    /// The owner of some entries could not be set (`owner = if_possible`).
+    pub owner_skipped: bool,
+    pub aborted: Option<AbortReason>,
+}
+
+impl Report {
+    pub fn status(&self) -> RunStatus {
+        if self.aborted.is_some() {
+            RunStatus::Aborted
+        } else if !self.failures.is_empty() || self.conflicts > 0 {
+            RunStatus::Failed
+        } else if !self.warnings.is_empty() {
+            RunStatus::Warnings
+        } else {
+            RunStatus::Success
+        }
+    }
+}
+
+/// The run did not start; nothing was changed.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("{}", .0.join("\n"))]
+    Refused(Vec<String>),
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Why an item could not be processed.
+#[derive(Debug)]
+pub(crate) enum Fail {
+    Cancelled,
+    Io(&'static str, io::Error),
+    Other(String),
+}
+
+impl Fail {
+    pub(crate) fn errno(&self) -> Option<Errno> {
+        match self {
+            Self::Io(_, e) => Errno::from_io_error(e),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Io(what, e) => write!(f, "{what}: {e}"),
+            Self::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Adds what was being done to an I/O error.
+pub(crate) trait During<T> {
+    fn during(self, what: &'static str) -> Result<T, Fail>;
+}
+
+impl<T, E: Into<io::Error>> During<T> for Result<T, E> {
+    fn during(self, what: &'static str) -> Result<T, Fail> {
+        self.map_err(|e| Fail::Io(what, e.into()))
+    }
+}
+
+/// Executes the plan. Refuses if a safety rule is violated that `allow` does not cover, or
+/// if source or target are no longer the directories that were scanned.
+pub fn execute(
+    plan: &Plan,
+    job: &Job,
+    allow: &Allow,
+    control: &RunControl,
+    on_event: &(dyn Fn(Event<'_>) + Sync),
+) -> Result<Report, RunError> {
+    let started = jiff::Timestamp::now();
+    let clock = Instant::now();
+    let (src_root, root) = open_roots(plan, job, allow)?;
+    let run = Run {
+        plan,
+        job,
+        control,
+        on_event,
+        follow: job.behaviour.symlinks == SymlinkMode::Follow,
+        versions: Versions::new(plan, job, &started),
+        src_root,
+        root,
+        unlocked: Unlocked::default(),
+        created: Mutex::default(),
+        way_clear: Mutex::default(),
+        next_id: AtomicU64::new(random_id()),
+        copy_failures: AtomicU64::new(0),
+        source_checked: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+        state: Mutex::new(State::default()),
+    };
+    for e in &plan.errors {
+        let p = Problem {
+            rel_path: PathBuf::new(),
+            message: e.clone(),
+        };
+        // An unreadable directory in the target does not make the copy incomplete.
+        if e.starts_with("source:") {
+            run.state().failures.push(p);
+        } else {
+            run.state().warnings.push(p);
+        }
+    }
+    run.all();
+    let s = run.state.into_inner().expect("all threads are done");
+    Ok(Report {
+        started,
+        duration: clock.elapsed(),
+        done: s.done,
+        failures: s.failures,
+        warnings: s.warnings,
+        conflicts: plan.summary.conflict.count,
+        deletions_postponed: s.postponed,
+        owner_skipped: s.owner_skipped,
+        aborted: s.aborted,
+    })
+}
+
+/// Checks the safety rules and opens source and target.
+fn open_roots(plan: &Plan, job: &Job, allow: &Allow) -> Result<(OwnedFd, OwnedFd), RunError> {
+    let mut problems = blockers(plan, allow);
+    if job.delete.mode == DeleteMode::Versioned && job.delete.version_dir.is_absolute() {
+        let dir = &job.delete.version_dir;
+        let missing = resolve(dir)
+            .ok()
+            .and_then(|p| Mounts::read().missing_mount(&p));
+        if let Some(point) = missing {
+            problems.push(format!(
+                "the version directory {} is not mounted (expected at or below {})",
+                dir.display(),
+                point.display()
+            ));
+        }
+    }
+    let Some(roots) = plan.roots else {
+        problems.push("the plan was not created from the directories of the job".into());
+        return Err(RunError::Refused(problems));
+    };
+    if plan.source != job.source || plan.target != job.target {
+        problems.push("the plan belongs to another job".into());
+    }
+    if !problems.is_empty() {
+        return Err(RunError::Refused(problems));
+    }
+
+    let io = |path: &Path| {
+        let path = path.to_owned();
+        move |source| RunError::Io { path, source }
+    };
+    let changed = |what: &str| {
+        RunError::Refused(vec![format!(
+            "the {what} is not the directory that was scanned; was something mounted or unmounted?"
+        )])
+    };
+    let id = |fd: &OwnedFd| rustix::fs::fstat(fd).map(|s| (s.st_dev, s.st_ino));
+    let src = open_root(&plan.source).map_err(io(&plan.source))?;
+    if id(&src).map_err(|e| io(&plan.source)(e.into()))? != roots.source {
+        return Err(changed("source"));
+    }
+    if roots.target.is_none() {
+        // Checked before anything is created.
+        let existing = crate::target::closest_existing(&plan.target).map_err(io(&plan.target))?;
+        if dir_id(&existing).map_err(io(&existing))?.0 != roots.target_dev {
+            return Err(changed("target"));
+        }
+        // The target may be a link to a directory that does not exist yet.
+        let target = resolve(&plan.target).map_err(io(&plan.target))?;
+        std::fs::create_dir_all(target).map_err(io(&plan.target))?;
+    }
+    let dst = open_root(&plan.target).map_err(io(&plan.target))?;
+    let found = id(&dst).map_err(|e| io(&plan.target)(e.into()))?;
+    if found.0 != roots.target_dev || roots.target.is_some_and(|t| t != found) {
+        return Err(changed("target"));
+    }
+    Ok((src, dst))
+}
+
+/// Start value for the names of temporary files.
+fn random_id() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
+#[derive(Default)]
+struct State {
+    done: PlanSummary,
+    failures: Vec<Problem>,
+    warnings: Vec<Problem>,
+    postponed: u64,
+    owner_skipped: bool,
+    aborted: Option<AbortReason>,
+}
+
+struct Run<'a> {
+    plan: &'a Plan,
+    job: &'a Job,
+    control: &'a RunControl,
+    on_event: &'a (dyn Fn(Event<'_>) + Sync),
+    follow: bool,
+    versions: Versions,
+    src_root: OwnedFd,
+    root: OwnedFd,
+    unlocked: Unlocked,
+    /// Directories that still need their final permissions.
+    created: Mutex<BTreeSet<PathBuf>>,
+    /// Can the entry be copied that others have to make way for?
+    way_clear: Mutex<HashMap<PathBuf, bool>>,
+    next_id: AtomicU64,
+    /// Entries of the source that did not make it to the target.
+    copy_failures: AtomicU64,
+    source_checked: AtomicBool,
+    stop: AtomicBool,
+    state: Mutex<State>,
+}
+
+/// Copied per call; a cancellation takes effect in between.
+const CHUNK: usize = 16 << 20;
+/// For filesystems that cannot copy within the kernel.
+const BUFFER: usize = 1 << 20;
+
+impl Run<'_> {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("no panic while holding the lock")
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed) || self.control.cancel.load(Ordering::Relaxed)
+    }
+
+    fn abort(&self, reason: AbortReason) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.state().aborted.get_or_insert(reason);
+    }
+
+    fn warn(&self, rel: &Path, message: String) {
+        let p = Problem {
+            rel_path: rel.to_owned(),
+            message,
+        };
+        (self.on_event)(Event::Warning(&p));
+        self.state().warnings.push(p);
+    }
+
+    fn failed(&self, rel: &Path, message: String) {
+        let p = Problem {
+            rel_path: rel.to_owned(),
+            message,
+        };
+        (self.on_event)(Event::Failed(&p));
+        self.state().failures.push(p);
+    }
+
+    fn dirs(&self) -> Dirs<'_> {
+        let unlock = self.plan.info.unix_permissions.then_some(&self.unlocked);
+        Dirs::new(&self.root, self.job.behaviour.one_filesystem, unlock)
+    }
+
+    fn all(&self) {
+        let mut dirs = self.dirs();
+        for rel in &self.plan.temp_files {
+            if let Err(e) = dirs.place(rel).and_then(|p| p.unlink()) {
+                self.warn(rel, format!("removing the leftover temporary file: {e}"));
+            }
+        }
+        let is_file = |i: &PlanItem| {
+            i.kind == Kind::File && matches!(i.action, Action::CopyNew | Action::Overwrite)
+        };
+        let is_dir_end = |i: &PlanItem| {
+            i.kind.is_dir() && matches!(i.action, Action::UpdateMeta | Action::SetDirTimes)
+        };
+        // Metadata of directories comes last in the plan.
+        let end = self
+            .plan
+            .items
+            .iter()
+            .position(is_dir_end)
+            .unwrap_or(self.plan.items.len());
+        let (changes, dir_ends) = self.plan.items.split_at(end);
+        for group in changes.chunk_by(|a, b| is_file(a) && is_file(b)) {
+            if self.stopped() {
+                break;
+            }
+            // Directories may be created, renamed or removed between the groups.
+            if is_file(&group[0]) {
+                self.copy_files(group);
+            } else {
+                self.item(&group[0], &mut dirs);
+            }
+        }
+        self.finish_dirs(dir_ends);
+        self.relock();
+        if self.control.cancel.load(Ordering::Relaxed) {
+            self.abort(AbortReason::Cancelled);
+        }
+        self.sync();
+        if !self.stopped()
+            && let Err(e) = self.versions.clean_up(&self.root)
+        {
+            self.warn(Path::new(""), format!("removing old versions: {e}"));
+        }
+    }
+
+    fn copy_files(&self, items: &[PlanItem]) {
+        let threads = (self.job.behaviour.parallel_copies as usize)
+            .min(items.len())
+            .max(1);
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut dirs = self.dirs();
+            while !self.stopped()
+                && let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed))
+            {
+                self.item(item, &mut dirs);
+            }
+        };
+        if threads == 1 {
+            work();
+            return;
+        }
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(work);
+            }
+        });
+    }
+
+    /// Processes one item and records the result.
+    fn item(&self, item: &PlanItem, dirs: &mut Dirs<'_>) {
+        self.control
+            .current
+            .lock()
+            .expect("no panic while holding the lock")
+            .clone_from(&item.rel_path);
+        let mut tries_left = match item.action {
+            Action::CopyNew | Action::Overwrite => self.job.behaviour.retry,
+            _ => 0,
+        };
+        let result = loop {
+            let before = self.control.bytes_done.load(Ordering::Relaxed);
+            match self.execute_item(item, dirs) {
+                Err(e) if tries_left > 0 && !self.is_fatal(&e) => {
+                    tries_left -= 1;
+                    // Approximate with parallel copies; only used for the display.
+                    self.control.bytes_done.store(before, Ordering::Relaxed);
+                    self.wait(Duration::from_secs(self.job.behaviour.retry_delay_s.into()));
+                }
+                r => break r,
+            }
+        };
+        match result {
+            Ok(true) => {
+                self.state().done.add(item);
+                self.control.items_done.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(e) => self.handle(item, &e),
+        }
+    }
+
+    fn wait(&self, time: Duration) {
+        let end = Instant::now() + time;
+        while !self.stopped() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100).min(time));
+        }
+    }
+
+    fn is_fatal(&self, e: &Fail) -> bool {
+        matches!(e, Fail::Cancelled)
+            || matches!(e.errno(), Some(Errno::NOSPC | Errno::DQUOT | Errno::ROFS))
+    }
+
+    fn handle(&self, item: &PlanItem, e: &Fail) {
+        match e.errno() {
+            _ if matches!(e, Fail::Cancelled) => return self.abort(AbortReason::Cancelled),
+            Some(Errno::NOSPC | Errno::DQUOT) => return self.abort(AbortReason::TargetFull),
+            Some(Errno::ROFS) => return self.abort(AbortReason::TargetLost(e.to_string())),
+            _ => {}
+        }
+        if !item.is_surplus_deletion() && item.action != Action::UpdateMeta {
+            self.copy_failures.fetch_add(1, Ordering::Relaxed);
+        }
+        self.failed(&item.rel_path, e.to_string());
+        // One bad file, or is the whole device gone?
+        if let Err(e) = rustix::fs::fstatvfs(&self.root) {
+            self.abort(AbortReason::TargetLost(e.to_string()));
+        } else if let Err(e) = rustix::fs::fstatvfs(&self.src_root) {
+            self.abort(AbortReason::SourceLost(e.to_string()));
+        }
+    }
+
+    /// Returns whether anything was done.
+    fn execute_item(&self, item: &PlanItem, dirs: &mut Dirs<'_>) -> Result<bool, Fail> {
+        let rel = &item.rel_path;
+        match &item.action {
+            Action::RenameCase => {
+                let from = item.rename_from.as_deref().unwrap_or(rel);
+                let r = self.rename_case(from, rel, dirs);
+                dirs.forget();
+                r?;
+            }
+            Action::CreateDir => {
+                let mode = if self.job.metadata.mode {
+                    Mode::from_raw_mode(self.src_stat(rel)?.st_mode) | Mode::RWXU
+                } else {
+                    Mode::from_raw_mode(0o777)
+                };
+                let p = dirs.place(rel).during("opening the parent directory")?;
+                rustix::fs::mkdirat(&p.dir, &p.name, mode).during("creating the directory")?;
+                dirs.forget();
+                self.created
+                    .lock()
+                    .expect("no panic while holding the lock")
+                    .insert(rel.clone());
+            }
+            Action::CopyNew | Action::Overwrite => match &item.kind {
+                Kind::Symlink { target } => self.create_link(item, target, dirs)?,
+                _ => self.copy_file(item, dirs)?,
+            },
+            Action::UpdateMeta => {
+                let st = self.src_stat(rel)?;
+                let p = dirs.place(rel).during("opening the parent directory")?;
+                self.set_metadata(&p, rel, &st)?;
+            }
+            Action::DeleteFile | Action::DeleteDir => {
+                let r = self.delete(item, dirs);
+                if item.action == Action::DeleteDir {
+                    dirs.forget();
+                }
+                return r;
+            }
+            // `SetDirTimes` is handled in `finish_dirs`.
+            Action::SetDirTimes | Action::Skip(_) | Action::Conflict(_) => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn src_flags(&self) -> AtFlags {
+        if self.follow {
+            AtFlags::empty()
+        } else {
+            AtFlags::SYMLINK_NOFOLLOW
+        }
+    }
+
+    fn src_stat(&self, rel: &Path) -> Result<Stat, Fail> {
+        rustix::fs::statat(&self.src_root, rel, self.src_flags()).during("reading the source")
+    }
+
+    fn open_source(&self, rel: &Path) -> Result<(File, Stat), Fail> {
+        // `NONBLOCK`: do not hang if the file has become a FIFO meanwhile.
+        let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        if !self.follow {
+            flags |= OFlags::NOFOLLOW;
+        }
+        let fd = rustix::fs::openat(&self.src_root, rel, flags, Mode::empty())
+            .during("opening the source")?;
+        let st = rustix::fs::fstat(&fd).during("reading the source")?;
+        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+            return Err(Fail::Other("no longer a regular file in the source".into()));
+        }
+        Ok((File::from(fd), st))
+    }
+
+    fn temp(&self, place: &Place) -> Temp {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        Temp(Some(place.sibling(temp_name(id))))
+    }
+
+    fn copy_file(&self, item: &PlanItem, dirs: &mut Dirs<'_>) -> Result<(), Fail> {
+        let rel = &item.rel_path;
+        let (src, before) = self.open_source(rel)?;
+        let place = dirs.place(rel).during("opening the parent directory")?;
+        let old = self.old_entry(item, &place)?;
+
+        let temp = self.temp(&place);
+        let keep_mode = self.job.metadata.mode && self.plan.info.unix_permissions;
+        // Not readable by others before the final permissions are set.
+        let mode = Mode::from_raw_mode(if keep_mode { 0o600 } else { 0o666 });
+        let dst = temp.create(mode).during("creating the temporary file")?;
+        let copied = self.copy_data(&src, &dst, &before)?;
+        let after = rustix::fs::fstat(&src).during("reading the source")?;
+        let id = |s: &Stat| (s.st_size, s.st_mtime, s.st_mtime_nsec);
+        let changed = id(&before) != id(&after) || copied != size(&before);
+
+        if self.job.behaviour.fsync == FsyncMode::PerFile || self.flush_early(copied) {
+            rustix::fs::fsync(&dst).during("writing to the device")?;
+        }
+        drop(dst);
+        if let Some(old) = &old
+            && !keep_mode
+            && self.plan.info.unix_permissions
+        {
+            let mode = Mode::from_raw_mode(old.st_mode);
+            let t = temp.place();
+            rustix::fs::chmodat(&t.dir, &t.name, mode, AtFlags::empty())
+                .during("keeping the permissions")?;
+        }
+        self.set_metadata(temp.place(), rel, &before)?;
+        self.replace(old.is_some(), temp, &place, rel)?;
+        // After closing and renaming: some network filesystems change the time then.
+        if self.job.metadata.times || self.job.compare.method == CompareMethod::SizeMtime {
+            let mut time = before;
+            if changed {
+                // The contents may be inconsistent. With a wrong time, the file is copied
+                // again in the next run even if the change was within the tolerance.
+                time.st_mtime -= 36 * 3600 + 1800;
+            }
+            if let Err(e) = set_mtime(&place, &time) {
+                self.warn(rel, format!("setting the time: {e}"));
+            }
+        }
+        if changed {
+            self.warn(
+                rel,
+                "changed while it was copied; it will be copied again in the next run".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// On network filesystems, write errors only show up when the data is sent. For small
+    /// files, waiting for the server each time would take much longer than copying them;
+    /// `sync` reports their errors at the end.
+    fn flush_early(&self, bytes: u64) -> bool {
+        self.job.behaviour.fsync != FsyncMode::Off
+            && bytes >= 8 << 20
+            && ["nfs", "cifs", "smb"]
+                .iter()
+                .any(|t| self.plan.info.fs_type.starts_with(t))
+    }
+
+    /// The entry that is to be replaced. If the target no longer is as planned, nothing
+    /// is overwritten.
+    fn old_entry(&self, item: &PlanItem, place: &Place) -> Result<Option<Stat>, Fail> {
+        match place.stat() {
+            Ok(st) if item.action == Action::Overwrite => Ok(Some(st)),
+            Ok(_) => Err(Fail::Other(
+                "something with this name appeared in the target after planning".into(),
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).during("reading the target"),
+        }
+    }
+
+    /// Puts the finished temporary entry in its place.
+    fn replace(&self, exists: bool, temp: Temp, place: &Place, rel: &Path) -> Result<(), Fail> {
+        if exists
+            && self.job.delete.mode == DeleteMode::Versioned
+            && self.job.delete.version_overwritten
+        {
+            self.versions.keep_copy(self, place, rel)?;
+        }
+        temp.rename_to(place).during("renaming the temporary file")
+    }
+
+    fn create_link(&self, item: &PlanItem, target: &Path, dirs: &mut Dirs<'_>) -> Result<(), Fail> {
+        let rel = &item.rel_path;
+        let st = self.src_stat(rel)?;
+        let place = dirs.place(rel).during("opening the parent directory")?;
+        let old = self.old_entry(item, &place)?;
+        let temp = self.temp(&place);
+        let t = temp.place();
+        rustix::fs::symlinkat(target, &t.dir, &t.name).during("creating the link")?;
+        self.set_metadata(t, rel, &st)?;
+        // Not every filesystem stores times of links, and they are not compared.
+        let _ = set_mtime(t, &st);
+        self.replace(old.is_some(), temp, &place, rel)
+    }
+
+    /// Owner, permissions and extended attributes. Problems are only warnings, because the
+    /// contents are more important; except for the owner with `owner = always`.
+    fn set_metadata(&self, place: &Place, rel: &Path, st: &Stat) -> Result<(), Fail> {
+        let m = &self.job.metadata;
+        let info = &self.plan.info;
+        // First: changing the owner may clear bits of the permissions.
+        if m.owner == OwnerMode::Always
+            || (m.owner == OwnerMode::IfPossible && info.unix_permissions)
+        {
+            self.set_owner(place, rel, st)?;
+        }
+        if rustix::fs::FileType::from_raw_mode(st.st_mode).is_symlink() {
+            return Ok(());
+        }
+        if m.mode && info.unix_permissions {
+            let mode = Mode::from_raw_mode(st.st_mode);
+            if let Err(e) = rustix::fs::chmodat(&place.dir, &place.name, mode, AtFlags::empty()) {
+                self.warn(rel, format!("setting the permissions: {e}"));
+            }
+        }
+        let sel = XattrSelection {
+            user: m.xattr && info.xattrs,
+            acl: m.acl && info.xattrs,
+        };
+        if sel.any() {
+            let from = proc_path(&self.src_root, rel);
+            if let Err(e) = xattr::copy(&from, self.follow, &place.proc_path(), sel) {
+                self.warn(rel, format!("copying the extended attributes: {e}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_owner(&self, place: &Place, rel: &Path, st: &Stat) -> Result<(), Fail> {
+        let now = place.stat().during("reading the target")?;
+        if (now.st_uid, now.st_gid) == (st.st_uid, st.st_gid) {
+            return Ok(());
+        }
+        let chown = |uid, gid| {
+            rustix::fs::chownat(&place.dir, &place.name, uid, gid, AtFlags::SYMLINK_NOFOLLOW)
+        };
+        let gid = Some(Gid::from_raw(st.st_gid));
+        let Err(e) = chown(Some(Uid::from_raw(st.st_uid)), gid) else {
+            return Ok(());
+        };
+        if self.job.metadata.owner == OwnerMode::Always {
+            // The contents are copied regardless, but the run counts as failed.
+            self.failed(rel, format!("setting the owner: {e}"));
+        } else {
+            // Own groups can be set without special permissions.
+            let _ = chown(None, gid);
+            self.state().owner_skipped = true;
+        }
+        Ok(())
+    }
+
+    /// Copies the contents and returns their size.
+    pub(crate) fn copy_data(&self, src: &File, dst: &File, st: &Stat) -> Result<u64, Fail> {
+        let len = size(st);
+        // Shares the data on btrfs and XFS; fails at once everywhere else.
+        if len > 0 && rustix::fs::ioctl_ficlone(dst, src).is_ok() {
+            self.control.bytes_done.fetch_add(len, Ordering::Relaxed);
+            return Ok(size(&rustix::fs::fstat(dst).during("copying")?));
+        }
+        let mut copier = Copier {
+            run: self,
+            src,
+            dst,
+            in_kernel: true,
+            // Many files are empty; do not prepare a large buffer for them.
+            buffer: vec![0; usize::try_from(len).unwrap_or(BUFFER).clamp(4096, BUFFER)],
+        };
+        // Fewer blocks than the size requires: holes (or compression).
+        if u64::try_from(st.st_blocks).unwrap_or(0) * 512 < len
+            && let Some(end) = copier.sparse(len)?
+        {
+            return Ok(end);
+        }
+        copier.range(0, u64::MAX)
+    }
+
+    fn delete(&self, item: &PlanItem, dirs: &mut Dirs<'_>) -> Result<bool, Fail> {
+        let rel = &item.rel_path;
+        if let Some(replacement) = &item.makes_way_for {
+            if !self.is_way_clear(replacement) {
+                return Ok(false);
+            }
+        } else {
+            if self.plan.deletions_postponed() || self.copy_failures.load(Ordering::Relaxed) > 0 {
+                self.state().postponed += 1;
+                return Ok(false);
+            }
+            if !self.source_still_there() {
+                return Ok(false);
+            }
+            // The scan may be a while ago. With `delete_excluded_in_target`, the entry may
+            // well exist in the source.
+            if !self.job.filter.delete_excluded_in_target {
+                let there = rustix::fs::statat(&self.src_root, rel, AtFlags::SYMLINK_NOFOLLOW);
+                match there {
+                    Ok(_) => {
+                        self.warn(
+                            rel,
+                            "not deleted, because it exists in the source now".into(),
+                        );
+                        return Ok(false);
+                    }
+                    Err(Errno::NOENT | Errno::NOTDIR) => {}
+                    Err(e) => return Err(e).during("checking the source before deleting"),
+                }
+            }
+        }
+        let place = match dirs.place(rel) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).during("opening the parent directory"),
+        };
+        if !place.exists().during("reading the target")? {
+            return Ok(false);
+        }
+        let versioned = self.job.delete.mode == DeleteMode::Versioned;
+        if item.action == Action::DeleteDir {
+            if versioned {
+                self.versions.create_dir(&self.root, rel)?;
+            }
+            place.rmdir().during("deleting the directory")?;
+        } else if versioned {
+            self.versions.take(self, &place, rel)?;
+        } else {
+            place.unlink().during("deleting")?;
+        }
+        Ok(true)
+    }
+
+    /// Entries only make way if their replacement can be read. That it cannot is reported
+    /// when it is to be copied.
+    fn is_way_clear(&self, replacement: &Path) -> bool {
+        let mut known = self
+            .way_clear
+            .lock()
+            .expect("no panic while holding the lock");
+        *known.entry(replacement.to_owned()).or_insert_with(|| {
+            self.src_stat(replacement).is_ok_and(|st| {
+                match rustix::fs::FileType::from_raw_mode(st.st_mode) {
+                    rustix::fs::FileType::RegularFile => self.open_source(replacement).is_ok(),
+                    _ => true,
+                }
+            })
+        })
+    }
+
+    /// Checked once before the first deletion: a source that has become empty since the
+    /// scan must not empty the target.
+    fn source_still_there(&self) -> bool {
+        if self.source_checked.load(Ordering::Relaxed) {
+            return true;
+        }
+        let found = rustix::fs::Dir::read_from(&self.src_root).and_then(|mut d| {
+            while let Some(e) = d.read() {
+                if !matches!(e?.file_name().to_bytes(), b"." | b"..") {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        });
+        match found {
+            Ok(true) => {
+                self.source_checked.store(true, Ordering::Relaxed);
+                return true;
+            }
+            Ok(false) => self.abort(AbortReason::SourceLost("it is empty now".into())),
+            Err(e) => self.abort(AbortReason::SourceLost(e.to_string())),
+        }
+        false
+    }
+
+    fn rename_case(&self, from: &Path, to: &Path, dirs: &mut Dirs<'_>) -> Result<(), Fail> {
+        let what = "renaming";
+        let from = dirs.place(from).during("opening the parent directory")?;
+        let to = from.sibling(to.file_name().unwrap_or_default());
+        let id = |s: Stat| (s.st_dev, s.st_ino);
+        let same = match to.stat() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return from.rename_to(&to).during(what);
+            }
+            Err(e) => return Err(e).during("reading the target"),
+            Ok(st) => id(st) == id(from.stat().during("reading the target")?),
+        };
+        if !same {
+            return Err(Fail::Other(
+                "the new name appeared in the target after planning".into(),
+            ));
+        }
+        // Both names refer to the same entry. Not every filesystem changes the case of a
+        // name directly.
+        let renamed = from.rename_to(&to).is_ok() && {
+            let mut list = rustix::fs::Dir::read_from(&*to.dir).during(what)?;
+            let wanted = std::os::unix::ffi::OsStrExt::as_bytes(to.name.as_os_str());
+            std::iter::from_fn(|| list.read())
+                .any(|e| e.is_ok_and(|e| e.file_name().to_bytes() == wanted))
+        };
+        if !renamed {
+            // Not the name of a temporary file: those are deleted if they are left over.
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let between = from.sibling(format!(".artsync-rename-{id:016x}"));
+            from.rename_to(&between).during(what)?;
+            if let Err(e) = between.rename_to(&to) {
+                let _ = between.rename_to(&from);
+                return Err(e).during(what);
+            }
+        }
+        Ok(())
+    }
+
+    /// Final permissions and times of directories, children first.
+    fn finish_dirs(&self, items: &[PlanItem]) {
+        // Without write access for the parent, which may already have its final permissions.
+        let mut dirs = Dirs::new(&self.root, self.job.behaviour.one_filesystem, None);
+        let mut created = std::mem::take(
+            &mut *self
+                .created
+                .lock()
+                .expect("no panic while holding the lock"),
+        );
+        let planned: BTreeSet<&Path> = items.iter().map(|i| i.rel_path.as_path()).collect();
+        // After an abort (or without `metadata.times`) directories need their permissions
+        // nevertheless; their times are left for the next run.
+        for rel in created.iter().rev() {
+            if self.stopped() || !planned.contains(rel.as_path()) {
+                let r = self.src_stat(rel).and_then(|st| {
+                    let p = dirs.place(rel).during("opening the parent directory")?;
+                    self.set_metadata(&p, rel, &st)
+                });
+                if let Err(e) = r {
+                    self.warn(rel, e.to_string());
+                }
+            }
+        }
+        for item in items {
+            if self.stopped() {
+                return;
+            }
+            let rel = &item.rel_path;
+            let is_new = created.remove(rel);
+            let r: Result<(), Fail> = (|| {
+                let st = self.src_stat(rel)?;
+                let place = dirs.place(rel).during("opening the parent directory")?;
+                if is_new || item.action == Action::UpdateMeta {
+                    self.set_metadata(&place, rel, &st)?;
+                    if self.job.metadata.mode {
+                        self.unlocked().remove(rel);
+                    }
+                }
+                if let Some(mode) = self.unlocked().remove(rel) {
+                    rustix::fs::chmodat(&place.dir, &place.name, mode, AtFlags::empty())
+                        .during("restoring the permissions")?;
+                }
+                if self.job.metadata.times {
+                    set_mtime(&place, &st).during("setting the time")?;
+                }
+                Ok(())
+            })();
+            match r {
+                Ok(()) => {
+                    self.state().done.add(item);
+                    self.control.items_done.fetch_add(1, Ordering::Relaxed);
+                }
+                // The directory could not be created, which has been reported.
+                Err(e) if e.errno() == Some(Errno::NOENT) => {}
+                Err(e) => self.warn(rel, e.to_string()),
+            }
+        }
+    }
+
+    fn unlocked(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Mode>> {
+        self.unlocked
+            .lock()
+            .expect("no panic while holding the lock")
+    }
+
+    /// Restores permissions of directories that were made writable and are not part of the
+    /// plan, or were not reached.
+    fn relock(&self) {
+        let mut dirs = Dirs::new(&self.root, self.job.behaviour.one_filesystem, None);
+        let left = std::mem::take(&mut *self.unlocked());
+        for (rel, mode) in left.iter().rev() {
+            let r = dirs.place(rel).and_then(|p| {
+                Ok(rustix::fs::chmodat(
+                    &p.dir,
+                    &p.name,
+                    *mode,
+                    AtFlags::empty(),
+                )?)
+            });
+            match r {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    self.warn(rel, format!("restoring the permissions: {e}"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Waits until everything is on the device; only then may it be unplugged.
+    fn sync(&self) {
+        if self.job.behaviour.fsync == FsyncMode::Off {
+            return;
+        }
+        let r = rustix::fs::syncfs(&self.root)
+            .map_err(io::Error::from)
+            .and_then(|()| self.versions.sync());
+        if let Err(e) = r {
+            self.failed(
+                Path::new(""),
+                format!("writing to the device: {e}; files copied in this run may be incomplete"),
+            );
+        }
+    }
+}
+
+struct Copier<'a> {
+    run: &'a Run<'a>,
+    src: &'a File,
+    dst: &'a File,
+    in_kernel: bool,
+    buffer: Vec<u8>,
+}
+
+impl Copier<'_> {
+    /// Copies only the parts that contain data. `None` if holes cannot be found.
+    fn sparse(&mut self, len: u64) -> Result<Option<u64>, Fail> {
+        use rustix::fs::SeekFrom::{Data, Hole};
+        let mut pos = 0;
+        while pos < len {
+            let start = match rustix::fs::seek(self.src, Data(pos)) {
+                Ok(p) => p,
+                Err(Errno::NXIO) => break,
+                Err(_) if pos == 0 => return Ok(None),
+                Err(e) => return Err(e).during("reading the source"),
+            };
+            let end = rustix::fs::seek(self.src, Hole(start)).during("reading the source")?;
+            self.count(start.min(len) - pos);
+            let copied = self.range(start, end)?;
+            pos = end;
+            if copied < end {
+                // Truncated meanwhile; the caller notices that the size differs.
+                return Ok(Some(copied));
+            }
+        }
+        // The rest is a hole. At the same time, this sets the size.
+        self.count(len.saturating_sub(pos));
+        rustix::fs::ftruncate(self.dst, len.max(pos)).during("writing")?;
+        Ok(Some(len.max(pos)))
+    }
+
+    fn count(&self, bytes: u64) {
+        self.run
+            .control
+            .bytes_done
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Copies from `pos` to `end` or the end of the file and returns where it stopped.
+    fn range(&mut self, mut pos: u64, end: u64) -> Result<u64, Fail> {
+        let start = pos;
+        while pos < end {
+            if self.run.stopped() {
+                return Err(Fail::Cancelled);
+            }
+            let want = usize::try_from(end - pos).unwrap_or(usize::MAX).min(CHUNK);
+            let n = if self.in_kernel {
+                let (mut from, mut to) = (pos, pos);
+                match rustix::fs::copy_file_range(
+                    self.src,
+                    Some(&mut from),
+                    self.dst,
+                    Some(&mut to),
+                    want,
+                ) {
+                    // Some filesystems wrongly report the end of the file.
+                    Ok(0) if pos == start => {
+                        self.in_kernel = false;
+                        continue;
+                    }
+                    Ok(n) => n,
+                    Err(Errno::INTR) => continue,
+                    Err(
+                        Errno::XDEV
+                        | Errno::NOSYS
+                        | Errno::INVAL
+                        | Errno::OPNOTSUPP
+                        | Errno::PERM
+                        | Errno::BADF,
+                    ) => {
+                        self.in_kernel = false;
+                        continue;
+                    }
+                    Err(e) => return Err(e).during("copying"),
+                }
+            } else {
+                let part_len = want.min(self.buffer.len());
+                let part = &mut self.buffer[..part_len];
+                match self.src.read_at(part, pos) {
+                    Ok(n) => {
+                        self.dst.write_all_at(&part[..n], pos).during("writing")?;
+                        n
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e).during("reading the source"),
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            pos += n as u64;
+            self.count(n as u64);
+        }
+        Ok(pos)
+    }
+}
+
+/// A temporary entry that is removed unless it was renamed.
+struct Temp(Option<Place>);
+
+impl Temp {
+    fn place(&self) -> &Place {
+        self.0.as_ref().expect("only taken by `rename_to`")
+    }
+
+    fn create(&self, mode: Mode) -> io::Result<File> {
+        let p = self.place();
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        Ok(File::from(rustix::fs::openat(
+            &p.dir, &p.name, flags, mode,
+        )?))
+    }
+
+    fn rename_to(mut self, place: &Place) -> io::Result<()> {
+        self.place().rename_to(place)?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = p.unlink();
+        }
+    }
+}
+
+pub(crate) fn size(st: &Stat) -> u64 {
+    u64::try_from(st.st_size).unwrap_or(0)
+}
+
+pub(crate) fn set_mtime(place: &Place, st: &Stat) -> io::Result<()> {
+    let times = Timestamps {
+        last_access: Timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_OMIT,
+        },
+        last_modification: Timespec {
+            tv_sec: st.st_mtime,
+            tv_nsec: st.st_mtime_nsec as _,
+        },
+    };
+    Ok(rustix::fs::utimensat(
+        &place.dir,
+        &place.name,
+        &times,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?)
+}
+
+/// What the versions need to copy files to another filesystem.
+pub(crate) trait CopyData {
+    fn root(&self) -> &OwnedFd;
+    fn copy(&self, src: &File, dst: &File, st: &Stat) -> Result<u64, Fail>;
+}
+
+impl CopyData for Run<'_> {
+    fn root(&self) -> &OwnedFd {
+        &self.root
+    }
+
+    fn copy(&self, src: &File, dst: &File, st: &Stat) -> Result<u64, Fail> {
+        let before = self.control.bytes_done.load(Ordering::Relaxed);
+        let r = self.copy_data(src, dst, st);
+        self.control.bytes_done.store(before, Ordering::Relaxed);
+        r
+    }
+}

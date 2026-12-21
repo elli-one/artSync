@@ -9,6 +9,8 @@ use artsync_config::{Job, save_job};
 fn artsync(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_artsync"))
         .args(args)
+        // Not the history of the user who runs the tests.
+        .env("XDG_STATE_HOME", "/nonexistent")
         .output()
         .unwrap()
 }

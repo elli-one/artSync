@@ -10,6 +10,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use crate::mounts::{Mounts, resolve};
+
 /// What is known about the filesystem below the target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetInfo {
@@ -60,9 +62,10 @@ impl TargetInfo {
     /// directory decides.
     pub fn detect(target: &Path) -> io::Result<Self> {
         let existing = closest_existing(target)?;
-        let (fs_type, options) = fs::read("/proc/self/mountinfo")
-            .ok()
-            .and_then(|text| find_mount(&text, &existing))
+        let mounts = Mounts::read();
+        let (fs_type, options) = mounts
+            .containing(&existing)
+            .map(|m| (m.fs_type.clone(), m.options.clone()))
             .unwrap_or_default();
         let mut info = Self::from_mount(&fs_type, &options);
         // Only the target itself is probed: a parent may be on another filesystem or
@@ -149,9 +152,10 @@ impl TargetInfo {
     }
 }
 
-fn closest_existing(path: &Path) -> io::Result<PathBuf> {
+/// The path itself or its closest existing parent, without symlinks.
+pub(crate) fn closest_existing(path: &Path) -> io::Result<PathBuf> {
     let mut last = io::Error::from(io::ErrorKind::NotFound);
-    for p in path.ancestors() {
+    for p in resolve(path)?.ancestors() {
         match fs::canonicalize(p) {
             Ok(p) => return Ok(p),
             Err(e) if e.kind() == io::ErrorKind::NotFound => last = e,
@@ -159,56 +163,6 @@ fn closest_existing(path: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(last)
-}
-
-/// Finds the mount containing `path` (absolute, without symlinks) and returns its
-/// filesystem type and the options of the filesystem.
-fn find_mount(mountinfo: &[u8], path: &Path) -> Option<(String, String)> {
-    let mut best: Option<(usize, String, String)> = None;
-    for line in mountinfo.split(|&b| b == b'\n') {
-        // id parent major:minor root mount-point options [tags…] - type source super-options
-        let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
-        let Some(sep) = fields.iter().position(|f| *f == b"-") else {
-            continue;
-        };
-        let (Some(mount), Some(fs_type), Some(opts)) =
-            (fields.get(4), fields.get(sep + 1), fields.get(sep + 3))
-        else {
-            continue;
-        };
-        let mount = unescape(mount);
-        let len = mount.len();
-        // The last of several mounts on the same directory is the visible one.
-        if path.starts_with(&mount) && best.as_ref().is_none_or(|(l, ..)| len >= *l) {
-            best = Some((
-                len,
-                String::from_utf8_lossy(fs_type).into_owned(),
-                String::from_utf8_lossy(opts).into_owned(),
-            ));
-        }
-    }
-    best.map(|(_, t, o)| (t, o))
-}
-
-/// Decodes the octal escapes (`\040` = space) used in `mountinfo`.
-fn unescape(field: &[u8]) -> OsString {
-    let mut out = Vec::with_capacity(field.len());
-    let mut i = 0;
-    while i < field.len() {
-        let octal = (field[i] == b'\\')
-            .then(|| field.get(i + 1..i + 4))
-            .flatten()
-            .and_then(|d| std::str::from_utf8(d).ok())
-            .and_then(|d| u8::from_str_radix(d, 8).ok());
-        if let Some(b) = octal {
-            out.push(b);
-            i += 4;
-        } else {
-            out.push(field[i]);
-            i += 1;
-        }
-    }
-    OsString::from_vec(out)
 }
 
 /// Number of directories searched for a name that contains letters.
@@ -273,18 +227,6 @@ fn swap_case(name: &OsStr) -> Option<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mount_is_found_by_longest_prefix() {
-        let info = b"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
-            30 22 8:17 / /media/usb\\040disk rw,relatime shared:5 - exfat /dev/sdb1 rw,uid=1000\n\
-            31 22 8:33 / /media/usb rw - vfat /dev/sdc1 rw\n";
-        let find = |p: &str| find_mount(info, Path::new(p)).unwrap().0;
-        assert_eq!(find("/home/user"), "ext4");
-        assert_eq!(find("/media/usb disk/backup"), "exfat");
-        assert_eq!(find("/media/usb/backup"), "vfat");
-        assert_eq!(find("/media/usb-other"), "ext4");
-    }
 
     #[test]
     fn properties_from_mount() {

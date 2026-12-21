@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use artsync_config::{DeleteMode, Job, Paths, load_job, load_tree};
 use artsync_core::format::human_bytes;
+use artsync_core::history;
 use artsync_core::plan::Count;
 use artsync_core::{Action, DiffKind, DiffReasons, Kind, Plan, PlanItem, PlanOptions, plan_job};
 
@@ -26,6 +27,9 @@ pub struct PlanArgs {
     /// Also list directories whose time is only set because their contents change.
     #[arg(long)]
     all: bool,
+    /// Delete surplus entries before copying (if there is not enough space otherwise).
+    #[arg(long)]
+    delete_first: bool,
     /// Number of threads per scan (default: number of CPUs).
     #[arg(long)]
     threads: Option<usize>,
@@ -35,9 +39,11 @@ pub struct PlanArgs {
 }
 
 pub fn cmd_plan(a: PlanArgs) -> Result<ExitCode> {
-    let (id, job) = find_job(&a.job, a.dir.as_deref())?;
-    let opts = PlanOptions { threads: a.threads };
-    let plan = crate::with_progress(!a.json, |control| plan_job(&id, &job, &opts, control))?;
+    let found = find_job(&a.job, a.dir.as_deref())?;
+    let opts = plan_options(&found, a.threads, a.delete_first);
+    let plan = crate::with_progress(!a.json, |control| {
+        plan_job(&found.id, &found.job, &opts, control)
+    })?;
 
     let stdout = io::stdout();
     let color = stdout.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
@@ -70,8 +76,41 @@ pub fn cmd_plan(a: PlanArgs) -> Result<ExitCode> {
     })
 }
 
+pub struct FoundJob {
+    pub id: String,
+    pub job: Job,
+    /// Absolute path of the job file; identifies the job in the history.
+    pub file: PathBuf,
+}
+
+impl FoundJob {
+    fn new(id: String, job: Job, file: &Path) -> Self {
+        let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_owned());
+        Self { id, job, file }
+    }
+}
+
+/// The options for `plan_job`, including the devices of the last run.
+pub fn plan_options(found: &FoundJob, threads: Option<usize>, delete_first: bool) -> PlanOptions {
+    let last = Paths::from_env()
+        .and_then(|p| history::last_runs(&p.history_file()).ok())
+        .and_then(|mut runs| runs.remove(&found.file));
+    let (job, last) = (&found.job, last.as_ref());
+    PlanOptions {
+        threads,
+        delete_first,
+        // Only comparable as long as the paths are the same.
+        last_source_device: last
+            .filter(|r| r.source == job.source)
+            .and_then(|r| r.source_device.clone()),
+        last_target_device: last
+            .filter(|r| r.target == job.target)
+            .and_then(|r| r.target_device.clone()),
+    }
+}
+
 /// Finds a job by path, by ID (`group/job`) or by its unique name.
-fn find_job(spec: &str, dir: Option<&Path>) -> Result<(String, Job)> {
+pub fn find_job(spec: &str, dir: Option<&Path>) -> Result<FoundJob> {
     let path = Path::new(spec);
     if path.extension().is_some_and(|e| e == "json") || path.is_file() {
         let id = path
@@ -79,7 +118,7 @@ fn find_job(spec: &str, dir: Option<&Path>) -> Result<(String, Job)> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        return Ok((id, load_job(path)?));
+        return Ok(FoundJob::new(id, load_job(path)?, path));
     }
     let dir = match dir {
         Some(d) => d.to_owned(),
@@ -87,7 +126,7 @@ fn find_job(spec: &str, dir: Option<&Path>) -> Result<(String, Job)> {
     };
     let tree = load_tree(&dir);
     if let Some(e) = tree.jobs.iter().find(|e| e.id() == spec) {
-        return Ok((spec.to_owned(), e.job.clone()));
+        return Ok(FoundJob::new(spec.to_owned(), e.job.clone(), &e.path));
     }
     // A broken job file explains why the job is missing.
     let file = dir.join(format!("{spec}.json"));
@@ -96,7 +135,7 @@ fn find_job(spec: &str, dir: Option<&Path>) -> Result<(String, Job)> {
     }
     let mut named = tree.jobs.iter().filter(|e| e.job.name == spec);
     match (named.next(), named.next()) {
-        (Some(e), None) => Ok((e.id(), e.job.clone())),
+        (Some(e), None) => Ok(FoundJob::new(e.id(), e.job.clone(), &e.path)),
         (Some(a), Some(b)) => bail!(
             "several jobs are named {spec:?}, e.g. {} and {}",
             a.id(),
@@ -106,9 +145,9 @@ fn find_job(spec: &str, dir: Option<&Path>) -> Result<(String, Job)> {
     }
 }
 
-const RED: &str = "31";
-const GREEN: &str = "32";
-const YELLOW: &str = "33";
+pub const RED: &str = "31";
+pub const GREEN: &str = "32";
+pub const YELLOW: &str = "33";
 const BLUE: &str = "34";
 const CYAN: &str = "36";
 const DIM: &str = "2";
@@ -122,15 +161,12 @@ pub fn paint(color: bool, code: &str, text: &str) -> String {
 }
 
 fn print_text(out: &mut impl Write, plan: &Plan, a: &PlanArgs, color: bool) -> io::Result<()> {
-    let paint = |code: &str, text: &str| paint(color, code, text);
     writeln!(
         out,
         "{} (dry run, nothing is changed)",
         printable(&plan.job_name)
     )?;
-    writeln!(out, "  source  {}", show(&plan.source))?;
-    writeln!(out, "  target  {}", show(&plan.target))?;
-    writeln!(out)?;
+    print_paths(out, plan)?;
 
     if !a.summary {
         let mut any = false;
@@ -138,18 +174,7 @@ fn print_text(out: &mut impl Write, plan: &Plan, a: &PlanArgs, color: bool) -> i
             if !a.all && is_consequence(item) {
                 continue;
             }
-            let (label, code) = label(item, plan.delete_mode);
-            write!(
-                out,
-                "{}  {}",
-                paint(code, &format!("{label:<9}")),
-                describe(item)
-            )?;
-            let details = details(item);
-            if !details.is_empty() {
-                write!(out, "  {}", paint(DIM, &format!("({details})")))?;
-            }
-            writeln!(out)?;
+            print_item(out, plan, item, color)?;
             any = true;
         }
         if any {
@@ -157,6 +182,40 @@ fn print_text(out: &mut impl Write, plan: &Plan, a: &PlanArgs, color: bool) -> i
         }
     }
 
+    print_summary(out, plan, color)
+}
+
+pub fn print_paths(out: &mut impl Write, plan: &Plan) -> io::Result<()> {
+    writeln!(out, "  source  {}", show(&plan.source))?;
+    writeln!(out, "  target  {}", show(&plan.target))?;
+    writeln!(out)
+}
+
+pub fn print_item(
+    out: &mut impl Write,
+    plan: &Plan,
+    item: &PlanItem,
+    color: bool,
+) -> io::Result<()> {
+    let paint = |code: &str, text: &str| paint(color, code, text);
+    let (label, code) = label(item, plan.delete_mode);
+    write!(
+        out,
+        "{}  {}",
+        paint(code, &format!("{label:<9}")),
+        describe(item)
+    )?;
+    let details = details(item);
+    if !details.is_empty() {
+        write!(out, "  {}", paint(DIM, &format!("({details})")))?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+/// Number of entries per action, space and warnings.
+pub fn print_summary(out: &mut impl Write, plan: &Plan, color: bool) -> io::Result<()> {
+    let paint = |code: &str, text: &str| paint(color, code, text);
     let s = &plan.summary;
     if !s.has_changes() {
         writeln!(out, "Nothing to do.")?;

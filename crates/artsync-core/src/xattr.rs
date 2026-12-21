@@ -1,9 +1,9 @@
-//! Reading extended attributes for the comparison.
+//! Extended attributes: reading them for the comparison and copying them.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rustix::fs::{getxattr, lgetxattr, listxattr, llistxattr};
+use rustix::fs::{XattrFlags, getxattr, lgetxattr, listxattr, llistxattr, lremovexattr, lsetxattr};
 use rustix::io::Errno;
 
 /// Which attributes are compared.
@@ -59,4 +59,19 @@ pub fn read(
         out.insert(name, buf[..n].to_vec());
     }
     Ok(out)
+}
+
+/// Makes the selected attributes of `to` equal to those of `from`.
+pub fn copy(from: &Path, follow: bool, to: &Path, sel: XattrSelection) -> Result<(), Errno> {
+    let wanted = read(from, follow, sel)?;
+    let present = read(to, false, sel)?;
+    for name in present.keys().filter(|n| !wanted.contains_key(*n)) {
+        lremovexattr(to, name.as_slice())?;
+    }
+    for (name, value) in &wanted {
+        if present.get(name) != Some(value) {
+            lsetxattr(to, name.as_slice(), value, XattrFlags::empty())?;
+        }
+    }
+    Ok(())
 }

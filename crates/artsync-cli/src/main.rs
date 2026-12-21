@@ -1,6 +1,7 @@
 mod import;
 mod jobs;
 mod plan;
+mod run;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,10 +29,12 @@ enum Command {
     Scan(ScanArgs),
     /// Show what a run of a job would do (dry run); nothing is changed.
     Plan(plan::PlanArgs),
+    /// Execute a job: make the target a mirror of the source.
+    Run(run::RunArgs),
     /// List configured items as a table.
     #[command(subcommand)]
     List(ListCommand),
-    /// List the IDs of the configured jobs, as used by `plan`.
+    /// List the IDs of the configured jobs, as used by `plan` and `run`.
     Jobs(jobs::JobsArgs),
     /// Take over jobs of other programs.
     #[command(subcommand)]
@@ -124,6 +127,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Scan(a) => cmd_scan(a),
         Command::Plan(a) => plan::cmd_plan(a),
+        Command::Run(a) => run::cmd_run(a),
         Command::List(ListCommand::Jobs(a)) => jobs::cmd_list_jobs(a),
         Command::Jobs(a) => jobs::cmd_jobs(a),
         Command::Import(ImportCommand::Ffs(a)) => import::cmd_ffs(a),

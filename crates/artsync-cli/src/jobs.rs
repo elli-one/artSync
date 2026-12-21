@@ -1,11 +1,13 @@
 //! `artsync list jobs` and `artsync jobs`: the configured jobs.
 
+use std::collections::HashMap;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use artsync_config::{JobEntry, JobTree, Paths, load_tree};
+use artsync_core::history::{self, Record};
 use unicode_width::UnicodeWidthStr;
 
 use crate::plan::{printable, show};
@@ -36,7 +38,14 @@ pub fn cmd_jobs(a: JobsArgs) -> Result<ExitCode> {
 
 /// Table with aligned columns, sorted by name.
 pub fn cmd_list_jobs(a: JobsArgs) -> Result<ExitCode> {
-    list(a, |out, tree| write_table(out, &tree.jobs))
+    let runs = match Paths::from_env() {
+        Some(p) => {
+            let file = p.history_file();
+            history::last_runs(&file).with_context(|| format!("reading {}", file.display()))?
+        }
+        None => HashMap::new(),
+    };
+    list(a, |out, tree| write_table(out, &tree.jobs, &runs))
 }
 
 /// Loads the jobs, prints them with `print` and reports broken job files.
@@ -71,7 +80,11 @@ fn list(
     })
 }
 
-fn write_table(out: &mut dyn Write, jobs: &[JobEntry]) -> io::Result<()> {
+fn write_table(
+    out: &mut dyn Write,
+    jobs: &[JobEntry],
+    runs: &HashMap<PathBuf, Record>,
+) -> io::Result<()> {
     if jobs.is_empty() {
         return Ok(());
     }
@@ -80,7 +93,7 @@ fn write_table(out: &mut dyn Write, jobs: &[JobEntry]) -> io::Result<()> {
 
     let mut rows = vec![["NAME", "SOURCE", "TARGET", "LAST RUN"].map(str::to_owned)];
     rows.extend(jobs.iter().map(|e| {
-        let mut last = last_run(e).unwrap_or_else(|| "never".into());
+        let mut last = last_run(e, runs).unwrap_or_else(|| "never".into());
         if !e.job.enabled {
             last.push_str("  [disabled]");
         }
@@ -104,9 +117,10 @@ fn write_table(out: &mut dyn Write, jobs: &[JobEntry]) -> io::Result<()> {
     Ok(())
 }
 
-/// When the job was last executed. There is no command that executes jobs yet, hence no
-/// history either; phase 3/4 will read it from `history.jsonl` in the state directory
-/// (spec 05, "Log"). A dry run does not count.
-fn last_run(_job: &JobEntry) -> Option<String> {
-    None
+/// When the job was last executed, and with which result. A dry run does not count.
+fn last_run(job: &JobEntry, runs: &HashMap<PathBuf, Record>) -> Option<String> {
+    let file = std::fs::canonicalize(&job.path).ok()?;
+    let r = runs.get(&file)?;
+    let time = r.started.to_zoned_datetime(jiff::tz::TimeZone::system());
+    Some(format!("{}  {}", time.strftime("%Y-%m-%d %H:%M"), r.status))
 }

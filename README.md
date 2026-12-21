@@ -15,15 +15,16 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | 0 | Workspace, job model (JSON), validation | done |
 | 1 | Filters (glob + FreeFileSync syntax), parallel sorted scanner, `artsync scan` | first version, benchmarks on real data pending |
 | 2 | Compare, plan (dry run), `artsync plan` | done |
+| 3 | Execution, safety rules, versions, history, `artsync run` | usable; modes for slow targets, pause and log files are open |
 | 4 | Import of FreeFileSync jobs (`artsync import ffs`, brought forward) | done, the rest of phase 4 is open |
-| 3+ | Execution, fast mode, logs, GUI | open |
+| 3b+ | Fast mode, logs, GUI | open |
 
 ## Crates
 
 | Crate | Contents |
 |---|---|
 | `artsync-config` | Job and settings model, loading/saving, group hierarchy |
-| `artsync-core` | `Entry`, `Filter`, `scan`, `compare`, `plan`, target filesystem properties |
+| `artsync-core` | `Entry`, `Filter`, `scan`, `compare`, `plan`, `exec`, safety rules, history |
 | `artsync-import-ffs` | Import of FreeFileSync jobs |
 | `artsync-cli` | The `artsync` binary |
 
@@ -58,14 +59,18 @@ target/release/artsync scan /path --json
 target/release/artsync import ffs path/to/ffs-jobs --dry-run
 target/release/artsync import ffs path/to/ffs-jobs
 
-# Dry run: show what a run of a job would do. Nothing is changed, and there is no
-# command that executes a plan yet.
+# Dry run: show what a run of a job would do. Nothing is changed.
 target/release/artsync plan NAS-Backup/NAS-development --dir tests/fixtures/ffs-expected
 target/release/artsync plan path/to/job.json --summary
 target/release/artsync plan path/to/job.json --json
 
-# Table of all jobs (default: ~/.config/artsync/jobs): name, source, target, last run.
-# The last run is always "never" until jobs can be executed; a dry run does not count.
+# Execute a job: shows source, target, deletions and the summary, asks, then copies.
+# Ctrl-C stops cleanly; the next run does the rest.
+target/release/artsync run NAS-Backup/NAS-development
+target/release/artsync run path/to/job.json --yes      # do not ask, for scripts
+
+# Table of all jobs (default: ~/.config/artsync/jobs): name, source, target, last run
+# with its result; a dry run does not count.
 target/release/artsync list jobs --dir tests/fixtures/ffs-expected
 
 # List job IDs as used by `plan`, and check a job file
@@ -76,7 +81,31 @@ target/release/artsync check tests/fixtures/ffs-expected/Disk-Backup/Disk-ai.jso
 Exit codes: 0 = ok, 1 = finished with errors (e.g. unreadable directories), 2 = aborted.
 `import` returns 1 if a file could not be imported; the others are imported regardless.
 `plan` also returns 1 if there are conflicts or serious warnings (source empty, too many
-deletions, not enough space).
+deletions, not enough space, device not mounted).
+
+`run` has its own exit codes: 0 = success, 1 = done with warnings, 2 = failed (at least one
+entry could not be processed), 3 = aborted, refused by a safety rule or not confirmed.
+
+## Safety rules of `run`
+
+A run does not start if
+
+- the source is empty or missing, or source and target overlap,
+- the target is not mounted: the path is below a mount point from `/etc/fstab`, `/mnt`,
+  `/media` or `/run/media`, but no device is mounted there (the same applies to the source,
+  unless `--allow-unmounted-source` is given),
+- the target is not on the device given in `target_device`, or on another one than in the
+  last run (`--allow-changed-device`),
+- the target directory does not exist (`--create-target`),
+- there is not enough space. If it would fit after deleting surplus files,
+  `--delete-first` does that before copying,
+- more than `safety.max_delete_percent` of the target would be deleted. In a terminal, the
+  number of deletions has to be typed; `--yes` needs `--allow-deletions N` in addition.
+
+If anything in the source cannot be read or copied, surplus files are not deleted in this
+run. Files are written to a temporary file and renamed, so an interruption never leaves a
+half-written file under its final name. The history of all runs is in
+`~/.local/state/artsync/history.jsonl`.
 
 ## Conventions
 

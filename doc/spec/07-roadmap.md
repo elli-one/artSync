@@ -66,7 +66,6 @@ Gemessen (2026-12-21, lokal, warm): 2 × 200 000 Einträge scannen, vergleichen 
 Noch nicht enthalten:
 - `compare.method = "hash"` wird mit einer Fehlermeldung abgelehnt (Phase 7).
 - `hardlinks = true` ändert den Plan nicht; der Platzbedarf wird dann zu hoch geschätzt.
-- Datenträger-UUID und Überlappung über Symlinks werden erst in Phase 3 geprüft.
 - Das Wurzelverzeichnis selbst (Rechte, Zeit) wird nicht verglichen.
 - Mit echten exFAT- und SMB-Zielen noch nicht ausprobiert.
 
@@ -74,15 +73,16 @@ Noch nicht enthalten:
 
 ## Phase 3 – Ausführung
 
-- [ ] Sicheres Kopieren (Temp + fsync + rename)
-- [ ] `copy_file_range`, Reflink, Sparse
-- [ ] Metadaten
-- [ ] Löschen (Standard) / Versionierung als Option / Aufräumen
-- [ ] Sicherheitsnetz (UUID, leere Quelle, Löschschwelle, Überlappung)
-- [ ] Fortschritt-Events, Abbruch, Pause/Fortsetzen
-- [ ] Platzmangel (`ENOSPC`): Pause bzw. sauberer Abbruch in der CLI
-- [ ] Fehler überspringen, Lauf-Status `success`/`warnings`/`failed`/`aborted`, Exit-Codes
-- [ ] fsync-Modi (`per_file`, `end_of_run`, `off`)
+- [x] Sicheres Kopieren (Temp + fsync + rename)
+- [x] `copy_file_range`, Reflink, Sparse
+- [x] Metadaten (ohne Hardlinks)
+- [x] Löschen (Standard) / Versionierung als Option / Aufräumen
+- [x] Sicherheitsnetz (nicht eingehängte Ziele und Quellen, UUID, leere Quelle, Löschschwelle, Überlappung)
+- [x] `artsync run <job>` mit Rückfrage, Fortschritt und Abbruch (Strg+C)
+- [ ] Pause/Fortsetzen (erst mit der GUI sinnvoll)
+- [x] Platzmangel (`ENOSPC`): sauberer Abbruch in der CLI
+- [x] Fehler überspringen, Lauf-Status `success`/`warnings`/`failed`/`aborted`, Exit-Codes
+- [x] fsync-Modi (`per_file`, `end_of_run`, `off`)
 - [ ] Langsame Ziele (05, „Langsame Ziele“), `behaviour.slow_target`:
   - [ ] `bounded`: Dirty-Daten per `sync_file_range` je Block begrenzen, sequenziell schreiben
   - [ ] Messung der echten Schreibrate und Latenz pro Block, Anzeige und Log
@@ -90,8 +90,15 @@ Noch nicht enthalten:
   - [ ] Test auf der SMR-Platte (WD50NDZW): Vergleich `off` / `bounded` / `smr` gegen rsync bzw. FreeFileSync
   - [ ] `auto`: USB/rotierend über sysfs/udev erkennen, Liste bekannter SMR-Modelle
         (erster Eintrag `WDC WD50NDZW-11BCSS1`), Umschalten auf `smr` bei erkanntem Einbruch
-- [ ] Property-Tests: zufällige Bäume → nach Lauf Ziel == Quelle
-- [ ] Tests: Abbruch mitten im Lauf, Toleranzfälle, Typwechsel
+- [x] Property-Tests: zufällige Bäume → nach Lauf Ziel == Quelle
+- [x] Tests: Abbruch mitten im Lauf, volles Ziel, fehlende Quelle/Ziel, Löschschwelle,
+      Toleranzfälle, Typwechsel
+
+Noch nicht enthalten:
+- `behaviour.slow_target` (siehe oben) und Hardlinks.
+- Hooks (Phase 4); der Plan weist darauf hin, wenn ein Job welche hat.
+- Fehler stehen nur in der Konsole, nicht in einer Log-Datei (Phase 4).
+- Mit echten NTFS-, exFAT- und SMB-Zielen noch nicht ausprobiert.
 
 **Meilenstein:** `artsync run <job>` wird für echte Backups eingesetzt.
 
@@ -114,8 +121,8 @@ Noch nicht enthalten:
 - [ ] Importbericht zusätzlich als Datei speichern (09, Schritt 8)
 - [ ] Pre-/Post-Hooks
 - [ ] Logs: JSONL intern, HTML-Log pro Lauf, Aufbewahrung (`keep_successful`, `keep_days`), Historie
-- [x] `artsync jobs`, `artsync list jobs` (letzter Lauf zeigt „never“, bis es die Historie gibt)
-- [ ] `artsync list jobs`: letzten Lauf aus `history.jsonl` lesen
+- [x] `artsync jobs`, `artsync list jobs` 
+- [x] `artsync list jobs`: letzten Lauf aus `history.jsonl` lesen
 - [ ] `artsync log`
 
 ## Phase 5 – GUI

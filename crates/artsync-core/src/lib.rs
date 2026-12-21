@@ -1,21 +1,29 @@
 //! Core of artsync: scan, compare, plan and execute.
 //!
-//! Implemented so far: filters (`filter`), the scanner (`scan`), the comparison
-//! (`compare`) and the plan (`plan`), i.e. roadmap phases 1 and 2. Nothing in here
-//! writes to source or target yet.
+//! `scan`, `compare` and `plan` only read. All changes to a target are made by `exec`,
+//! which refuses plans that violate a safety rule (`safety`).
 
 pub mod compare;
 pub mod entry;
+pub mod exec;
 pub mod filter;
 pub mod format;
+pub mod history;
+pub mod lock;
+pub mod mounts;
 pub mod plan;
+pub mod safety;
 pub mod scan;
 pub mod target;
+mod target_fs;
+mod versions;
 mod xattr;
 
 pub use compare::{Comparison, DiffItem, DiffKind, DiffReasons, compare};
 pub use entry::{Entry, Kind, Timestamp};
+pub use exec::{Report, RunControl, RunError, RunStatus, execute};
 pub use filter::{Filter, FilterError};
 pub use plan::{Action, Plan, PlanError, PlanItem, PlanOptions, plan_job};
+pub use safety::Allow;
 pub use scan::{ScanError, ScanOptions, ScanResult, ScanStats, scan};
 pub use target::TargetInfo;
