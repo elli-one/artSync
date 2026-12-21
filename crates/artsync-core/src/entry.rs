@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 /// Timestamp with nanosecond precision, as returned by `stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -10,19 +10,41 @@ pub struct Timestamp {
 }
 
 impl Timestamp {
+    fn as_nanos(self) -> i128 {
+        i128::from(self.secs) * 1_000_000_000 + i128::from(self.nanos)
+    }
+
+    /// Absolute difference in nanoseconds.
+    pub fn abs_diff_ns(self, other: Self) -> u128 {
+        (self.as_nanos() - other.as_nanos()).unsigned_abs()
+    }
+
     /// Absolute difference in milliseconds.
     pub fn abs_diff_ms(self, other: Self) -> u64 {
-        let a = i128::from(self.secs) * 1_000_000_000 + i128::from(self.nanos);
-        let b = i128::from(other.secs) * 1_000_000_000 + i128::from(other.nanos);
-        u64::try_from((a - b).unsigned_abs() / 1_000_000).unwrap_or(u64::MAX)
+        u64::try_from(self.abs_diff_ns(other) / 1_000_000).unwrap_or(u64::MAX)
+    }
+}
+
+/// Serializes a path as a string; bytes that are not valid UTF-8 are replaced. (The
+/// implementation in serde fails on such paths, which are legal on Linux.)
+pub(crate) fn ser_path<S: Serializer>(p: &Path, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&p.to_string_lossy())
+}
+
+pub(crate) fn ser_opt_path<S: Serializer>(p: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+    match p {
+        Some(p) => s.serialize_some(&p.to_string_lossy()),
+        None => s.serialize_none(),
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     File,
     Dir,
     Symlink {
+        #[serde(serialize_with = "ser_path")]
         target: PathBuf,
     },
     /// FIFO, socket or device file; never copied.
@@ -33,11 +55,21 @@ impl Kind {
     pub fn is_dir(&self) -> bool {
         matches!(self, Kind::Dir)
     }
+
+    pub fn is_symlink(&self) -> bool {
+        matches!(self, Kind::Symlink { .. })
+    }
+
+    /// Same type of entry; the target of a symlink does not matter.
+    pub fn same_type(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
 }
 
 /// An entry of a scan result. `rel_path` is relative to the scan root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Entry {
+    #[serde(serialize_with = "ser_path")]
     pub rel_path: PathBuf,
     pub kind: Kind,
     pub size: u64,

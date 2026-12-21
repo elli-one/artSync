@@ -1,11 +1,14 @@
+mod plan;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use artsync_config::{FilterOptions, FilterSyntax, Paths, SymlinkMode, load_job, load_tree};
+use artsync_core::format::human_bytes;
 use artsync_core::scan::{ScanControl, scan_with_control};
 use artsync_core::{Filter, ScanOptions, ScanStats};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -21,6 +24,8 @@ struct Cli {
 enum Command {
     /// Scan a directory and print statistics (benchmark).
     Scan(ScanArgs),
+    /// Show what a run of a job would do (dry run); nothing is changed.
+    Plan(plan::PlanArgs),
     /// List configured jobs.
     Jobs {
         /// Job directory (default: ~/.config/artsync/jobs).
@@ -102,6 +107,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Scan(a) => cmd_scan(a),
+        Command::Plan(a) => plan::cmd_plan(a),
         Command::Jobs { dir } => cmd_jobs(dir),
         Command::Check { file } => {
             let job = load_job(&file)?;
@@ -142,6 +148,35 @@ fn cmd_jobs(dir: Option<PathBuf>) -> Result<ExitCode> {
     } else {
         ExitCode::from(1)
     })
+}
+
+/// Shows the number of scanned entries on stderr (if it is a terminal) while `f` runs.
+fn with_progress<T>(enabled: bool, f: impl FnOnce(&ScanControl) -> T) -> T {
+    let control = Arc::new(ScanControl::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let show = enabled && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let ticker = show.then(|| {
+        let (control, done) = (Arc::clone(&control), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let mut last = 0;
+            while !done.load(Ordering::Relaxed) {
+                std::thread::park_timeout(Duration::from_millis(250));
+                let n = control.entries_seen.load(Ordering::Relaxed);
+                if n != last {
+                    eprint!("\r  {n} entries …");
+                    last = n;
+                }
+            }
+            eprint!("\r\x1b[K");
+        })
+    });
+    let result = f(&control);
+    done.store(true, Ordering::Relaxed);
+    if let Some(t) = ticker {
+        t.thread().unpark();
+        let _ = t.join();
+    }
+    result
 }
 
 fn cmd_scan(a: ScanArgs) -> Result<ExitCode> {
@@ -186,31 +221,9 @@ fn cmd_scan(a: ScanArgs) -> Result<ExitCode> {
     opts.cached_metadata = a.cached_stat;
     let filter = Filter::new(&filter_opts)?;
 
-    // Show progress on stderr while scanning.
-    let control = Arc::new(ScanControl::default());
-    let show_progress = !a.json && !a.list && std::io::IsTerminal::is_terminal(&std::io::stderr());
-    let ticker = show_progress.then(|| {
-        let c = Arc::clone(&control);
-        std::thread::spawn(move || {
-            let mut last = 0;
-            while !c.cancel.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
-                let n = c.entries_seen.load(Ordering::Relaxed);
-                if n != last {
-                    eprint!("\r  {n} entries …");
-                    last = n;
-                }
-            }
-            eprint!("\r\x1b[K");
-        })
-    });
-
-    let result = scan_with_control(&root, &filter, &opts, &control);
-    control.cancel.store(true, Ordering::Relaxed);
-    if let Some(t) = ticker {
-        let _ = t.join();
-    }
-    let result = result?;
+    let result = with_progress(!a.json && !a.list, |control| {
+        scan_with_control(&root, &filter, &opts, control)
+    })?;
 
     if a.list {
         for e in &result.entries {
@@ -257,19 +270,4 @@ fn print_stats(root: &std::path::Path, s: &ScanStats) {
         format!("{:.3} s", s.duration.as_secs_f64()),
         s.entries() as f64 / secs
     );
-}
-
-fn human_bytes(b: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let mut v = b as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{b} B")
-    } else {
-        format!("{v:.2} {}", UNITS[i])
-    }
 }

@@ -19,6 +19,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Statx, StatxFlags};
 use serde::Serialize;
 
 use crate::entry::{Entry, Kind};
-use crate::filter::Filter;
+use crate::filter::{FileRejection, Filter};
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
@@ -41,6 +42,9 @@ pub struct ScanOptions {
     /// server (`AT_STATX_DONT_SYNC`). Much faster on SMB/NFS; values may be a few
     /// seconds old. No effect on local filesystems.
     pub cached_metadata: bool,
+    /// Paths relative to the root that are never scanned, regardless of the filter
+    /// (e.g. the version directory in the target).
+    pub reserved: Vec<PathBuf>,
 }
 
 impl Default for ScanOptions {
@@ -50,6 +54,7 @@ impl Default for ScanOptions {
             symlinks: SymlinkMode::CopyLink,
             threads: None,
             cached_metadata: false,
+            reserved: Vec::new(),
         }
     }
 }
@@ -79,6 +84,35 @@ impl ScanError {
             source: err.into(),
         }
     }
+
+    /// The absolute path the error refers to.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Io { path, .. } | Self::RootNotDir(path) | Self::SymlinkLoop(path) => Some(path),
+            Self::ThreadPool(_) | Self::Cancelled => None,
+        }
+    }
+}
+
+/// An entry that exists but was left out of the result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Excluded {
+    pub rel_path: PathBuf,
+    pub reason: ExcludeReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExcludeReason {
+    /// Matches an exclude pattern (for directories: including everything below).
+    Pattern,
+    /// Outside of the size limits.
+    Size,
+    /// Matches no include pattern.
+    NotIncluded,
+    /// Symlink with `SymlinkMode::Skip`.
+    Symlink,
+    /// Listed in `ScanOptions::reserved`.
+    Reserved,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -114,7 +148,27 @@ pub struct ScanResult {
     pub entries: Vec<Entry>,
     /// Entries that could not be read; the scan continues regardless.
     pub errors: Vec<ScanError>,
+    /// Entries left out by filters and options; an excluded directory is listed once.
+    /// The comparison needs them: what exists but was not looked at must neither be
+    /// overwritten nor deleted. In no particular order.
+    pub excluded: Vec<Excluded>,
+    /// Directories listed in `entries` but not entered because of `one_filesystem`.
+    pub other_fs: Vec<PathBuf>,
     pub stats: ScanStats,
+}
+
+impl ScanResult {
+    /// The result for a root that does not exist.
+    pub fn empty(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            entries: Vec::new(),
+            errors: Vec::new(),
+            excluded: Vec::new(),
+            other_fs: Vec::new(),
+            stats: ScanStats::default(),
+        }
+    }
 }
 
 /// Progress and cancellation, readable and settable from outside (GUI/CLI).
@@ -131,11 +185,18 @@ struct Ctx<'a> {
     opts: &'a ScanOptions,
     control: &'a ScanControl,
     stat_flags: AtFlags,
-    excluded: AtomicU64,
-    other_fs: AtomicU64,
+    excluded: Mutex<Vec<Excluded>>,
+    other_fs: Mutex<Vec<PathBuf>>,
 }
 
 impl Ctx<'_> {
+    fn exclude(&self, rel_path: PathBuf, reason: ExcludeReason) {
+        self.excluded
+            .lock()
+            .expect("no panic while holding the lock")
+            .push(Excluded { rel_path, reason });
+    }
+
     fn abs(&self, rel: &Path) -> PathBuf {
         self.root.join(rel)
     }
@@ -183,8 +244,8 @@ pub fn scan_with_control(
         opts,
         control,
         stat_flags,
-        excluded: AtomicU64::new(0),
-        other_fs: AtomicU64::new(0),
+        excluded: Mutex::default(),
+        other_fs: Mutex::default(),
     };
     let ancestors = vec![(dev_of(&st), st.stx_ino)];
     let run = || scan_dir(&ctx, root_fd, PathBuf::new(), &ancestors);
@@ -200,9 +261,11 @@ pub fn scan_with_control(
         return Err(ScanError::Cancelled);
     }
 
+    let excluded = ctx.excluded.into_inner().expect("scan threads are done");
+    let other_fs = ctx.other_fs.into_inner().expect("scan threads are done");
     let mut stats = ScanStats {
-        excluded: ctx.excluded.load(Ordering::Relaxed),
-        other_fs_skipped: ctx.other_fs.load(Ordering::Relaxed),
+        excluded: excluded.len() as u64,
+        other_fs_skipped: other_fs.len() as u64,
         errors: errors.len() as u64,
         ..ScanStats::default()
     };
@@ -222,6 +285,8 @@ pub fn scan_with_control(
         root: root.to_owned(),
         entries,
         errors,
+        excluded,
+        other_fs,
         stats,
     })
 }
@@ -295,12 +360,17 @@ fn scan_child(
         Err(rustix::io::Errno::NOENT) => return (Vec::new(), Vec::new()),
         Err(e) => return (Vec::new(), vec![ScanError::io(ctx.abs(&rel), e)]),
     };
+    if ctx.opts.reserved.contains(&rel) {
+        ctx.exclude(rel, ExcludeReason::Reserved);
+        return (Vec::new(), Vec::new());
+    }
     let rel_str = rel.to_string_lossy();
 
     let (st, kind, follow) = if file_type(&lst) == FileType::Symlink {
         match ctx.opts.symlinks {
             SymlinkMode::Skip => {
-                ctx.excluded.fetch_add(1, Ordering::Relaxed);
+                drop(rel_str);
+                ctx.exclude(rel, ExcludeReason::Symlink);
                 return (Vec::new(), Vec::new());
             }
             SymlinkMode::CopyLink => {
@@ -330,13 +400,17 @@ fn scan_child(
 
     if kind.is_dir() {
         if !ctx.filter.dir_allowed(&rel_str) {
-            ctx.excluded.fetch_add(1, Ordering::Relaxed);
+            drop(rel_str);
+            ctx.exclude(rel, ExcludeReason::Pattern);
             return (Vec::new(), Vec::new());
         }
         let entry = Entry::from_statx(rel.clone(), Kind::Dir, &st);
         if ctx.opts.one_filesystem && dev_of(&st) != ctx.root_dev {
             // Mount point: keep the directory itself, but do not enter it.
-            ctx.other_fs.fetch_add(1, Ordering::Relaxed);
+            ctx.other_fs
+                .lock()
+                .expect("no panic while holding the lock")
+                .push(rel.clone());
             return (vec![entry], Vec::new());
         }
         let id = (dev_of(&st), st.stx_ino);
@@ -356,8 +430,14 @@ fn scan_child(
         (out, errs)
     } else {
         let size = matches!(kind, Kind::File).then_some(st.stx_size);
-        if !ctx.filter.file_allowed(&rel_str, size) {
-            ctx.excluded.fetch_add(1, Ordering::Relaxed);
+        if let Err(why) = ctx.filter.check_file(&rel_str, size) {
+            drop(rel_str);
+            let reason = match why {
+                FileRejection::Pattern => ExcludeReason::Pattern,
+                FileRejection::Size => ExcludeReason::Size,
+                FileRejection::NotIncluded => ExcludeReason::NotIncluded,
+            };
+            ctx.exclude(rel, reason);
             return (Vec::new(), Vec::new());
         }
         (vec![Entry::from_statx(rel, kind, &st)], Vec::new())

@@ -28,6 +28,17 @@ pub enum FilterError {
     Pattern { pattern: String, message: String },
 }
 
+/// Why a file is filtered out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRejection {
+    /// Matches an exclude pattern.
+    Pattern,
+    /// Outside of the size limits.
+    Size,
+    /// Matches no include pattern.
+    NotIncluded,
+}
+
 /// Compiled filter; thread-safe and cheap to evaluate.
 #[derive(Debug, Clone)]
 pub struct Filter {
@@ -73,18 +84,30 @@ impl Filter {
     /// Is this file (or symlink, or special file) included?
     /// Parent directories have already been checked with `dir_allowed` at this point.
     pub fn file_allowed(&self, rel: &str, size: Option<u64>) -> bool {
+        self.check_file(rel, size).is_ok()
+    }
+
+    /// Like `file_allowed`, but tells why a file is rejected.
+    pub fn check_file(&self, rel: &str, size: Option<u64>) -> Result<(), FileRejection> {
         if self.exclude.is_match(rel, false) {
-            return false;
+            return Err(FileRejection::Pattern);
         }
-        if let Some(size) = size {
-            if self.size_min.is_some_and(|min| size < min) {
-                return false;
-            }
-            if self.size_max.is_some_and(|max| size > max) {
-                return false;
-            }
+        if size.is_some_and(|s| !self.size_allowed(s)) {
+            return Err(FileRejection::Size);
         }
-        self.include_all || self.include.is_match(rel, false) || self.include.matches_ancestor(rel)
+        if self.include_all
+            || self.include.is_match(rel, false)
+            || self.include.matches_ancestor(rel)
+        {
+            Ok(())
+        } else {
+            Err(FileRejection::NotIncluded)
+        }
+    }
+
+    /// Is a file of this size within the size limits?
+    pub fn size_allowed(&self, size: u64) -> bool {
+        self.size_min.is_none_or(|min| size >= min) && self.size_max.is_none_or(|max| size <= max)
     }
 }
 

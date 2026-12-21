@@ -24,6 +24,7 @@ thiserror = "2"
 anyhow = "1"
 rayon = "1"
 globset = "0.4"
+bitflags = "2"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 

@@ -22,7 +22,8 @@ untersucht, und alle Unterschiede und nötigen Aktionen werden angezeigt, bevor 
 
 ## Status
 
-Phase 0 fertig, Phase 1 (Scanner) in erster Version. Siehe Projekt-README im Wurzelverzeichnis.
+Phase 0 fertig, Phase 1 (Scanner) in erster Version, Phase 2 (Vergleich und Plan) fertig.
+Ausgeführt wird noch nichts (Phase 3). Siehe Projekt-README im Wurzelverzeichnis.
 
 ## Änderungsverlauf
 
@@ -66,3 +67,10 @@ Phase 0 fertig, Phase 1 (Scanner) in erster Version. Siehe Projekt-README im Wur
 - Scan-Messungen auf NAS (SMB) in 07; Grenze liegt beim Server, nicht im Scanner
 - Fast Mode vorziehen? (08, Frage 20)
 - Neu: Langsame Ziele (SMR/USB) – begrenzte Dirty-Daten, Schreiben in Schüben (05, 07, 08 Frage 21)
+
+### Runde 6 (2026-12-21) – Phase 2 umgesetzt
+
+- Vergleich, Plan und `artsync plan` (07); Datenmodell an den Code angepasst (03)
+- Entscheidungen 22–24: Platzreserve, Rechte auf FAT/exFAT/SMB, `RenameCase` auf allen Zielen (08)
+- Neu in 04: „Nicht gesehen ist nicht gelöscht“, Prüfungen anhand des Ziel-Dateisystems
+- Reihenfolge angepasst: Umbenennungen zuerst, Verzeichnis-Metadaten ganz am Ende (04)

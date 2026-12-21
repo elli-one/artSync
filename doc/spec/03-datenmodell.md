@@ -26,7 +26,9 @@ pub enum Kind {
 }
 ```
 
-Scan-Ergebnis: `ScanResult { root, entries: Vec<Entry> /* sortiert */, errors: Vec<ScanError> }`.
+Scan-Ergebnis: `ScanResult { root, entries /* sortiert */, errors, excluded, other_fs, stats }`.
+`excluded` (mit Grund) und `other_fs` (nicht betretene Mountpoints) braucht der Vergleich,
+damit nichts gelöscht wird, was nur nicht untersucht wurde (siehe 04).
 
 ## Unterschied
 
@@ -48,6 +50,7 @@ bitflags! {
         const OWNER = 1 << 4;
         const XATTR = 1 << 5;
         const LINK_TARGET = 1 << 6;
+        const NAME_CASE = 1 << 7;   // nur Schreibweise des Namens
     }
 }
 ```
@@ -60,27 +63,36 @@ pub enum Action {
     CopyNew,
     Overwrite,          // Inhalt neu kopieren
     UpdateMeta,         // nur Metadaten anpassen
+    SetDirTimes,        // Verzeichnis-mtime setzen (weicht ab oder ändert sich durch den Lauf)
     RenameCase,         // nur Schreibweise anpassen (Quelle hat Vorrang), siehe 04
     DeleteFile,
     DeleteDir,
-    Skip,
+    Skip(SkipReason),   // mit Grund, z. B. Excluded, SourceUnreadable, NotEmpty
     Conflict(String),   // erfordert Entscheidung
 }
 
 pub struct PlanItem {
-    pub rel_path: PathBuf,
+    pub rel_path: PathBuf,              // Pfad zum Zeitpunkt der Ausführung (nach den Umbenennungen)
+    pub rename_from: Option<PathBuf>,   // nur bei RenameCase
+    pub kind: Kind,
     pub diff: DiffKind,
     pub action: Action,                 // vom Planer berechnet
     pub user_override: Option<Action>,  // vom Benutzer gesetzt
     pub bytes: u64,
+    pub frees: u64,                     // wird auf dem Ziel frei
 }
 
 pub struct Plan {
-    pub job_id: JobId,
+    pub job_id: String,
+    pub job_name: String,
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub delete_mode: DeleteMode,        // bei `versioned` heißt Löschen: verschieben
     pub items: Vec<PlanItem>,           // in Ausführungsreihenfolge
     pub summary: PlanSummary,           // Anzahl + Bytes je Aktion
-    pub space_needed: i64,
+    pub space: SpaceCheck,              // höchster Bedarf, Änderung, Reserve, verfügbar
     pub warnings: Vec<SafetyWarning>,
+    pub errors: Vec<String>,            // Scan-Fehler beider Seiten
 }
 ```
 

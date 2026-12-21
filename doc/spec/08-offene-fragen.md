@@ -133,6 +133,19 @@ Format: Frage · Optionen · **Entscheidung** · Umsetzung
     USB-Platten prüfen, ob sie ins Schema „langsames Ziel“ passen, z. B. anhand des Modells
     (bekanntes SMR-Modell: `WDC WD50NDZW-11BCSS1`). Umsetzung: 05, Modus `auto`.
 
+## Neu aus Phase 2
+
+22. **Reserve bei der Platzprüfung:** Wie viel Platz soll auf dem Ziel frei bleiben?
+    **Entscheidung:** 1 % des Dateisystems, höchstens 1 GiB. Fester Wert, keine Job-Option.
+    Umsetzung: 04.
+
+23. **Rechte und Owner auf Zielen, die sie nicht speichern** (FAT, exFAT, normale SMB-Mounts):
+    **Entscheidung:** nicht vergleichen, Hinweis im Plan; `owner = always` wird weiterhin
+    verglichen. Umsetzung: 04.
+
+24. **`RenameCase` auf Zielen, die Groß-/Kleinschreibung unterscheiden?**
+    **Entscheidung:** ja, bei gleichem Typ und eindeutiger Zuordnung. Umsetzung: 04.
+
 ## Ergänzungen
 
 <!-- Platz für eigene Fragen -->

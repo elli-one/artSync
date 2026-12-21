@@ -52,12 +52,23 @@ Ergebnis:
 
 ## Phase 2 – Vergleich und Plan (Dry-Run)
 
-- [ ] Merge-Join, DiffKind/DiffReasons
-- [ ] mtime-Toleranz, Sommerzeit-Versatz
-- [ ] Case-Insensitivity-Erkennung des Ziels, `RenameCase` (Quelle hat Vorrang)
-- [ ] Plan-Erzeugung mit korrekter Reihenfolge
-- [ ] Zusammenfassung, Platzprüfung
-- [ ] `artsync plan <job>` (Text + JSON)
+- [x] Merge-Join, DiffKind/DiffReasons
+- [x] mtime-Toleranz, Sommerzeit-Versatz
+- [x] Case-Insensitivity-Erkennung des Ziels, `RenameCase` (Quelle hat Vorrang)
+- [x] Plan-Erzeugung mit korrekter Reihenfolge
+- [x] Zusammenfassung, Platzprüfung
+- [x] `artsync plan <job>` (Text + JSON)
+- [x] Tests mit temporären Verzeichnissen: Der Plan wird im Test Schritt für Schritt angewendet,
+      danach muss Ziel == Quelle gelten (feste Fälle, Zufallsbäume, Ziel mit `casefold`)
+
+Gemessen (2026-12-21, lokal, warm): 2 × 200 000 Einträge scannen, vergleichen und planen in 0,12 s.
+
+Noch nicht enthalten:
+- `compare.method = "hash"` wird mit einer Fehlermeldung abgelehnt (Phase 7).
+- `hardlinks = true` ändert den Plan nicht; der Platzbedarf wird dann zu hoch geschätzt.
+- Datenträger-UUID und Überlappung über Symlinks werden erst in Phase 3 geprüft.
+- Das Wurzelverzeichnis selbst (Rechte, Zeit) wird nicht verglichen.
+- Mit echten exFAT- und SMB-Zielen noch nicht ausprobiert.
 
 **Meilenstein:** Dry-Run zeigt korrekt, was passieren würde.
 

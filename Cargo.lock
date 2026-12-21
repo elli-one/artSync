@@ -76,6 +76,7 @@ dependencies = [
  "artsync-core",
  "clap",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -93,6 +94,7 @@ name = "artsync-core"
 version = "0.1.0"
 dependencies = [
  "artsync-config",
+ "bitflags",
  "globset",
  "rayon",
  "rustix",
