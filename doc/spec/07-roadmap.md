@@ -109,7 +109,9 @@ Noch nicht enthalten:
 ## Phase 4 – Jobs, Logs, Hooks, FFS-Import
 
 - [ ] Mehrere Jobs, Gruppen (Ordnerstruktur)
-- [ ] `artsync import-ffs <ordner>` mit `--dry-run` und Importbericht (09)
+- [x] `artsync import ffs <ordner>` mit `--dry-run`, `--overwrite` und Bericht auf der Konsole
+      (09; vor Phase 3 gezogen, um `plan` mit echten Jobs zu testen)
+- [ ] Importbericht zusätzlich als Datei speichern (09, Schritt 8)
 - [ ] Pre-/Post-Hooks
 - [ ] Logs: JSONL intern, HTML-Log pro Lauf, Aufbewahrung (`keep_successful`, `keep_days`), Historie
 - [x] `artsync jobs`, `artsync list jobs` (letzter Lauf zeigt „never“, bis es die Historie gibt)

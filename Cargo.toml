@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/artsync-config",
     "crates/artsync-core",
+    "crates/artsync-import-ffs",
     "crates/artsync-cli",
 ]
 
@@ -17,6 +18,7 @@ repository = ""
 [workspace.dependencies]
 artsync-config = { path = "crates/artsync-config" }
 artsync-core = { path = "crates/artsync-core" }
+artsync-import-ffs = { path = "crates/artsync-import-ffs" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,6 +30,7 @@ bitflags = "2"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 unicode-width = "0.2"
+roxmltree = "0.21"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

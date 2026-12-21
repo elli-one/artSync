@@ -23,7 +23,7 @@ untersucht, und alle Unterschiede und nötigen Aktionen werden angezeigt, bevor 
 ## Status
 
 Phase 0 fertig, Phase 1 (Scanner) in erster Version, Phase 2 (Vergleich und Plan) fertig.
-Ausgeführt wird noch nichts (Phase 3). Siehe Projekt-README im Wurzelverzeichnis.
+Der FFS-Import aus Phase 4 ist vorgezogen und fertig. Ausgeführt wird noch nichts (Phase 3). Siehe Projekt-README im Wurzelverzeichnis.
 
 ## Änderungsverlauf
 
@@ -74,3 +74,7 @@ Ausgeführt wird noch nichts (Phase 3). Siehe Projekt-README im Wurzelverzeichni
 - Entscheidungen 22–24: Platzreserve, Rechte auf FAT/exFAT/SMB, `RenameCase` auf allen Zielen (08)
 - Neu in 04: „Nicht gesehen ist nicht gelöscht“, Prüfungen anhand des Ziel-Dateisystems
 - Reihenfolge angepasst: Umbenennungen zuerst, Verzeichnis-Metadaten ganz am Ende (04)
+
+### Runde 7 (2026-12-21) – FFS-Import
+
+- `artsync import ffs <ordner>` umgesetzt; Abschnitt „Stand der Umsetzung“ in 09

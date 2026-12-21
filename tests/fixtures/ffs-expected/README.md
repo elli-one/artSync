@@ -1,7 +1,7 @@
 # Expected import results (golden files)
 
 For every file in `../ffs-sample/` this folder holds the JSON job that
-`artsync import-ffs` is expected to produce, following the rules in
+`artsync import ffs` is expected to produce, following the rules in
 `doc/spec/09-freefilesync-import.md`.
 
 Conventions:

@@ -56,7 +56,7 @@ artsync run        <job> [--yes]          # führt aus
 artsync list jobs                         # Tabelle: Name, Quelle, Ziel, letzter Lauf
 artsync jobs                              # listet Job-IDs (Gruppe/Job)
 artsync log        <job> [--last]         # Historie
-artsync import-ffs <ordner> [--dry-run]   # FreeFileSync-Jobs übernehmen (09)
+artsync import ffs <ordner> [--dry-run] [--overwrite]   # FreeFileSync-Jobs übernehmen (09)
 ```
 
 `<job>` ist entweder ein Jobname (`Gruppe/Job`) oder ein Pfad zu einer Job-Datei.
@@ -133,7 +133,7 @@ auch über TCP erreichbar. Siehe 08, Frage 6.
 | io_uring (Test) | `io-uring` |
 | Hash | `blake3` |
 | Config | `serde`, `serde_json` |
-| FFS-Import | `quick-xml` (mit serde) |
+| FFS-Import | `roxmltree` (nur lesend; unbekannte Elemente lassen sich melden) |
 | Zustand-DB (Fast Mode) | `redb` oder `rusqlite` |
 | Logging | `tracing`, `tracing-subscriber` |
 | Fehler | `thiserror` (core), `anyhow` (bins) |

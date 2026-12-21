@@ -15,6 +15,7 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | 0 | Workspace, job model (JSON), validation | done |
 | 1 | Filters (glob + FreeFileSync syntax), parallel sorted scanner, `artsync scan` | first version, benchmarks on real data pending |
 | 2 | Compare, plan (dry run), `artsync plan` | done |
+| 4 | Import of FreeFileSync jobs (`artsync import ffs`, brought forward) | done, the rest of phase 4 is open |
 | 3+ | Execution, fast mode, logs, GUI | open |
 
 ## Crates
@@ -23,6 +24,7 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 |---|---|
 | `artsync-config` | Job and settings model, loading/saving, group hierarchy |
 | `artsync-core` | `Entry`, `Filter`, `scan`, `compare`, `plan`, target filesystem properties |
+| `artsync-import-ffs` | Import of FreeFileSync jobs |
 | `artsync-cli` | The `artsync` binary |
 
 ## Build and test
@@ -50,6 +52,12 @@ target/release/artsync scan --job tests/fixtures/ffs-expected/NAS-Backup/NAS-dev
 target/release/artsync scan /path --threads 4 --list
 target/release/artsync scan /path --json
 
+# Import FreeFileSync jobs (.ffs_gui, .ffs_batch); subfolders become groups. The original
+# files are only read. Existing jobs are kept unless --overwrite is given; --dry-run only
+# shows the result. Deviations from FreeFileSync are listed for each job.
+target/release/artsync import ffs path/to/ffs-jobs --dry-run
+target/release/artsync import ffs path/to/ffs-jobs
+
 # Dry run: show what a run of a job would do. Nothing is changed, and there is no
 # command that executes a plan yet.
 target/release/artsync plan NAS-Backup/NAS-development --dir tests/fixtures/ffs-expected
@@ -66,6 +74,7 @@ target/release/artsync check tests/fixtures/ffs-expected/Disk-Backup/Disk-ai.jso
 ```
 
 Exit codes: 0 = ok, 1 = finished with errors (e.g. unreadable directories), 2 = aborted.
+`import` returns 1 if a file could not be imported; the others are imported regardless.
 `plan` also returns 1 if there are conflicts or serious warnings (source empty, too many
 deletions, not enough space).
 

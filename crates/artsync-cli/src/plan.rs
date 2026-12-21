@@ -113,14 +113,16 @@ const BLUE: &str = "34";
 const CYAN: &str = "36";
 const DIM: &str = "2";
 
+pub fn paint(color: bool, code: &str, text: &str) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_owned()
+    }
+}
+
 fn print_text(out: &mut impl Write, plan: &Plan, a: &PlanArgs, color: bool) -> io::Result<()> {
-    let paint = |code: &str, text: &str| {
-        if color {
-            format!("\x1b[{code}m{text}\x1b[0m")
-        } else {
-            text.to_owned()
-        }
-    };
+    let paint = |code: &str, text: &str| paint(color, code, text);
     writeln!(
         out,
         "{} (dry run, nothing is changed)",

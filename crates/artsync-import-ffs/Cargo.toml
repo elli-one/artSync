@@ -1,0 +1,19 @@
+[package]
+name = "artsync-import-ffs"
+description = "Import of FreeFileSync jobs into artsync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+artsync-config.workspace = true
+roxmltree.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

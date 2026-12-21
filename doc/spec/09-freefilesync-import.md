@@ -4,7 +4,7 @@
 
 artsync übernimmt die bestehenden FreeFileSync-Jobs, damit beim Umstieg nichts neu
 eingerichtet werden muss. Der Import läuft beim ersten Start der GUI (Angebot) und jederzeit
-über *Import…* bzw. `artsync import-ffs <ordner>`.
+über *Import…* bzw. `artsync import ffs <ordner>`.
 
 ## Ausgangslage
 
@@ -131,8 +131,7 @@ Die erwarteten Import-Ergebnisse liegen als Golden-Files in
 
 1. Ordner wählen (GUI) bzw. angeben (CLI).
 2. Rekursiv `*.ffs_batch` und `*.ffs_gui` suchen.
-3. Jede Datei mit `quick-xml` parsen (eigene serde-Strukturen, tolerant gegenüber
-   unbekannten Elementen).
+3. Jede Datei mit `roxmltree` parsen (tolerant; unbekannte Elemente und Attribute werden gemeldet).
 4. In artsync-Jobs umwandeln, Warnungen sammeln.
 5. **Vorschau** (GUI-Tabelle bzw. `--dry-run`): Gruppe, Job, Quelle → Ziel, Status
    (ok / Warnung / nicht übernehmbar), Details der Warnungen.
@@ -144,6 +143,29 @@ Die erwarteten Import-Ergebnisse liegen als Golden-Files in
 Compare ermittelt und nach Bestätigung im Job gespeichert. Bis dahin gilt die
 Sicherheitsprüfung „Ziel ist Mountpoint/erwartetes Gerät“ nur eingeschränkt, und darauf
 wird hingewiesen.
+
+## Stand der Umsetzung (2026-12-21)
+
+`artsync import ffs <ordner> [--dir <jobs>] [--dry-run] [--overwrite]`, Crate `artsync-import-ffs`.
+Wo dieses Dokument Spielraum lässt oder das Job-Modell nicht reicht, gilt:
+
+| Fall | Verhalten |
+|---|---|
+| Job existiert schon und ist anders | bleibt unverändert (`kept`); ersetzen nur mit `--overwrite` |
+| Mehrere Paare | Untergruppe mit dem Dateinamen, Jobs `<Datei>-1`, `<Datei>-2`, … |
+| Kein Spiegel | deaktiviert; löscht FFS überzählige Dateien nicht, zusätzlich `delete.mode = "never"` |
+| Unbekannter Wert bei Vergleich, Symlinks, Löschen oder Größe | deaktiviert mit Warnung |
+| Nicht-lokaler oder leerer Pfad, Quelle und Ziel überlappen | nicht importiert (ein solcher Job wäre ungültig), im Bericht als `FAILED` |
+| Unbekanntes Makro, z. B. `%Date%` | deaktiviert; bekannte werden mit dem aktuellen Wert ersetzt, mit Hinweis |
+| Filter in Datei **und** Paar | Ausschlüsse vereinigt, engere Größengrenze; schränken beide den Include ein: deaktiviert |
+| `TimeSpan` | nicht unterstützt: deaktiviert |
+| `SizeMin`/`SizeMax` in KB/MB | mit 1024 umgerechnet, Warnung mit dem Ergebnis (**Umrechnung in FFS unter Linux noch prüfen**) |
+| `Versioning` | `version_overwritten = true`; ohne `MaxAge` oder mit Anzahl-Grenzen `keep_days = 36500` (praktisch unbegrenzt) |
+| `PostSyncCommand` mit Bedingung `Success`/`Errors` | nicht übernommen, Warnung mit dem Befehl (Hooks kennen noch keine Bedingung) |
+| Datei oder Ordner versteckt oder mit Namen `group` | nicht importiert, artsync würde den Job nicht finden |
+
+Noch offen: Importbericht als Datei (Schritt 8), einzelne Jobs abwählen (GUI), Abgleich des
+Filters mit echtem FFS (unten).
 
 ## Tests
 

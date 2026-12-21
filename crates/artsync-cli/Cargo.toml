@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 artsync-config.workspace = true
 artsync-core.workspace = true
+artsync-import-ffs.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true

@@ -1,3 +1,4 @@
+mod import;
 mod jobs;
 mod plan;
 
@@ -32,6 +33,9 @@ enum Command {
     List(ListCommand),
     /// List the IDs of the configured jobs, as used by `plan`.
     Jobs(jobs::JobsArgs),
+    /// Take over jobs of other programs.
+    #[command(subcommand)]
+    Import(ImportCommand),
     /// Check a job file for errors.
     Check {
         /// Path to a job file (.json).
@@ -43,6 +47,12 @@ enum Command {
 enum ListCommand {
     /// Jobs with name, source, target and last run, sorted by name.
     Jobs(jobs::JobsArgs),
+}
+
+#[derive(Subcommand)]
+enum ImportCommand {
+    /// FreeFileSync jobs; the original files are only read.
+    Ffs(import::FfsArgs),
 }
 
 #[derive(clap::Args)]
@@ -116,6 +126,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Plan(a) => plan::cmd_plan(a),
         Command::List(ListCommand::Jobs(a)) => jobs::cmd_list_jobs(a),
         Command::Jobs(a) => jobs::cmd_jobs(a),
+        Command::Import(ImportCommand::Ffs(a)) => import::cmd_ffs(a),
         Command::Check { file } => {
             let job = load_job(&file)?;
             println!(
