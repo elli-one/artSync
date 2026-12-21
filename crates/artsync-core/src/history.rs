@@ -31,6 +31,13 @@ pub struct Record {
     pub copied: u64,
     pub overwritten: u64,
     pub deleted: u64,
+    /// Not present in the lines of older versions, like the next two.
+    #[serde(default)]
+    pub renamed: u64,
+    #[serde(default)]
+    pub meta_updated: u64,
+    #[serde(default)]
+    pub dir_times_set: u64,
     pub bytes: u64,
     pub errors: u64,
     pub warnings: u64,
@@ -58,6 +65,9 @@ impl Record {
             copied: d.copy_new.count,
             overwritten: d.overwrite.count,
             deleted: d.deletions(),
+            renamed: d.rename_case.count,
+            meta_updated: d.update_meta.count,
+            dir_times_set: d.set_dir_times.count,
             bytes: d.copy_new.bytes + d.overwrite.bytes,
             errors: report.failures.len() as u64 + report.conflicts,
             warnings: report.warnings.len() as u64,
@@ -89,4 +99,26 @@ pub fn last_runs(file: &Path) -> io::Result<HashMap<PathBuf, Record>> {
         .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
         .map(|r| (r.job_file.clone(), r))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_of_older_versions_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("history.jsonl");
+        // As written before renamed entries, metadata, directory times and logs were added.
+        let old = r#"{"job_file":"/j.json","job_id":"j","job_name":"J","source":"/s","target":"/t","source_device":null,"target_device":"uuid:1","started":"2026-12-20T10:00:00Z","duration_ms":5,"status":"success","reason":null,"created_dirs":0,"copied":3,"overwritten":0,"deleted":0,"bytes":7,"errors":0,"warnings":0}"#;
+        fs::write(&file, format!("{old}\n")).unwrap();
+        let mut r = last_runs(&file)
+            .unwrap()
+            .remove(Path::new("/j.json"))
+            .unwrap();
+        assert_eq!((r.copied, r.dir_times_set, r.log.is_none()), (3, 0, true));
+        r.dir_times_set = 111;
+        append(&file, &r).unwrap();
+        assert_eq!(last_runs(&file).unwrap()[Path::new("/j.json")], r);
+    }
 }

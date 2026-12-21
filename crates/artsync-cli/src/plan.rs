@@ -30,7 +30,7 @@ pub struct PlanArgs {
     /// Delete surplus entries before copying (if there is not enough space otherwise).
     #[arg(long)]
     delete_first: bool,
-    /// Number of threads per scan (default: number of CPUs).
+    /// Number of threads per scan (default: 1 for a hard disk, one per CPU for an SSD).
     #[arg(long)]
     threads: Option<usize>,
     /// Show the first N scan errors.
@@ -188,6 +188,9 @@ fn print_text(out: &mut impl Write, plan: &Plan, a: &PlanArgs, color: bool) -> i
 pub fn print_paths(out: &mut impl Write, plan: &Plan) -> io::Result<()> {
     writeln!(out, "  source  {}", show(&plan.source))?;
     writeln!(out, "  target  {}", show(&plan.target))?;
+    if let Some(s) = &plan.scan {
+        writeln!(out, "  scan    {s}")?;
+    }
     writeln!(out)
 }
 

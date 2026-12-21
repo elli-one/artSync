@@ -16,6 +16,7 @@ use crate::filter::{Filter, FilterError};
 use crate::format::human_bytes;
 use crate::mounts::{Mounts, resolve};
 use crate::scan::{ScanControl, ScanError, ScanOptions, ScanResult, scan_with_control};
+use crate::storage::{ScanSetup, ScanThreads};
 use crate::target::TargetInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -377,6 +378,8 @@ pub struct Plan {
     pub temp_files: Vec<PathBuf>,
     #[serde(skip)]
     pub(crate) info: TargetInfo,
+    /// How the directories were scanned.
+    pub scan: Option<ScanSetup>,
     /// The directories that were scanned; the executor refuses to work on others.
     #[serde(skip)]
     pub(crate) roots: Option<Roots>,
@@ -428,7 +431,7 @@ pub enum PlanError {
 
 #[derive(Debug, Clone, Default)]
 pub struct PlanOptions {
-    /// Number of threads per scan; `None` = rayon default (number of CPUs).
+    /// Number of threads per scan; `None` = as suits the storage.
     pub threads: Option<usize>,
     /// Delete surplus entries before copying, if there is not enough space otherwise.
     pub delete_first: bool,
@@ -486,17 +489,28 @@ pub fn plan_job(
     let existing = crate::target::closest_existing(&job.target).map_err(target_info_error)?;
     let target_dev = dir_id(&existing).map_err(target_info_error)?.0;
 
+    let mounts = Mounts::read();
+    let source = resolve(&job.source).map_err(source_error)?;
+    let choose = |path: &Path| ScanThreads::choose(path, &mounts, opts.threads);
+    let (src_threads, dst_threads) = (choose(&source), choose(&existing));
+    let setup = ScanSetup {
+        one_after_the_other: src_threads.compete(&dst_threads),
+        source: src_threads,
+        target: dst_threads,
+    };
+
     let src_filter = Filter::new(&job.filter)?;
     let dst_filter = target_filter(job)?;
     let src_opts = ScanOptions {
         one_filesystem: job.behaviour.one_filesystem,
         symlinks: job.behaviour.symlinks,
-        threads: opts.threads,
+        threads: setup.source.option(),
         ..ScanOptions::default()
     };
     // Links on the target are never followed: what they point to is not part of it.
     let dst_opts = ScanOptions {
         symlinks: SymlinkMode::CopyLink,
+        threads: setup.target.option(),
         reserved: version_dir_in_target(job).into_iter().collect(),
         ..src_opts.clone()
     };
@@ -520,17 +534,22 @@ pub fn plan_job(
         }
         r
     };
-    let (src, dst) = std::thread::scope(|s| {
-        let dst = s.spawn(|| {
-            if target_missing {
-                Ok(ScanResult::empty(&job.target))
-            } else {
-                scan_side(&job.target, &dst_filter, &dst_opts)
-            }
-        });
-        let src = scan_side(&job.source, &src_filter, &src_opts);
-        (src, dst.join().expect("scanning does not panic"))
-    });
+    let scan_source = || scan_side(&job.source, &src_filter, &src_opts);
+    let scan_target = || {
+        if target_missing {
+            Ok(ScanResult::empty(&job.target))
+        } else {
+            scan_side(&job.target, &dst_filter, &dst_opts)
+        }
+    };
+    let (src, dst) = if setup.one_after_the_other {
+        (scan_source(), scan_target())
+    } else {
+        std::thread::scope(|s| {
+            let dst = s.spawn(scan_target);
+            (scan_source(), dst.join().expect("scanning does not panic"))
+        })
+    };
     let (src, dst) = match (src, dst) {
         (Ok(s), Ok(d)) => (s, d),
         // Report the cause, not the side that was cancelled because of it.
@@ -546,8 +565,9 @@ pub fn plan_job(
     if target_missing {
         plan.warnings.insert(0, SafetyWarning::TargetMissing);
     }
+    plan.scan = Some(setup);
+    // Again: something may have been unmounted during the scan.
     let mounts = Mounts::read();
-    let source = resolve(&job.source).map_err(source_error)?;
     let target = resolve(&job.target).map_err(target_info_error)?;
     plan.source_device = mounts.device_id(&source);
     plan.target_device = mounts.device_id(&existing);
@@ -752,6 +772,7 @@ fn build_plan_in_order(
         target_device: None,
         temp_files: dst.temp_files.clone(),
         info: info.clone(),
+        scan: None,
         roots: None,
     }
 }

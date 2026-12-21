@@ -49,7 +49,7 @@ target/release/artsync scan /home/user/development --syntax ffs \
 # Take source and filters from a job file
 target/release/artsync scan --job tests/fixtures/ffs-expected/NAS-Backup/NAS-development.json
 
-# Limit threads (e.g. to compare HDD behaviour), list all entries, JSON output
+# Set the number of threads (see "Threads"), list all entries, JSON output
 target/release/artsync scan /path --threads 4 --list
 target/release/artsync scan /path --json
 
@@ -106,6 +106,25 @@ If anything in the source cannot be read or copied, surplus files are not delete
 run. Files are written to a temporary file and renamed, so an interruption never leaves a
 half-written file under its final name. The history of all runs is in
 `~/.local/state/artsync/history.jsonl`.
+
+## Threads
+
+Without `--threads`, the storage decides how many threads scan it, separately for source and
+target. `plan`, `run` and the log show the choice.
+
+| Storage | Threads |
+|---|---|
+| hard disk | 1 |
+| SSD, NVMe, memory | one per CPU |
+| SMB, NFS | one per CPU, at most 32 |
+| unknown, e.g. FUSE without a device | 4 (or fewer CPUs) |
+
+Partitions, LUKS/VeraCrypt, LVM, RAID, loop devices and btrfs with several devices are traced
+back to the disks; a single hard disk among them is enough to count as one. If source and target
+are on the same hard disk, they are scanned one after the other. Some USB adapters report an SSD
+as a hard disk; if the SSD does not reveal itself otherwise, use `--threads`.
+
+Copying uses `behaviour.parallel_copies` of the job (default 2), whatever the storage.
 
 ## Logs
 

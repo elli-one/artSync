@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
+    /// `major:minor` of the filesystem.
+    pub device_number: String,
     pub point: PathBuf,
     pub fs_type: String,
     /// Device or remote share, e.g. `/dev/sdb1` or `//server/share`.
@@ -190,6 +192,7 @@ fn parse_mount(line: &[u8]) -> Option<Mount> {
     let sep = fields.iter().position(|f| *f == b"-")?;
     let text = |i: usize| Some(String::from_utf8_lossy(fields.get(i)?).into_owned());
     Some(Mount {
+        device_number: text(2)?,
         point: unescape(fields.get(4)?).into(),
         fs_type: text(sep + 1)?,
         source: unescape(fields.get(sep + 2)?).into(),

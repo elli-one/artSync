@@ -48,6 +48,12 @@ Ergebnis:
   schließen), etwa 1,5 ms je Verzeichnis. Die Option bleibt für andere Mounts (NFS) erhalten.
 - Kalte Läufe sind 3–10× langsamer als warme (Cache auf NAS-Seite).
 - Folge: Für NAS-Ziele hilft pro Lauf nur, weniger zu fragen → Fast Mode (siehe 08, Frage 20).
+- Threads richten sich nach dem Datenträger (02). Beim ersten echten Einsatz las ein Plan mit
+  gut 30 Threads von einer USB-Festplatte (btrfs): nur etwa 60 Lesezugriffe/s, nach 56 min noch
+  nicht fertig, und ein gleichzeitiger Lauf wartete 75 s auf das Schreiben. Daher dort 1 Thread;
+  die Grenze 32 für NAS folgt aus der Tabelle. Die 1 und die 4 (unbekannt) sind **nicht gemessen**.
+- [ ] Messung auf einer Festplatte: 1, 2, 4 und 8 Threads, jeweils kalt; dazu `parallel_copies`
+      1 und 2
 - Offen: Vergleich mit der Vergleichsphase von FreeFileSync auf demselben Ordner.
 
 ## Phase 2 – Vergleich und Plan (Dry-Run)

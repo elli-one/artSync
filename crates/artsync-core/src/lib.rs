@@ -17,6 +17,7 @@ pub mod names;
 pub mod plan;
 pub mod safety;
 pub mod scan;
+pub mod storage;
 pub mod target;
 mod target_fs;
 mod versions;

@@ -12,7 +12,9 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use artsync_config::{FilterOptions, FilterSyntax, SymlinkMode, load_job};
 use artsync_core::format::human_bytes;
+use artsync_core::mounts::Mounts;
 use artsync_core::scan::{ScanControl, scan_with_control};
+use artsync_core::storage::ScanThreads;
 use artsync_core::{Filter, ScanOptions, ScanStats};
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -77,7 +79,7 @@ struct ScanArgs {
     /// Match patterns case-sensitively.
     #[arg(long)]
     case_sensitive: bool,
-    /// Number of threads (default: number of CPUs).
+    /// Number of threads (default: 1 for a hard disk, one per CPU for an SSD).
     #[arg(long)]
     threads: Option<usize>,
     /// Descend into other filesystems (mount points).
@@ -211,7 +213,10 @@ fn cmd_scan(a: ScanArgs) -> Result<ExitCode> {
         };
         (path, filter, opts)
     };
-    opts.threads = a.threads;
+    // An error is reported by the scan.
+    let real = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let threads = ScanThreads::choose(&real, &Mounts::read(), a.threads);
+    opts.threads = threads.option();
     opts.cached_metadata = a.cached_stat;
     let filter = Filter::new(&filter_opts)?;
 
@@ -228,6 +233,7 @@ fn cmd_scan(a: ScanArgs) -> Result<ExitCode> {
         println!("{}", serde_json::to_string_pretty(&result.stats)?);
     } else {
         print_stats(&root, &result.stats);
+        println!("  threads    {threads}");
     }
     for err in result.errors.iter().take(a.show_errors) {
         eprintln!("error: {err}");

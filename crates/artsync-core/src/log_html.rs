@@ -186,6 +186,9 @@ fn head(
         "Job file",
         shown_path(start, "job_file").unwrap_or_default(),
     )?;
+    if let Some(s) = start["scan_text"].as_str() {
+        line("Scan", s.to_owned())?;
+    }
     let started = time(&start["started"]);
     if let Some(t) = started {
         line("Start", local(t))?;

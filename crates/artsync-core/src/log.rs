@@ -104,6 +104,9 @@ impl RunLog {
         put(&mut m, "target_device", &plan.target_device);
         put(&mut m, "started", &now);
         put(&mut m, "delete_mode", &plan.delete_mode);
+        put(&mut m, "scan", &plan.scan);
+        let scan = plan.scan.as_ref().map(ToString::to_string);
+        put(&mut m, "scan_text", &scan);
         put(&mut m, "planned", &plan.summary);
         let notes: Vec<String> = plan.warnings.iter().map(ToString::to_string).collect();
         put(&mut m, "notes", &notes);

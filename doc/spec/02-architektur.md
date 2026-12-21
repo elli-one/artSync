@@ -65,7 +65,12 @@ artsync import ffs <ordner> [--dry-run] [--overwrite]   # FreeFileSync-Jobs übe
 
 **Entschieden:** Core mit Threads + rayon + Channels, kein tokio im Core.
 
-- **Scan:** parallel; Quelle und Ziel gleichzeitig.
+- **Scan:** parallel; Quelle und Ziel gleichzeitig, außer sie liegen auf derselben Festplatte.
+  Threads ohne `--threads`, je Seite nach Datenträger: Festplatte 1, SSD/NVMe/Speicher einer je
+  CPU, SMB/NFS einer je CPU bis höchstens 32, unbekannt höchstens 4.
+  Erkannt über `/sys` (Partition, dm, md, loop, alle Geräte eines btrfs) und die Drehzahl aus
+  udev, die Vorrang vor `queue/rotational` hat. Es zählt der Datenträger des
+  Wurzelverzeichnisses, auch wenn der Scan weitere Dateisysteme betritt.
 - **Ausführung:** ein Worker-Pool pro Job; Anzahl paralleler Kopien konfigurierbar
   (HDD: 1–2, SSD/NVMe: mehr).
 - **Mehrere Jobs:** Job-Queue mit Limit pro physischem Ziel-Datenträger

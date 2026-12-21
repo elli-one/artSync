@@ -51,7 +51,7 @@ pub struct RunArgs {
     /// is on the system disk.
     #[arg(long)]
     allow_unmounted_source: bool,
-    /// Number of threads per scan (default: number of CPUs).
+    /// Number of threads per scan (default: 1 for a hard disk, one per CPU for an SSD).
     #[arg(long)]
     threads: Option<usize>,
 }
@@ -422,6 +422,13 @@ fn print_report(r: &Report, color: bool) -> io::Result<()> {
         d.rename_case.count,
         d.create_dir.count,
     )?;
+    if d.update_meta.count + d.set_dir_times.count > 0 {
+        writeln!(
+            out,
+            "  {} metadata updated, {} directory times set",
+            d.update_meta.count, d.set_dir_times.count
+        )?;
+    }
     let secs = r.duration.as_secs_f64();
     writeln!(
         out,

@@ -258,3 +258,46 @@ fn a_killed_run_leaves_a_log() {
     let html = fs::read_to_string(s.path("state/artsync/logs").join(&names[0])).unwrap();
     assert!(html.contains("interrupted") && html.contains("big01"));
 }
+
+#[test]
+fn metadata_and_directory_times_are_reported() {
+    let s = Setup::new(|_| {});
+    set_keep(&s, r#"{"keep_successful":true}"#);
+    fs::create_dir(s.path("s/dir")).unwrap();
+    s.artsync(&["run", "NAS/my-job", "--yes"]);
+    // Only the time of a directory differs.
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::File::open(s.path("t/dir"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let o = s.artsync(&["run", "NAS/my-job", "--yes", "--threads", "3"]);
+    let text = all_output(&o);
+    assert!(
+        text.contains("0 metadata updated, 1 directory times set"),
+        "{text}"
+    );
+    assert!(text.contains("  scan    source: 3 threads ("), "{text}");
+    assert!(text.contains(", specified)"), "{text}");
+    let history = fs::read_to_string(s.path("state/artsync/history.jsonl")).unwrap();
+    assert!(
+        history
+            .lines()
+            .last()
+            .unwrap()
+            .contains(r#""dir_times_set":1"#)
+    );
+    let html = text
+        .lines()
+        .find_map(|l| l.strip_prefix("  log  "))
+        .unwrap();
+    let html = fs::read_to_string(html).unwrap();
+    assert!(
+        html.contains("<th>Directory times set<td class=n>1<td class=n>1"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<th>Scan<td class=p>source: 3 threads"),
+        "{html}"
+    );
+}
