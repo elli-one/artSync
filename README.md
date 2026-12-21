@@ -56,7 +56,11 @@ target/release/artsync plan NAS-Backup/NAS-development --dir tests/fixtures/ffs-
 target/release/artsync plan path/to/job.json --summary
 target/release/artsync plan path/to/job.json --json
 
-# List jobs (default: ~/.config/artsync/jobs) and check a job file
+# Table of all jobs (default: ~/.config/artsync/jobs): name, source, target, last run.
+# The last run is always "never" until jobs can be executed; a dry run does not count.
+target/release/artsync list jobs --dir tests/fixtures/ffs-expected
+
+# List job IDs as used by `plan`, and check a job file
 target/release/artsync jobs --dir tests/fixtures/ffs-expected
 target/release/artsync check tests/fixtures/ffs-expected/Disk-Backup/Disk-ai.json
 ```

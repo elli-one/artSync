@@ -1,3 +1,4 @@
+mod jobs;
 mod plan;
 
 use std::path::PathBuf;
@@ -6,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use artsync_config::{FilterOptions, FilterSyntax, Paths, SymlinkMode, load_job, load_tree};
+use anyhow::{Result, bail};
+use artsync_config::{FilterOptions, FilterSyntax, SymlinkMode, load_job};
 use artsync_core::format::human_bytes;
 use artsync_core::scan::{ScanControl, scan_with_control};
 use artsync_core::{Filter, ScanOptions, ScanStats};
@@ -26,17 +27,22 @@ enum Command {
     Scan(ScanArgs),
     /// Show what a run of a job would do (dry run); nothing is changed.
     Plan(plan::PlanArgs),
-    /// List configured jobs.
-    Jobs {
-        /// Job directory (default: ~/.config/artsync/jobs).
-        #[arg(long)]
-        dir: Option<PathBuf>,
-    },
+    /// List configured items as a table.
+    #[command(subcommand)]
+    List(ListCommand),
+    /// List the IDs of the configured jobs, as used by `plan`.
+    Jobs(jobs::JobsArgs),
     /// Check a job file for errors.
     Check {
         /// Path to a job file (.json).
         file: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum ListCommand {
+    /// Jobs with name, source, target and last run, sorted by name.
+    Jobs(jobs::JobsArgs),
 }
 
 #[derive(clap::Args)]
@@ -108,7 +114,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Scan(a) => cmd_scan(a),
         Command::Plan(a) => plan::cmd_plan(a),
-        Command::Jobs { dir } => cmd_jobs(dir),
+        Command::List(ListCommand::Jobs(a)) => jobs::cmd_list_jobs(a),
+        Command::Jobs(a) => jobs::cmd_jobs(a),
         Command::Check { file } => {
             let job = load_job(&file)?;
             println!(
@@ -120,34 +127,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
-}
-
-fn cmd_jobs(dir: Option<PathBuf>) -> Result<ExitCode> {
-    let dir = match dir {
-        Some(d) => d,
-        None => Paths::from_env().context("HOME is not set")?.jobs_dir(),
-    };
-    let tree = load_tree(&dir);
-    if tree.jobs.is_empty() && tree.errors.is_empty() {
-        println!("no jobs in {}", dir.display());
-    }
-    for e in &tree.jobs {
-        let state = if e.job.enabled { "" } else { "  [disabled]" };
-        println!(
-            "{:<40} {} → {}{state}",
-            e.id(),
-            e.job.source.display(),
-            e.job.target.display()
-        );
-    }
-    for err in &tree.errors {
-        eprintln!("error: {err}");
-    }
-    Ok(if tree.errors.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    })
 }
 
 /// Shows the number of scanned entries on stderr (if it is a terminal) while `f` runs.

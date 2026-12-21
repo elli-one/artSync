@@ -53,7 +53,8 @@ artsync/
 artsync scan       <pfad>                 # Statistik, Benchmark
 artsync plan       <job> [--json]         # Dry-Run: zeigt Aktionen
 artsync run        <job> [--yes]          # führt aus
-artsync jobs                              # listet konfigurierte Jobs und Gruppen
+artsync list jobs                         # Tabelle: Name, Quelle, Ziel, letzter Lauf
+artsync jobs                              # listet Job-IDs (Gruppe/Job)
 artsync log        <job> [--last]         # Historie
 artsync import-ffs <ordner> [--dry-run]   # FreeFileSync-Jobs übernehmen (09)
 ```

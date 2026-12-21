@@ -112,7 +112,9 @@ Noch nicht enthalten:
 - [ ] `artsync import-ffs <ordner>` mit `--dry-run` und Importbericht (09)
 - [ ] Pre-/Post-Hooks
 - [ ] Logs: JSONL intern, HTML-Log pro Lauf, Aufbewahrung (`keep_successful`, `keep_days`), Historie
-- [ ] `artsync jobs`, `artsync log`
+- [x] `artsync jobs`, `artsync list jobs` (letzter Lauf zeigt „never“, bis es die Historie gibt)
+- [ ] `artsync list jobs`: letzten Lauf aus `history.jsonl` lesen
+- [ ] `artsync log`
 
 ## Phase 5 – GUI
 

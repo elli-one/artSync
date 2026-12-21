@@ -274,12 +274,12 @@ fn details(item: &PlanItem) -> String {
     parts.join("; ")
 }
 
-fn show(path: &Path) -> String {
+pub fn show(path: &Path) -> String {
     printable(&path.to_string_lossy())
 }
 
 /// Names may contain control characters; they must not reach the terminal.
-fn printable(s: &str) -> String {
+pub fn printable(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c.is_control() {
