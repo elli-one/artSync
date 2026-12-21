@@ -97,7 +97,6 @@ Noch nicht enthalten:
 Noch nicht enthalten:
 - `behaviour.slow_target` (siehe oben) und Hardlinks.
 - Hooks (Phase 4); der Plan weist darauf hin, wenn ein Job welche hat.
-- Fehler stehen nur in der Konsole, nicht in einer Log-Datei (Phase 4).
 - Mit echten NTFS-, exFAT- und SMB-Zielen noch nicht ausprobiert.
 
 **Meilenstein:** `artsync run <job>` wird für echte Backups eingesetzt.
@@ -120,8 +119,8 @@ Noch nicht enthalten:
       (09; vor Phase 3 gezogen, um `plan` mit echten Jobs zu testen)
 - [ ] Importbericht zusätzlich als Datei speichern (09, Schritt 8)
 - [ ] Pre-/Post-Hooks
-- [ ] Logs: JSONL intern, HTML-Log pro Lauf, Aufbewahrung (`keep_successful`, `keep_days`), Historie
-- [x] `artsync jobs`, `artsync list jobs` 
+- [x] Logs: JSONL intern, HTML-Log pro Lauf, Aufbewahrung (`keep_successful`, `keep_days`), Historie
+- [x] `artsync jobs`, `artsync list jobs`
 - [x] `artsync list jobs`: letzten Lauf aus `history.jsonl` lesen
 - [ ] `artsync log`
 

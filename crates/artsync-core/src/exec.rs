@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::entry::Kind;
 use crate::mounts::{Mounts, resolve};
+use crate::names::show;
 use crate::plan::{Action, Plan, PlanItem, PlanSummary, dir_id};
 use crate::safety::{Allow, blockers};
 use crate::scan::temp_name;
@@ -45,8 +46,18 @@ pub struct RunControl {
 /// Reported while the run is in progress, possibly from several threads.
 #[derive(Debug)]
 pub enum Event<'a> {
+    /// The action of the item was carried out.
+    Done(&'a PlanItem),
+    /// A surplus entry was kept because of errors or conflicts.
+    Postponed(&'a PlanItem),
     Failed(&'a Problem),
     Warning(&'a Problem),
+    /// Deleted and overwritten entries are moved to this directory.
+    VersionsIn(&'a Path),
+    /// The leftover of an interrupted run was removed.
+    TempRemoved(&'a Path),
+    /// The versions of an old run were removed; the name of their directory.
+    VersionsExpired(&'a Path),
 }
 
 /// Something that went wrong with an entry.
@@ -55,6 +66,21 @@ pub struct Problem {
     /// Relative to source and target; empty if the run as a whole is concerned.
     pub rel_path: PathBuf,
     pub message: String,
+    /// What was to be done, if the whole action failed.
+    pub action: Option<Action>,
+    /// Error number of the system.
+    pub errno: Option<i32>,
+}
+
+impl Problem {
+    pub fn new(rel_path: &Path, message: String) -> Self {
+        Self {
+            rel_path: rel_path.to_owned(),
+            message,
+            action: None,
+            errno: None,
+        }
+    }
 }
 
 impl std::fmt::Display for Problem {
@@ -62,7 +88,7 @@ impl std::fmt::Display for Problem {
         if self.rel_path.as_os_str().is_empty() {
             f.write_str(&self.message)
         } else {
-            write!(f, "{}: {}", self.rel_path.display(), self.message)
+            write!(f, "{}: {}", show(&self.rel_path), self.message)
         }
     }
 }
@@ -222,10 +248,7 @@ pub fn execute(
         state: Mutex::new(State::default()),
     };
     for e in &plan.errors {
-        let p = Problem {
-            rel_path: PathBuf::new(),
-            message: e.clone(),
-        };
+        let p = Problem::new(Path::new(""), e.clone());
         // An unreadable directory in the target does not make the copy incomplete.
         if e.starts_with("source:") {
             run.state().failures.push(p);
@@ -367,21 +390,24 @@ impl Run<'_> {
     }
 
     fn warn(&self, rel: &Path, message: String) {
-        let p = Problem {
-            rel_path: rel.to_owned(),
-            message,
-        };
+        let p = Problem::new(rel, message);
         (self.on_event)(Event::Warning(&p));
         self.state().warnings.push(p);
     }
 
     fn failed(&self, rel: &Path, message: String) {
-        let p = Problem {
-            rel_path: rel.to_owned(),
-            message,
-        };
+        self.record_failure(Problem::new(rel, message));
+    }
+
+    fn record_failure(&self, p: Problem) {
         (self.on_event)(Event::Failed(&p));
         self.state().failures.push(p);
+    }
+
+    fn succeeded(&self, item: &PlanItem) {
+        (self.on_event)(Event::Done(item));
+        self.state().done.add(item);
+        self.control.items_done.fetch_add(1, Ordering::Relaxed);
     }
 
     fn dirs(&self) -> Dirs<'_> {
@@ -390,10 +416,16 @@ impl Run<'_> {
     }
 
     fn all(&self) {
+        if let Some(dir) = self.versions.path(&self.plan.target) {
+            (self.on_event)(Event::VersionsIn(&dir));
+        }
         let mut dirs = self.dirs();
         for rel in &self.plan.temp_files {
-            if let Err(e) = dirs.place(rel).and_then(|p| p.unlink()) {
-                self.warn(rel, format!("removing the leftover temporary file: {e}"));
+            match dirs.place(rel).and_then(|p| p.unlink()) {
+                Ok(()) => (self.on_event)(Event::TempRemoved(rel)),
+                Err(e) => {
+                    self.warn(rel, format!("removing the leftover temporary file: {e}"));
+                }
             }
         }
         let is_file = |i: &PlanItem| {
@@ -428,7 +460,9 @@ impl Run<'_> {
         }
         self.sync();
         if !self.stopped()
-            && let Err(e) = self.versions.clean_up(&self.root)
+            && let Err(e) = self.versions.clean_up(&self.root, &|name| {
+                (self.on_event)(Event::VersionsExpired(name));
+            })
         {
             self.warn(Path::new(""), format!("removing old versions: {e}"));
         }
@@ -482,10 +516,7 @@ impl Run<'_> {
             }
         };
         match result {
-            Ok(true) => {
-                self.state().done.add(item);
-                self.control.items_done.fetch_add(1, Ordering::Relaxed);
-            }
+            Ok(true) => self.succeeded(item),
             Ok(false) => {}
             Err(e) => self.handle(item, &e),
         }
@@ -513,7 +544,11 @@ impl Run<'_> {
         if !item.is_surplus_deletion() && item.action != Action::UpdateMeta {
             self.copy_failures.fetch_add(1, Ordering::Relaxed);
         }
-        self.failed(&item.rel_path, e.to_string());
+        self.record_failure(Problem {
+            action: Some(item.action.clone()),
+            errno: e.errno().map(Errno::raw_os_error),
+            ..Problem::new(&item.rel_path, e.to_string())
+        });
         // One bad file, or is the whole device gone?
         if let Err(e) = rustix::fs::fstatvfs(&self.root) {
             self.abort(AbortReason::TargetLost(e.to_string()));
@@ -790,6 +825,7 @@ impl Run<'_> {
             }
         } else {
             if self.plan.deletions_postponed() || self.copy_failures.load(Ordering::Relaxed) > 0 {
+                (self.on_event)(Event::Postponed(item));
                 self.state().postponed += 1;
                 return Ok(false);
             }
@@ -964,10 +1000,7 @@ impl Run<'_> {
                 Ok(())
             })();
             match r {
-                Ok(()) => {
-                    self.state().done.add(item);
-                    self.control.items_done.fetch_add(1, Ordering::Relaxed);
-                }
+                Ok(()) => self.succeeded(item),
                 // The directory could not be created, which has been reported.
                 Err(e) if e.errno() == Some(Errno::NOENT) => {}
                 Err(e) => self.warn(rel, e.to_string()),

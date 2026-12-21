@@ -15,16 +15,16 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | 0 | Workspace, job model (JSON), validation | done |
 | 1 | Filters (glob + FreeFileSync syntax), parallel sorted scanner, `artsync scan` | first version, benchmarks on real data pending |
 | 2 | Compare, plan (dry run), `artsync plan` | done |
-| 3 | Execution, safety rules, versions, history, `artsync run` | usable; modes for slow targets, pause and log files are open |
+| 3 | Execution, safety rules, versions, history, `artsync run` | usable; modes for slow targets and pause are open |
 | 4 | Import of FreeFileSync jobs (`artsync import ffs`, brought forward) | done, the rest of phase 4 is open |
-| 3b+ | Fast mode, logs, GUI | open |
+| 3b+ | Fast mode, GUI | open |
 
 ## Crates
 
 | Crate | Contents |
 |---|---|
 | `artsync-config` | Job and settings model, loading/saving, group hierarchy |
-| `artsync-core` | `Entry`, `Filter`, `scan`, `compare`, `plan`, `exec`, safety rules, history |
+| `artsync-core` | `Entry`, `Filter`, `scan`, `compare`, `plan`, `exec`, safety rules, logs, history |
 | `artsync-import-ffs` | Import of FreeFileSync jobs |
 | `artsync-cli` | The `artsync` binary |
 
@@ -106,6 +106,25 @@ If anything in the source cannot be read or copied, surplus files are not delete
 run. Files are written to a temporary file and renamed, so an interruption never leaves a
 half-written file under its final name. The history of all runs is in
 `~/.local/state/artsync/history.jsonl`.
+
+## Logs
+
+`run` writes a log to `~/.local/state/artsync/logs/` (also reachable as `~/artsync/logs`) and
+prints its path at the end:
+
+- `<date>_<time>_<group>_<job>.html`: result, summary, errors, warnings and every single
+  action, above all deleted and overwritten files. More than 10,000 actions of a kind are cut.
+- the same name with `.jsonl`: always complete, one line per event with its time. It is
+  written during the run, so it survives a crash; the next run of the job then creates the page.
+
+Logs of successful runs are removed after the run, all others after 90 days. To change this,
+create `~/.config/artsync/settings.json` (a job can override `keep_successful`):
+
+```json
+{ "logs": { "keep_successful": true, "keep_days": 90 } }
+```
+
+If the log cannot be created, the run does not start.
 
 ## Conventions
 

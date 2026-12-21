@@ -42,6 +42,8 @@ impl Setup {
         c.args(args)
             .arg("--dir")
             .arg(self.path("jobs"))
+            .env("HOME", self.path("home"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_STATE_HOME", self.path("state"))
             .stdin(Stdio::null());
         c
@@ -172,4 +174,87 @@ fn ctrl_c_stops_the_run() {
         })
         .count();
     assert_eq!(hidden, 0);
+}
+
+/// The names in the log directory, sorted.
+fn logs(s: &Setup) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(s.path("state/artsync/logs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn set_keep(s: &Setup, logs: &str) {
+    fs::create_dir_all(s.path("config/artsync")).unwrap();
+    let text = format!(r#"{{"format_version":1,"logs":{logs}}}"#);
+    fs::write(s.path("config/artsync/settings.json"), text).unwrap();
+}
+
+#[test]
+fn logs_of_successful_runs() {
+    let s = Setup::new(|_| {});
+    let o = s.artsync(&["run", "NAS/my-job", "--yes"]);
+    assert!(all_output(&o).contains("log  not kept"), "{o:?}");
+    assert_eq!(logs(&s), [""; 0]);
+    let link = fs::read_link(s.path("home/artsync/logs")).unwrap();
+    assert_eq!(link, s.path("state/artsync/logs"));
+
+    set_keep(&s, r#"{"keep_successful":true}"#);
+    fs::write(s.path("t/old2"), "bye").unwrap();
+    let o = s.artsync(&["run", "NAS/my-job", "--yes"]);
+    let names = logs(&s);
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names[0].ends_with("_NAS_my-job.html"), "{names:?}");
+    let path = s.path("state/artsync/logs").join(&names[0]);
+    assert!(all_output(&o).contains(&format!("log  {}\n", path.display())));
+    let html = fs::read_to_string(&path).unwrap();
+    assert!(html.contains("<summary>Deleted (1)") && html.contains("old2"));
+
+    // The job overrides the settings; a relative or unwritable directory is reported.
+    set_keep(&s, r#"{"dir":"logs"}"#);
+    let o = s.artsync(&["run", "NAS/my-job", "--yes"]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    fs::write(s.path("t/old3"), "bye").unwrap();
+    set_keep(&s, r#"{"dir":"~/file"}"#);
+    fs::write(s.path("home/file"), "").unwrap();
+    let o = s.artsync(&["run", "NAS/my-job", "--yes"]);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(all_output(&o).contains("the log cannot be written"));
+    assert!(s.path("t/old3").exists());
+}
+
+#[test]
+fn a_killed_run_leaves_a_log() {
+    let s = Setup::new(|j| j.behaviour.parallel_copies = 1);
+    for i in 0..60 {
+        fs::write(s.path("s").join(format!("big{i:02}")), vec![1u8; 16 << 20]).unwrap();
+    }
+    let mut child = s
+        .command(&["run", "NAS/my-job", "--yes"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    while !s.path("t/big02").exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    child.kill().unwrap();
+    if child.wait().unwrap().success() {
+        eprintln!("skipped: finished before the signal arrived");
+        return;
+    }
+    let names = logs(&s);
+    assert_eq!(names.len(), 1, "{names:?}");
+    let text = fs::read_to_string(s.path("state/artsync/logs").join(&names[0])).unwrap();
+    assert!(text.contains(r#""path":"big01""#), "{text}");
+
+    // The next run completes it, although it is successful itself.
+    let o = s.artsync(&["run", "NAS/my-job", "--yes"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let names = logs(&s);
+    assert_eq!(names.len(), 2, "{names:?}");
+    let html = fs::read_to_string(s.path("state/artsync/logs").join(&names[0])).unwrap();
+    assert!(html.contains("interrupted") && html.contains("big01"));
 }

@@ -44,6 +44,7 @@ impl Default for LogSettings {
 /// Default locations according to the XDG Base Directory Specification.
 #[derive(Debug, Clone)]
 pub struct Paths {
+    pub home: Option<PathBuf>,
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
 }
@@ -58,9 +59,14 @@ impl Paths {
                 .filter(|p| p.is_absolute())
                 .or_else(|| home.as_ref().map(|h| h.join(fallback)))
         };
+        let (config, state) = (
+            xdg("XDG_CONFIG_HOME", ".config")?,
+            xdg("XDG_STATE_HOME", ".local/state")?,
+        );
         Some(Self {
-            config_dir: xdg("XDG_CONFIG_HOME", ".config")?.join("artsync"),
-            state_dir: xdg("XDG_STATE_HOME", ".local/state")?.join("artsync"),
+            home,
+            config_dir: config.join("artsync"),
+            state_dir: state.join("artsync"),
         })
     }
 
@@ -81,11 +87,14 @@ impl Paths {
         self.state_dir.join("locks")
     }
 
+    /// `~` at the beginning of `logs.dir` is the home directory.
     pub fn logs_dir(&self, settings: &Settings) -> PathBuf {
-        settings
-            .logs
-            .dir
-            .clone()
-            .unwrap_or_else(|| self.state_dir.join("logs"))
+        let Some(dir) = &settings.logs.dir else {
+            return self.state_dir.join("logs");
+        };
+        match (dir.strip_prefix("~"), &self.home) {
+            (Ok(rest), Some(home)) => home.join(rest),
+            _ => dir.clone(),
+        }
     }
 }

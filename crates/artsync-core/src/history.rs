@@ -34,10 +34,13 @@ pub struct Record {
     pub bytes: u64,
     pub errors: u64,
     pub warnings: u64,
+    /// The log of the run, if it was kept.
+    #[serde(default)]
+    pub log: Option<PathBuf>,
 }
 
 impl Record {
-    pub fn new(job_file: &Path, plan: &Plan, report: &Report) -> Self {
+    pub fn new(job_file: &Path, plan: &Plan, report: &Report, log: Option<PathBuf>) -> Self {
         let d = &report.done;
         Self {
             job_file: job_file.to_owned(),
@@ -58,6 +61,7 @@ impl Record {
             bytes: d.copy_new.bytes + d.overwrite.bytes,
             errors: report.failures.len() as u64 + report.conflicts,
             warnings: report.warnings.len() as u64,
+            log,
         }
     }
 }

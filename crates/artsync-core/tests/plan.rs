@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use artsync_config::{CompareMethod, DeleteMode, FsyncMode, Job, SymlinkMode};
 use artsync_core::compare::SkipReason;
+use artsync_core::exec::Event;
 use artsync_core::plan::{PlanError, PlanSummary, SafetyWarning, build_plan};
 use artsync_core::scan::ScanControl;
 use artsync_core::{
@@ -89,7 +90,9 @@ impl Fixture {
             ..Allow::default()
         };
         let report = execute(plan, &self.job, &allow, &RunControl::default(), &|e| {
-            panic!("{e:?}")
+            if matches!(e, Event::Failed(_) | Event::Warning(_)) {
+                panic!("{e:?}")
+            }
         })
         .unwrap();
         assert_eq!(report.status(), RunStatus::Success, "{report:?}");

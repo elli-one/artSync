@@ -1,18 +1,19 @@
 //! `artsync run`: shows what will be done, asks, and does it.
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use artsync_config::Paths;
-use artsync_core::exec::Event;
+use anyhow::{Context, Result, bail};
+use artsync_config::{Paths, load_settings};
+use artsync_core::exec::{Event, Problem};
 use artsync_core::format::human_bytes;
 use artsync_core::history::{self, Record};
 use artsync_core::lock::TargetLock;
+use artsync_core::log::{self, RunLog};
 use artsync_core::plan::SafetyWarning;
 use artsync_core::safety::blockers;
 use artsync_core::{Allow, Plan, Report, RunControl, RunError, RunStatus, execute, plan_job};
@@ -70,6 +71,11 @@ pub fn cmd_run(a: RunArgs) -> Result<ExitCode> {
         )]);
     }
     let paths = Paths::from_env().context("HOME is not set")?;
+    let settings = load_settings(&paths.settings_file())?;
+    let logs_dir = paths.logs_dir(&settings);
+    if !logs_dir.is_absolute() {
+        bail!("logs.dir must be an absolute path: {}", logs_dir.display());
+    }
     let Some(_lock) =
         TargetLock::acquire(&paths.locks_dir(), &found.job.target).context("locking the target")?
     else {
@@ -94,17 +100,53 @@ pub fn cmd_run(a: RunArgs) -> Result<ExitCode> {
         return Ok(ExitCode::from(NOT_STARTED));
     }
 
-    let report = match execute_with_progress(&found, &plan, &allow)? {
-        Ok(r) => r,
-        Err(RunError::Refused(problems)) => return refuse(&problems),
-        Err(e) => return Err(e.into()),
+    // A run that nobody can look up later is not started.
+    let log = match RunLog::create(&logs_dir, &found.file, &plan) {
+        Ok(l) => l,
+        Err(e) => {
+            return refuse(&[format!(
+                "the log cannot be written in {}: {e}",
+                logs_dir.display()
+            )]);
+        }
     };
+    let mut report = match execute_with_progress(&found, &plan, &allow, &log) {
+        Ok(Ok(r)) => r,
+        r => {
+            log.discard();
+            return match r? {
+                Err(RunError::Refused(problems)) => refuse(&problems),
+                Err(e) => Err(e.into()),
+                Ok(_) => unreachable!("handled above"),
+            };
+        }
+    };
+    let keep = found
+        .job
+        .logs
+        .keep_successful
+        .unwrap_or(settings.logs.keep_successful);
+    let known = report.warnings.len();
+    let log = log.finish(&mut report, keep);
+    for w in &report.warnings[known..] {
+        eprintln!("warning: {}", printable(&w.to_string()));
+    }
+    if let Err(e) = log::tidy(&logs_dir, &found.file, settings.logs.keep_days) {
+        eprintln!("warning: tidying up {}: {e}", logs_dir.display());
+    }
+    if settings.logs.dir.is_none() {
+        link_logs(&paths, &logs_dir);
+    }
     // First the history: it must not be missing because the terminal was closed.
     let recorded = history::append(
         &paths.history_file(),
-        &Record::new(&found.file, &plan, &report),
+        &Record::new(&found.file, &plan, &report, log.clone()),
     );
     let _ = print_report(&report, color);
+    match &log {
+        Some(p) => println!("  log  {}", show(p)),
+        None => println!("  log  not kept after a successful run (logs.keep_successful)"),
+    }
     if let Err(e) = recorded {
         eprintln!("error: writing {}: {e}", paths.history_file().display());
     }
@@ -114,6 +156,21 @@ pub fn cmd_run(a: RunArgs) -> Result<ExitCode> {
         RunStatus::Failed => 2,
         RunStatus::Aborted => 3,
     }))
+}
+
+/// Makes the logs easy to find: `~/artsync/logs` (spec 08, no. 19). Whatever is already
+/// there stays.
+fn link_logs(paths: &Paths, logs_dir: &Path) {
+    let Some(home) = &paths.home else { return };
+    let link = home.join("artsync/logs");
+    if link.symlink_metadata().is_ok() {
+        return;
+    }
+    let made = std::fs::create_dir_all(home.join("artsync"))
+        .and_then(|()| std::os::unix::fs::symlink(logs_dir, &link));
+    if let Err(e) = made {
+        eprintln!("warning: creating the link {}: {e}", link.display());
+    }
 }
 
 fn refuse(problems: &[String]) -> Result<ExitCode> {
@@ -228,6 +285,7 @@ fn execute_with_progress(
     found: &FoundJob,
     plan: &Plan,
     allow: &Allow,
+    log: &RunLog,
 ) -> Result<std::result::Result<Report, RunError>> {
     let control = RunControl::default();
     for signal in [
@@ -247,17 +305,26 @@ fn execute_with_progress(
     let screen = Mutex::new(io::stderr());
     let clear = if live { "\r\x1b[K" } else { "" };
     let on_event = |e: Event<'_>| {
-        let (label, code, p) = match e {
-            Event::Failed(p) => ("error:", RED, p),
-            Event::Warning(p) => ("warning:", YELLOW, p),
+        // First the log: the terminal may block.
+        let lost = log.event(&e).err().map(|e| {
+            let text = format!("writing the log {}: {e}", log.path().display());
+            Problem::new(Path::new(""), text)
+        });
+        let shown = match e {
+            Event::Failed(p) => Some(("error:", RED, p)),
+            Event::Warning(p) => Some(("warning:", YELLOW, p)),
+            _ => None,
         };
-        let mut s = screen.lock().expect("no panic while holding the lock");
-        let _ = writeln!(
-            s,
-            "{clear}{} {}",
-            paint(live, code, label),
-            printable(&p.to_string())
-        );
+        let lost = lost.iter().map(|p| ("error:", RED, p));
+        for (label, code, p) in lost.chain(shown) {
+            let mut s = screen.lock().expect("no panic while holding the lock");
+            let _ = writeln!(
+                s,
+                "{clear}{} {}",
+                paint(live, code, label),
+                printable(&p.to_string())
+            );
+        }
     };
     let progress = || {
         let started = Instant::now();

@@ -30,6 +30,7 @@ use serde::Serialize;
 
 use crate::entry::{Entry, Kind};
 use crate::filter::{FileRejection, Filter};
+use crate::names::show;
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
@@ -61,15 +62,15 @@ impl Default for ScanOptions {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
-    #[error("{}: {source}", path.display())]
+    #[error("{}: {source}", show(path))]
     Io {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("{}: root is not a directory", .0.display())]
+    #[error("{}: root is not a directory", show(.0))]
     RootNotDir(PathBuf),
-    #[error("{}: symlink loop", .0.display())]
+    #[error("{}: symlink loop", show(.0))]
     SymlinkLoop(PathBuf),
     #[error("could not start thread pool: {0}")]
     ThreadPool(String),

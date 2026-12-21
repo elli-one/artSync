@@ -52,6 +52,13 @@ impl Versions {
         }
     }
 
+    /// Where the entries of this run are kept, if versioning is enabled.
+    pub fn path(&self, target: &Path) -> Option<PathBuf> {
+        // Joining an absolute path replaces the target.
+        self.enabled
+            .then(|| target.join(&self.dir).join(&self.stamp))
+    }
+
     /// Created when it is needed for the first time.
     fn run_dir(&self, root: &OwnedFd) -> io::Result<Arc<OwnedFd>> {
         if let Some(fd) = self.run_dir.get() {
@@ -113,7 +120,7 @@ impl Versions {
     }
 
     /// Removes the directories of runs older than `keep_days` (0 = keep all).
-    pub fn clean_up(&self, root: &OwnedFd) -> io::Result<()> {
+    pub fn clean_up(&self, root: &OwnedFd, removed: &dyn Fn(&Path)) -> io::Result<()> {
         if !self.enabled || self.keep_days == 0 {
             return Ok(());
         }
@@ -127,6 +134,7 @@ impl Versions {
             let e = e?;
             if e.file_type()?.is_dir() && self.is_expired(&e.file_name().to_string_lossy()) {
                 std::fs::remove_dir_all(proc_path(&dir, e.file_name()))?;
+                removed(Path::new(&e.file_name()));
             }
         }
         Ok(())

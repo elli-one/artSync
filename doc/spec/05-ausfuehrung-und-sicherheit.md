@@ -181,6 +181,24 @@ Entschieden in 08/19, angelehnt an SyncBack.
 - Jeder übersprungene Eintrag mit Pfad, geplanter Aktion, errno und Klartext;
   in der GUI filterbar („nur Fehler“)
 
+Festlegungen bei der Umsetzung:
+
+- **JSONL** hat denselben Namen wie das HTML und wird während des Laufs ungepuffert geschrieben
+  (alle 10 s zusätzlich auf die Platte). Nach einem Absturz ist sie bis zur letzten fertigen
+  Aktion vollständig; der nächste Lauf des Jobs erzeugt daraus das HTML (Status `interrupted`).
+- **Begrenzung im HTML:** 10 000 Zeilen je Art von Aktion; Fehler, Konflikte und Warnungen immer
+  vollständig.
+- **Log nicht schreibbar:** Lässt es sich nicht anlegen, startet der Lauf nicht. Fällt es
+  während des Laufs aus, läuft er weiter, meldet es sofort und endet mindestens mit `warnings`.
+- **Dateinamen:** Zeilenumbrüche, unsichtbare Zeichen und ungültiges UTF-8 erscheinen maskiert in
+  Anführungszeichen (`"a\nb"`, `"caf\xe9"`). In der JSONL stehen bei ungültigem UTF-8 zusätzlich
+  die genauen Bytes (`path_hex`).
+- **Aufräumen:** nur Logs desselben Jobs, erkannt an der Job-Datei in der ersten Zeile der JSONL,
+  nicht am Dateinamen. `keep_days = 0` hebt alles auf.
+- **Rechte:** nur für den Benutzer lesbar (0600).
+- **`~/artsync/logs`** wird als Link angelegt, sofern dort noch nichts liegt und `logs.dir` nicht
+  gesetzt ist (08/19). `~` am Anfang von `logs.dir` wird aufgelöst.
+
 ## Langsame Ziele (SMR-Platten, USB)
 
 Hintergrund: Bei Backups auf USB-HDDs ist das **Schreiben** der Engpass, nicht der Scan.
