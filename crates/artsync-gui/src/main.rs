@@ -18,11 +18,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use artsync_config::{Paths, load_ui_state};
+use clap::Parser;
 use eframe::egui;
 
 use app::App;
 
+/// Graphical interface of artsync, a mirror backup tool. Without options, the window opens.
+#[derive(Parser)]
+#[command(version)]
+struct Args {}
+
 fn main() -> eframe::Result {
+    // Before anything else: neither help nor a typing error may open the window.
+    let Args {} = Args::parse();
     let Some(paths) = Paths::from_env() else {
         eprintln!("error: HOME is not set");
         std::process::exit(2);

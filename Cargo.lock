@@ -339,6 +339,7 @@ dependencies = [
  "artsync-core",
  "artsync-daemon",
  "artsync-import-ffs",
+ "clap",
  "eframe",
  "egui",
  "egui_extras",
