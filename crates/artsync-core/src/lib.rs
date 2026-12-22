@@ -4,6 +4,7 @@
 //! which refuses plans that violate a safety rule (`safety`).
 
 pub mod compare;
+mod contents;
 pub mod engine;
 pub mod entry;
 pub mod exec;

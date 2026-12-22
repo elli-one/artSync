@@ -42,15 +42,17 @@ pub enum DiffKind {
 }
 
 bitflags! {
-    pub struct DiffReasons: u8 {
+    pub struct DiffReasons: u16 {
         const SIZE  = 1 << 0;
         const MTIME = 1 << 1;
-        const HASH  = 1 << 2;
+        const CONTENTS = 1 << 2;    // gleiche Größe, anderer Inhalt (`compare.method = "hash"`)
         const MODE  = 1 << 3;
         const OWNER = 1 << 4;
         const XATTR = 1 << 5;
         const LINK_TARGET = 1 << 6;
         const NAME_CASE = 1 << 7;   // nur Schreibweise des Namens
+        const HARD_LINK = 1 << 8;
+        const TIME = 1 << 9;        // Inhalt verglichen und gleich, nur die Zeit weicht ab
     }
 }
 ```
@@ -238,7 +240,7 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
 
 | Feld | Werte | Bedeutung |
 |---|---|---|
-| `compare.method` | `size_mtime` · `hash` · `size_only` | Vergleichsmethode |
+| `compare.method` | `size_mtime` · `hash` · `size_only` | Vergleichsmethode; `hash` = nach Inhalt (04) |
 | `compare.ignore_time_shift_hours` | z. B. `[1]` | mtime-Versatz um genau ±n h ignorieren (Sommerzeit/FAT) |
 | `filter.syntax` | `glob` · `ffs` | Mustersyntax; `ffs` für importierte Jobs (siehe 09) |
 | `filter.delete_excluded_in_target` | `false` (Standard) | ausgeschlossene Dateien im Ziel liegen lassen |
@@ -249,6 +251,7 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
 | `behaviour.fsync` | `per_file` · `end_of_run` · `off` | siehe 05 |
 | `behaviour.slow_target` | `off` · `bounded` · `smr` · `auto` | Schreibverhalten für langsame Ziele (SMR/USB), siehe 05 |
 | `behaviour.slow_block_mib` · `slow_pause_s` | 1–1024, Standard 16 · Standard 30 | Blockgröße und Pause für langsame Ziele |
+| `behaviour.verify` | `false` (Standard) · `true` | jede Kopie vom Gerät zurücklesen und mit der Quelle vergleichen (05) |
 | `behaviour.fast_mode` | `false` (Standard) · `true` | Ziel nicht scannen, sondern gegen den gespeicherten Zustand vergleichen (05) |
 | `behaviour.full_scan_every` | ab 1, Standard 10 | im Fast Mode bei jedem n-ten Lauf das Ziel trotzdem scannen |
 | `behaviour.hardlinks` | `false` (Standard) · `true` | Hardlinks der Quelle im Ziel nachbilden (04, 05) |

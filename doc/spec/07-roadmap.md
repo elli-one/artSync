@@ -70,7 +70,7 @@ Ergebnis:
 Gemessen (2026-12-21, lokal, warm): 2 × 200 000 Einträge scannen, vergleichen und planen in 0,12 s.
 
 Noch nicht enthalten:
-- `compare.method = "hash"` wird mit einer Fehlermeldung abgelehnt (Phase 7).
+- `compare.method = "hash"` folgte in Phase 7.
 - Das Wurzelverzeichnis selbst (Rechte, Zeit) wird nicht verglichen.
 - Mit echten exFAT- und SMB-Zielen noch nicht ausprobiert.
 
@@ -160,17 +160,52 @@ Tage, das Tray-Symbol in Cinnamon.
 
 ## Phase 7 – Extras
 
-- [ ] Hash-Verifikation
-- [ ] Vergleich per Hash
+- [x] Verifikation der Kopien (`behaviour.verify`, 05)
+- [x] Vergleich nach Inhalt (`compare.method = "hash"`, `--contents`, 04)
 - [ ] SFTP-/SMB-Ziele direkt
-- [ ] io_uring-Pfad testen und gegen `copy_file_range` messen
-- [ ] ggf. bidirektionaler Sync
+- [x] io_uring-Pfad testen und gegen `copy_file_range` messen
+- [ ] ggf. bidirektionaler Sync (widerspricht 01, „Nicht-Ziele“)
+
+### Messung io_uring (2026-12-22)
+
+40 000 Dateien kopieren (Temp-Datei + `rename`), im Arbeitsspeicher (tmpfs), Kernel 7.0, eigenes
+Testprogramm mit verketteten Operationen und 64 Dateien je Paket, zwei Läufe:
+
+| Dateigröße | Threads | `copy_file_range` | io_uring |
+|---|---|---|---|
+| 4 KiB | 1 | 186–187 ms | 251–259 ms |
+| 4 KiB | 2 | 109–110 ms | 119–142 ms |
+| 4 KiB | 4 | 99–103 ms | 175–179 ms |
+| 64 KiB | 1 | 619–621 ms | 691–700 ms |
+| 64 KiB | 2 | 355–357 ms | 309–328 ms |
+| 64 KiB | 4 | 234–236 ms | 257–266 ms |
+
+Nur in einem von sechs Fällen ist io_uring schneller, um gut 10 %. Dazu bräuchte es `unsafe`-Code, der
+im Projekt verboten ist. Deshalb wird es nicht übernommen. Auf echten Datenträgern ist **nicht**
+gemessen; dort könnten mehr gleichzeitige Zugriffe auf einer SSD helfen, dafür gibt es aber
+`parallel_copies`.
 
 ## Phase 8 – Paketierung
 
-- [ ] `cargo install`
-- [ ] `.deb` (z. B. `cargo-deb`) für Linux Mint/Debian
-- [ ] Flatpak (Hinweis: Sandbox braucht Dateisystem-Zugriff `--filesystem=host`, Hooks und `CAP_CHOWN` sind dort eingeschränkt)
+- [x] `cargo install --path` (nicht auf crates.io veröffentlicht)
+- [x] `.deb` mit `cargo-deb` für Linux Mint/Debian: `packaging/deb.sh`, ein Paket mit allen Programmen,
+      Menüeintrag, Symbol und systemd-User-Unit (nicht eingeschaltet, erst mit `artsync-daemon install`)
+- [x] Flatpak: Manifest in `packaging/flatpak/`, ohne Dienst (Hinweis: Sandbox braucht Dateisystem-Zugriff `--filesystem=host`, Hooks und `CAP_CHOWN` sind dort eingeschränkt)
+
+Besonderheiten im Flatpak:
+- Jedes Verzeichnis in `/` ist dort ein eigener Mount, auch ein leeres `/media`. Das Sicherheitsnetz
+  hielte damit jedes Ziel für eingehängt. `Mounts` erkennt solche Durchreichungen daran, dass der
+  Pfad im Dateisystem dem Einhängepunkt entspricht, und liest `/run/host/etc/fstab`.
+- `--device=all`, weil ohne `/dev/disk` die UUIDs der Datenträger fehlen.
+- Jobs, Historie und Logs liegen an denselben Orten wie sonst (`HOST_XDG_*`).
+
+Geprüft: `.deb` mit `lintian` und simulierter Installation, `cargo install`, Kommandozeile in der
+Flatpak-Sandbox (fehlender Mount, UUID). **Nicht geprüft:** echte Installation des `.deb`, Bau mit
+`flatpak-builder`, Fenster in der Sandbox, Erkennung eines Datenträgers, der erst nach dem Start des
+Flatpaks eingehängt wird.
+
+Offen: Veröffentlichung (GitHub-Release, crates.io, Flathub), Bau auf einem älteren System für eine
+niedrigere glibc-Anforderung, Lizenztexte der eingebundenen Crates, CI, Manpages.
 
 ## Ergänzungen
 

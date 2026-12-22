@@ -78,8 +78,7 @@ artsync-daemon     run | install | uninstall | status   # Hintergrunddienst (05)
   (zwei Jobs auf dieselbe HDD konkurrieren sonst um die Kopfbewegungen).
 - **Kommunikation:** Fortschritt und Ereignisse über `crossbeam-channel`,
   Abbruch und Pause über einen gemeinsamen Steuer-Zustand (Cancel-/Pause-Token).
-- **io_uring:** wird getestet (Benchmark-Phase), hinter einer Abstraktion, damit der
-  normale Pfad (`copy_file_range` bzw. read/write) unverändert bleibt.
+- **io_uring:** getestet und nicht übernommen (Messung in 07, Phase 7).
 
 ## Walker
 
@@ -149,8 +148,6 @@ Antwort je Anfrage (`artsync-daemon`: `protocol`). Gegenüber HTTP/REST (`axum`,
 | Zeitstempel | `filetime` |
 | xattrs | `xattr` |
 | Low-level FS (copy_file_range, FICLONE, statx) | `rustix`, `nix` |
-| io_uring (Test) | `io-uring` |
-| Hash | `blake3` |
 | Config | `serde`, `serde_json` |
 | FFS-Import | `roxmltree` (nur lesend; unbekannte Elemente lassen sich melden) |
 | Zustand (Fast Mode) | eigene Datei je Job, keine DB: sie wird immer ganz gelesen und ganz geschrieben (05) |

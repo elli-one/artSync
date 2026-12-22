@@ -17,7 +17,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use artsync_config::{FsyncMode, Job, normalize};
+use artsync_config::{CompareMethod, FsyncMode, Job, normalize};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -144,7 +144,9 @@ fn scope(job: &Job) -> Job {
 
 /// Settings that fast mode cannot be combined with.
 fn unsuitable(job: &Job) -> Option<&'static str> {
-    if job.metadata.xattr || job.metadata.acl {
+    if job.compare.method == CompareMethod::Hash {
+        Some("the contents of files can only be compared by reading the target")
+    } else if job.metadata.xattr || job.metadata.acl {
         Some("extended attributes and ACLs can only be compared by reading the target")
     } else if job.behaviour.fsync == FsyncMode::Off {
         Some("without fsync, it is not certain that the last run is really on the device")

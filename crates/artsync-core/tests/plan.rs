@@ -323,16 +323,103 @@ fn newer_target_is_overwritten_and_size_only_ignores_time() {
 }
 
 #[test]
-fn hash_method_is_refused() {
+fn contents_are_compared() {
+    let mut f = Fixture::new();
+    f.both("d/same", "abc");
+    f.both("d/empty", "");
+    // Same size and time.
+    f.src_file("d/damaged", "abc");
+    f.dst_file("d/damaged", "abX");
+    // Other time, but the same contents.
+    f.src_file("d/touched", "abc");
+    write(&f.dst("d/touched"), "abc", T0 - 500);
+    f.src_file("d/changed", "abc");
+    write(&f.dst("d/changed"), "xyz", T0 - 500);
+    f.src_file("d/longer", "abcd");
+    f.dst_file("d/longer", "abc");
+    // As if `cp` had been used.
+    f.src_file("d/Case", "abc");
+    f.dst_file("d/case", "abc");
+    assert!(!lines(&f.plan()).iter().any(|l| l.contains("damaged")));
+
+    f.job.compare.method = CompareMethod::Hash;
+    let plan = f.plan();
+    let diff = |name: &str| {
+        let i = plan.items.iter().find(|i| i.rel_path.ends_with(name));
+        i.map(|i| (i.action.clone(), i.diff.clone()))
+    };
+    let differs = |a: Action, r| Some((a, DiffKind::Differs(r)));
+    use DiffReasons as R;
+    assert_eq!(diff("same"), None);
+    assert_eq!(diff("empty"), None);
+    assert_eq!(diff("damaged"), differs(Action::Overwrite, R::CONTENTS));
+    assert_eq!(diff("touched"), differs(Action::UpdateMeta, R::TIME));
+    assert_eq!(
+        diff("changed"),
+        differs(Action::Overwrite, R::CONTENTS | R::MTIME)
+    );
+    assert_eq!(diff("longer"), differs(Action::Overwrite, R::SIZE));
+    assert_eq!(diff("Case"), differs(Action::RenameCase, R::NAME_CASE));
+    let warning = SafetyWarning::SameTimeOtherContents { files: 1 };
+    assert!(plan.warnings.contains(&warning), "{:?}", plan.warnings);
+    // The warning belongs to the entry.
+    let mut rest = plan.clone();
+    let damaged = |i: &artsync_core::PlanItem| i.rel_path.ends_with("damaged");
+    rest.leave_out(&plan.items.iter().map(damaged).collect::<Vec<_>>());
+    assert!(!rest.warnings.contains(&warning));
+    f.apply_and_verify(&plan);
+    assert_eq!(fs::read_to_string(f.dst("d/damaged")).unwrap(), "abc");
+}
+
+#[test]
+fn times_do_not_matter_for_contents_if_they_are_not_kept() {
+    let mut f = Fixture::new();
+    f.src_file("f", "abc");
+    write(&f.dst("f"), "abc", T0 - 500);
+    f.job.compare.method = CompareMethod::Hash;
+    f.job.metadata.times = false;
+    assert!(f.plan().items.is_empty());
+}
+
+#[test]
+fn comparing_contents_once() {
+    let f = Fixture::new();
+    f.src_file("f", "abc");
+    f.dst_file("f", "abX");
+    let opts = PlanOptions {
+        contents: true,
+        ..PlanOptions::default()
+    };
+    let control = ScanControl::default();
+    let plan = plan_job("x", &f.job, &opts, &control).unwrap();
+    assert_eq!(lines(&plan), ["overwrite f"]);
+    assert_eq!(control.describe(), "contents: 3 B of 3 B");
+    assert!(f.plan().items.is_empty());
+}
+
+#[test]
+fn unreadable_contents() {
+    if fs::read("/proc/1/environ").is_ok() {
+        return; // root can read everything
+    }
     let mut f = Fixture::new();
     f.job.compare.method = CompareMethod::Hash;
-    let r = plan_job(
-        "x",
-        &f.job,
-        &PlanOptions::default(),
-        &ScanControl::default(),
+    f.job.metadata.mode = false;
+    for name in ["source", "target"] {
+        f.both(name, "abc");
+    }
+    f.dst_file("surplus", "");
+    let none = Permissions::from_mode(0o000);
+    fs::set_permissions(f.src("source"), none.clone()).unwrap();
+    fs::set_permissions(f.dst("target"), none).unwrap();
+    let plan = f.plan();
+    // What cannot be read in the source must stay as it is in the target.
+    assert_eq!(
+        lines(&plan),
+        ["overwrite target", "delete surplus", "skip source"]
     );
-    assert!(matches!(r, Err(PlanError::HashNotImplemented)));
+    assert_eq!((plan.errors.len(), plan.source_errors), (2, 1));
+    assert!(plan.deletions_postponed());
 }
 
 #[test]

@@ -33,7 +33,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("artsync")
-            .with_app_id("artsync")
+            // The name of the `.desktop` file, which has the icon.
+            .with_app_id("io.github.elli_one.artsync")
             .with_inner_size([w.max(400.0), h.max(300.0)])
             .with_min_inner_size([640.0, 400.0]),
         ..eframe::NativeOptions::default()

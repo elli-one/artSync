@@ -266,6 +266,7 @@ impl RunLog {
         put(&mut m, "warnings", &report.warnings.len());
         put(&mut m, "conflicts", &report.conflicts);
         put(&mut m, "postponed", &report.deletions_postponed);
+        put(&mut m, "verified", &report.verified);
         put(&mut m, "owner_skipped", &report.owner_skipped);
         let written = self.write(m).and_then(|()| {
             let s = self.state.lock().expect("no panic while holding the lock");

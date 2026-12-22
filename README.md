@@ -20,7 +20,8 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | 3b | Fast mode | done; not measured yet on NAS and USB targets |
 | 5 | Graphical interface, `artsync-gui` | done; first version |
 | 6 | Queue per target device, background service, schedules, start when a device is connected, notifications, tray | done; not used for longer yet |
-| 7+ | Verification by hash, packages | open |
+| 7 | Comparison of contents, verified copies | done; no direct SFTP/SMB targets |
+| 8 | Packages: `cargo install`, `.deb`, Flatpak | done; Flatpak not built with `flatpak-builder` yet |
 
 ## Crates
 
@@ -40,6 +41,47 @@ cargo build --release
 cargo test
 cargo clippy --all-targets
 ```
+
+## Installation
+
+**Debian, Ubuntu, Linux Mint** (all programs, menu entry, service):
+
+```sh
+cargo install cargo-deb
+packaging/deb.sh                # → target/debian/artsync_<version>_amd64.deb
+sudo apt install ./target/debian/artsync_*_amd64.deb
+artsync-daemon install          # optional: switch on the background service for you
+```
+
+The package needs a libc at least as new as the one of the system it was built on. After an
+update, `systemctl --user restart artsync` starts the new version of the service. Before removing
+the package, call `artsync-daemon uninstall`. Jobs, settings and logs are never touched.
+
+**With cargo** (Rust 1.95, any distribution; without menu entry and icon):
+
+```sh
+cargo install --locked --path crates/artsync-cli      # artsync
+cargo install --locked --path crates/artsync-daemon
+cargo install --locked --path crates/artsync-gui
+```
+
+**Flatpak** (graphical interface and `artsync`, without the service):
+
+```sh
+flatpak install flathub org.flatpak.Builder org.freedesktop.Sdk//26.08 \
+    org.freedesktop.Sdk.Extension.rust-stable//26.08
+flatpak run org.flatpak.Builder --user --install --force-clean target/flatpak \
+    packaging/flatpak/io.github.elli_one.artsync.yml
+flatpak run io.github.elli_one.artsync
+```
+
+It uses the same jobs, history and logs as the other packages, and has access to all files and
+devices. Limits of the sandbox:
+
+- No background service, so no schedules and no start when a device is connected.
+- Commands of a job run inside the sandbox, where most programs of the system are missing.
+- Owners cannot be kept, not even as root. `/tmp` and system directories such as `/usr` and
+  `/etc` are not those of the system, so they cannot be backed up.
 
 ## Graphical interface
 
@@ -128,6 +170,9 @@ target/release/artsync import ffs path/to/ffs-jobs
 target/release/artsync plan NAS-Backup/NAS-development --dir tests/fixtures/ffs-expected
 target/release/artsync plan path/to/job.json --summary
 target/release/artsync plan path/to/job.json --json
+
+# Read both sides completely and compare the contents: finds damaged files, too
+target/release/artsync plan NAS-Backup/NAS-development --contents
 
 # Execute a job: shows source, target, deletions and the summary, asks, then copies.
 # Ctrl-C stops cleanly; the next run does the rest.
@@ -263,6 +308,24 @@ echo 1 > /sys/class/bdi/MAJ:MIN/strict_limit
 echo 268435456 > /sys/class/bdi/MAJ:MIN/max_bytes
 ```
 
+## Contents: comparison and verification
+
+Normally, files are compared by size and time. Two settings look at the contents instead:
+
+- `compare.method = "hash"`, or `--contents` for a single `plan` or `run`: files of the same
+  size are read on both sides and compared byte by byte. That takes as long as reading all of
+  the data. If only the time differs, just the time is corrected.
+  If files with the same size **and time** have other contents, the plan warns: either a program
+  kept the time when changing the file, or one side is damaged. **A run overwrites the file in the
+  target nevertheless**, so check the source first; the entry can be left out in the GUI.
+  A file that cannot be read in the source is an error, and its copy is kept.
+- `behaviour.verify = true` (default: off): every copy is written to the device, read again from
+  there and compared with the source, before it replaces the old file. A bad copy is discarded and
+  reported as an error (`behaviour.retry` applies). This takes about twice as long, with many small
+  files longer. A cache in the drive itself cannot be bypassed.
+
+Comparing contents turns fast mode off, because the target has to be read anyway.
+
 ## Fast mode
 
 With `behaviour.fast_mode = true` (default: off), artsync remembers what the target contained
@@ -278,7 +341,7 @@ takes long, as on a NAS or a USB hard disk.
   everything the plan is going to change. If anything is not as remembered, it scans the target.
 - The target is also scanned after a run that failed or was interrupted, after a run of another
   job into the same directory, if the job was changed, and if another device is mounted.
-- Not possible together with `metadata.xattr`, `metadata.acl` or `fsync = "off"`.
+- Not possible together with `compare.method = "hash"`, `metadata.xattr`, `metadata.acl` or `fsync = "off"`.
 
 `plan` and `run` show whether the target was scanned, and why. The state is in
 `~/.local/state/artsync/state/`; it can be deleted at any time.

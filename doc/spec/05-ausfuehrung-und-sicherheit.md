@@ -44,7 +44,12 @@ Dokument noch fehlt, steht in 07. Festlegungen, die über die Abschnitte unten h
 4. `fsync` der Datei, wenn `fsync = per_file` (siehe Abschnitt „fsync“).
 5. Atomar per `rename` an den Zielnamen.
 6. mtime setzen (nach dem rename, damit sie sicher stimmt).
-7. Optional: Verifikation per BLAKE3 (Quelle und Ziel lesen).
+7. Optional (`behaviour.verify`): Verifikation. Geschieht schon **vor** Schritt 3 bis 6 an der
+   Temp-Datei: `fsync`, Cache der Datei verwerfen (`POSIX_FADV_DONTNEED`), zurücklesen und direkt mit
+   der Quelle vergleichen. Eine schlechte Kopie wird verworfen, die alte Datei im Ziel bleibt;
+   das zählt als Fehler (mit `retry`), also wird auch nichts gelöscht. Hat sich die Quelle
+   währenddessen geändert, gilt das wie sonst als Warnung. Nicht verifiziert werden Dateien, die
+   beim Versionieren auf ein anderes Dateisystem verschoben werden.
 
 Bei Abbruch oder Absturz bleiben höchstens Temp-Dateien liegen. Diese werden beim nächsten
 Lauf erkannt und entfernt.

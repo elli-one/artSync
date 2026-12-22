@@ -361,13 +361,10 @@ impl PlanView {
                 });
             }
             Phase::Scanning => {
-                let n = s
-                    .scan
-                    .as_ref()
-                    .map_or(0, |c| c.entries_seen.load(Ordering::Relaxed));
+                let n = s.scan.as_ref().map_or(String::new(), |c| c.describe());
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(format!("Comparing source and target, {n} entries so far …"));
+                    ui.label(format!("Comparing source and target, {n} …"));
                 });
             }
             Phase::Asking | Phase::Done => {}
@@ -401,6 +398,12 @@ impl PlanView {
                     text += "  ·  paused";
                 } else if busy {
                     text += "  ·  the target is busy, waiting";
+                } else if s
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| r.verifying.load(Ordering::Relaxed))
+                {
+                    text += "  ·  comparing the copy with the source";
                 } else if p.items >= p.items_total {
                     text += "  ·  waiting until everything is written to the device";
                 } else {
@@ -455,6 +458,9 @@ impl PlanView {
                     r.warnings.len(),
                     duration(r.duration),
                 ));
+                if r.verified > 0 {
+                    ui.label(format!("{} copies verified.", r.verified));
+                }
                 if r.conflicts > 0 {
                     ui.label(format!("{} conflicts were not processed.", r.conflicts));
                 }
@@ -971,7 +977,8 @@ impl Confirm {
         ui.add_space(4.0);
         for w in &p.warnings {
             let need = safety::need(w, p);
-            if need == Need::Nothing && !w.is_serious() {
+            let overwrites_unusually = matches!(w, SafetyWarning::SameTimeOtherContents { .. });
+            if need == Need::Nothing && !w.is_serious() && !overwrites_unusually {
                 continue;
             }
             let tone = if need == Need::Never {

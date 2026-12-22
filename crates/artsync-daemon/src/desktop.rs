@@ -36,7 +36,7 @@ fn show(service: &Arc<Service>, n: &Notice) -> Result<(), notify_rust::error::Er
         } else {
             "drive-harddisk"
         })
-        .hint(Hint::DesktopEntry("artsync".into()));
+        .hint(Hint::DesktopEntry("io.github.elli_one.artsync".into()));
     if n.is_problem {
         m.urgency(Urgency::Normal);
     }

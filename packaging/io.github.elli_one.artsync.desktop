@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=artsync
+GenericName=Backup
+GenericName[de]=Datensicherung
+Comment=Mirror directories to another disk or server
+Comment[de]=Verzeichnisse auf eine andere Platte oder einen Server spiegeln
+Exec=artsync-gui
+Icon=io.github.elli_one.artsync
+Terminal=false
+Categories=Utility;Archiving;
+Keywords=backup;mirror;sync;copy;Sicherung;spiegeln;
+StartupWMClass=io.github.elli_one.artsync

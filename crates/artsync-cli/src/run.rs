@@ -16,7 +16,7 @@ use artsync_config::{Hooks, Paths, load_settings};
 use artsync_core::exec::Event;
 use artsync_core::format::human_bytes;
 use artsync_core::names::visible;
-use artsync_core::plan::{PlanError, SafetyWarning};
+use artsync_core::plan::{PlanError, PlanOptions, SafetyWarning};
 use artsync_core::safety::blockers;
 use artsync_core::scan::ScanControl;
 use artsync_core::session::{
@@ -71,6 +71,10 @@ pub struct RunArgs {
     /// Scan the target even if the job uses fast mode.
     #[arg(long)]
     full_scan: bool,
+    /// Compare the contents of all files, not only size and time. Reads both sides
+    /// completely, so it also finds damaged files.
+    #[arg(long)]
+    contents: bool,
     /// Number of threads per scan (default: 1 for a hard disk, one per CPU for an SSD).
     #[arg(long)]
     threads: Option<usize>,
@@ -204,7 +208,11 @@ fn run_series(a: &RunArgs, env: &Context, jobs: Vec<FoundJob>, mut code: u8) -> 
 }
 
 fn run_job(a: &RunArgs, c: &Context, found: &FoundJob) -> anyhow::Result<Ended> {
-    let opts = plan_options(found, a.threads, a.delete_first, a.full_scan);
+    let opts = PlanOptions {
+        full_scan: a.full_scan,
+        contents: a.contents,
+        ..plan_options(found, a.threads, a.delete_first)
+    };
     let allow = Allow {
         create_target: a.create_target,
         deletions: a.allow_deletions,
@@ -605,6 +613,9 @@ fn progress_line(plan: &Plan, control: &RunControl, elapsed: Duration) -> String
     if control.target_busy.load(Ordering::Relaxed) {
         return format!("  {items}/{count}  target busy, waiting …");
     }
+    if control.verifying.load(Ordering::Relaxed) {
+        return format!("  {items}/{count}  comparing the copy with the source …");
+    }
     if items >= count {
         return "  waiting until everything is written to the device …".into();
     }
@@ -683,6 +694,9 @@ fn print_report(r: &Report, color: bool) -> io::Result<()> {
         "  time {secs:.1} s, {}/s including the wait for the device",
         human_bytes((bytes as f64 / secs.max(0.001)) as u64)
     )?;
+    if r.verified > 0 {
+        writeln!(out, "  {} copies verified", r.verified)?;
+    }
     if !r.waited.is_zero() {
         writeln!(
             out,

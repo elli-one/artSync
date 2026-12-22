@@ -91,8 +91,14 @@ impl Paths {
     /// Derives the locations from `$XDG_CONFIG_HOME` etc., falling back to `$HOME`.
     pub fn from_env() -> Option<Self> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
+        // A Flatpak has directories of its own; use the same as the other programs.
+        let host = if std::env::var_os("FLATPAK_ID").is_some() {
+            "HOST_"
+        } else {
+            ""
+        };
         let xdg = |var: &str, fallback: &str| -> Option<PathBuf> {
-            std::env::var_os(var)
+            std::env::var_os(format!("{host}{var}"))
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .or_else(|| home.as_ref().map(|h| h.join(fallback)))

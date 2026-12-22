@@ -15,7 +15,7 @@ edition = "2024"
 license = "MIT"
 authors = ["elli-one"]
 rust-version = "1.85"
-repository = ""
+repository = "https://github.com/elli-one/artSync"
 
 [workspace.dependencies]
 artsync-config = { path = "crates/artsync-config" }

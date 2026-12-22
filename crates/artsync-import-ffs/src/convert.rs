@@ -292,10 +292,7 @@ impl Draft {
         self.job.compare.method = match text_of(n, "Variant").as_str() {
             "TimeAndSize" => CompareMethod::SizeMtime,
             "Size" => CompareMethod::SizeOnly,
-            "Content" => {
-                self.warn("comparison by content is not implemented in artsync yet, `plan` refuses this job");
-                CompareMethod::Hash
-            }
+            "Content" => CompareMethod::Hash,
             other => {
                 self.disable(format!("unknown comparison variant {other:?}"));
                 CompareMethod::SizeMtime

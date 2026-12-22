@@ -134,7 +134,6 @@ fn compare_settings() {
     let c = with("<Variant>Content</Variant><Symlinks>Follow</Symlinks>");
     assert_eq!(c.job.compare.method, CompareMethod::Hash);
     assert_eq!(c.job.behaviour.symlinks, SymlinkMode::Follow);
-    assert_warns(&c, "by content");
     let c = with("<Variant>Magic</Variant>");
     assert!(!c.job.enabled);
 }

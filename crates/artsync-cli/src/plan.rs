@@ -42,6 +42,10 @@ pub struct PlanArgs {
     /// Scan the target even if the job uses fast mode.
     #[arg(long)]
     full_scan: bool,
+    /// Compare the contents of all files, not only size and time. Reads both sides
+    /// completely, so it also finds damaged files.
+    #[arg(long)]
+    contents: bool,
     /// Show the first N scan errors.
     #[arg(long, default_value_t = 10)]
     show_errors: usize,
@@ -73,7 +77,11 @@ pub fn cmd_plan(a: PlanArgs) -> Result<ExitCode> {
 }
 
 fn plan_one(a: &PlanArgs, found: &FoundJob) -> Result<u8> {
-    let opts = plan_options(found, a.threads, a.delete_first, a.full_scan);
+    let opts = PlanOptions {
+        full_scan: a.full_scan,
+        contents: a.contents,
+        ..plan_options(found, a.threads, a.delete_first)
+    };
     let plan = crate::with_progress(!a.json, |control| {
         plan_job(&found.id, &found.job, &opts, control)
     })?;
@@ -106,16 +114,10 @@ fn plan_one(a: &PlanArgs, found: &FoundJob) -> Result<u8> {
 }
 
 /// The options for `plan_job` as given on the command line.
-pub fn plan_options(
-    found: &FoundJob,
-    threads: Option<usize>,
-    delete_first: bool,
-    full_scan: bool,
-) -> PlanOptions {
+pub fn plan_options(found: &FoundJob, threads: Option<usize>, delete_first: bool) -> PlanOptions {
     PlanOptions {
         threads,
         delete_first,
-        full_scan,
         ..Paths::from_env().map_or_else(PlanOptions::default, |p| found.plan_options(&p))
     }
 }

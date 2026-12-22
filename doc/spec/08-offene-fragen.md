@@ -13,6 +13,7 @@ Format: Frage · Optionen · **Entscheidung** · Umsetzung
    Umsetzung: hinter einer Abstraktion, Messung in Phase 7 (07). Standardpfad bleibt
    `copy_file_range`. Kommt io_uring bei vielen kleinen Dateien deutlich vorn raus, wird es
    vorgezogen.
+   **Ergebnis (2026-12-22):** nicht schneller, wird nicht übernommen (07, Phase 7).
 
 3. **Walker: `jwalk` oder eigener?**
    **Entscheidung:** eigener Walker, walkrs als Vorlage (Bewertung in 02).

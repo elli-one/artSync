@@ -1,0 +1,17 @@
+[Unit]
+Description=artsync: scheduled backups
+
+[Service]
+ExecStart="/usr/bin/artsync-daemon" run
+Restart=on-failure
+RestartSec=10
+# The copy in progress is discarded and the log completed; commands at the end may take longer.
+KillMode=mixed
+TimeoutStopSec=5min
+# Other programs come first.
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+
+[Install]
+WantedBy=default.target

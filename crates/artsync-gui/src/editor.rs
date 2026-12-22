@@ -575,7 +575,7 @@ impl Editor {
                     &[
                         (CompareMethod::SizeMtime, "size and time"),
                         (CompareMethod::SizeOnly, "size only"),
-                        (CompareMethod::Hash, "contents (not available yet)"),
+                        (CompareMethod::Hash, "contents (reads everything)"),
                     ],
                 );
                 ui.label("Tolerance for times");
@@ -709,6 +709,11 @@ impl Editor {
                     number(ui, "Block size", &mut b.slow_block_mib, " MiB", "");
                     number(ui, "Wait", &mut b.slow_pause_s, " s", "");
                 }
+                check(
+                    ui,
+                    "Verify: read every copy again and compare it",
+                    &mut b.verify,
+                );
                 check(
                     ui,
                     "Fast mode: do not scan the target in every run",

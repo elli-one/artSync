@@ -246,6 +246,13 @@ fn head(
             line("Target busy", format!("{:.1} s", waited as f64 / 1000.0))?;
         }
     }
+    let verified = end["verified"].as_u64().unwrap_or(0);
+    if verified > 0 {
+        line(
+            "Verified",
+            format!("{verified} copies read again and compared"),
+        )?;
+    }
     if let Some(v) = versions {
         line("Versions", v.to_owned())?;
     }

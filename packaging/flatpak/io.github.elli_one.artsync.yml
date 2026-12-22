@@ -1,0 +1,41 @@
+# flatpak-builder --user --install --force-clean target/flatpak packaging/flatpak/io.github.elli_one.artsync.yml
+id: io.github.elli_one.artsync
+runtime: org.freedesktop.Platform
+runtime-version: "26.08"
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: artsync-gui
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # /dev/disk: is it the same device as in the last run? (Includes the graphics card.)
+  - --device=all
+  # Sources and targets may be anywhere.
+  - --filesystem=host
+  # /etc/fstab: which devices should be mounted?
+  - --filesystem=host-etc:ro
+modules:
+  - name: artsync
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      # Downloads the crates of Cargo.lock. Flathub would need them as sources instead.
+      build-args:
+        - --share=network
+      env:
+        CARGO_HOME: /run/build/artsync/cargo
+    build-commands:
+      - cargo build --release --locked -p artsync-cli -p artsync-gui
+      - install -Dm755 -t /app/bin target/release/artsync target/release/artsync-gui
+      - install -Dm644 -t /app/share/applications packaging/io.github.elli_one.artsync.desktop
+      - install -Dm644 -t /app/share/icons/hicolor/scalable/apps packaging/io.github.elli_one.artsync.svg
+      - install -Dm644 -t /app/share/metainfo packaging/io.github.elli_one.artsync.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - .git
+          - tests/fixtures/ffs

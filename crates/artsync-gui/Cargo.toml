@@ -1,10 +1,11 @@
 [package]
 name = "artsync-gui"
-description = "Graphical interface for artsync"
+description = "Mirror backup tool with a graphical interface"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 # Required by egui.
 rust-version = "1.95"
 
@@ -31,6 +32,36 @@ signal-hook = "0.4.6"
 artsync-daemon = { workspace = true, features = ["service"] }
 tempfile.workspace = true
 egui_kittest = { version = "0.38.1", features = ["eframe", "wgpu", "snapshot"] }
+
+# The package with all programs; built by `packaging/deb.sh`.
+[package.metadata.deb]
+name = "artsync"
+maintainer = "elli-one <elli-one@users.noreply.github.com>"
+copyright = "2026, elli-one"
+license-file = ["../../LICENSE", "0"]
+changelog = "../../packaging/changelog"
+section = "utils"
+priority = "optional"
+# The libraries at the end are loaded by the window when it starts, so they are not found
+# automatically.
+depends = "$auto, libegl1, libgl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1"
+recommends = "xdg-utils, xdg-desktop-portal"
+extended-description = """\
+artsync makes a target directory an exact copy of a source directory. Every
+planned action is shown before anything is changed. It contains a graphical
+interface (artsync-gui), a command line (artsync) and a background service for
+schedules (artsync-daemon), which is not active until it is switched on with
+"artsync-daemon install"."""
+assets = [
+    ["target/release/artsync", "usr/bin/", "755"],
+    ["target/release/artsync-daemon", "usr/bin/", "755"],
+    ["target/release/artsync-gui", "usr/bin/", "755"],
+    ["../../packaging/artsync.service", "usr/lib/systemd/user/", "644"],
+    ["../../packaging/io.github.elli_one.artsync.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/io.github.elli_one.artsync.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../packaging/io.github.elli_one.artsync.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../README.md", "usr/share/doc/artsync/", "644"],
+]
 
 [lints]
 workspace = true

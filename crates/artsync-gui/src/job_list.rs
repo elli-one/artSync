@@ -620,10 +620,8 @@ fn task_state(ui: &mut Ui, t: &Task) {
             cell(ui, "running commands");
         }
         (Phase::Scanning, _) => {
-            let n = s.scan.as_ref().map_or(0, |c| {
-                c.entries_seen.load(std::sync::atomic::Ordering::Relaxed)
-            });
-            cell(ui, format!("scanning, {n} entries"));
+            let n = s.scan.as_ref().map_or(String::new(), |c| c.describe());
+            cell(ui, format!("comparing, {n}"));
         }
         (Phase::Asking, _) => {
             cell(ui, colored(ui, Tone::Warn, "waiting for you"));

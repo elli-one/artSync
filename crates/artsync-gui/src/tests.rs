@@ -736,6 +736,47 @@ fn leaving_out_folders_until_there_is_enough_space() {
 }
 
 #[test]
+fn comparing_contents_and_verifying() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |j| {
+            j.compare.method = artsync_config::CompareMethod::Hash;
+            j.behaviour.verify = true;
+        });
+        // The same size and time, but damaged.
+        let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for (dir, text) in [("data/a", "good"), ("backup/a", "goXd")] {
+            let p = d.join(dir).join("damaged.txt");
+            fs::write(&p, text).unwrap();
+            let f = fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(time).unwrap();
+        }
+    });
+    w.click("a");
+    w.click("Compare");
+    w.until_phase(Phase::Done);
+    assert!(w.sees("damaged.txt") && w.sees("contents"));
+    w.click_containing("about this plan");
+    assert!(w.sees("one side may be damaged"));
+    w.shot("contents");
+    w.click("▶ Run…");
+    assert!(
+        w.h.query_all_by_label_contains("one side may be damaged")
+            .count()
+            > 1
+    );
+    w.click("Back");
+    w.request(series(vec![w.job("a")], false));
+    w.until("the run is finished", |a| {
+        let done = |t: &Arc<artsync_core::task::Task>| {
+            matches!(&t.state().done, Some(artsync_core::task::Done::Finished { report, .. }) if report.verified > 0)
+        };
+        a.tasks.iter().any(done)
+    });
+    let text = fs::read_to_string(w.path("backup/a/damaged.txt")).unwrap();
+    assert_eq!(text, "good");
+}
+
+#[test]
 fn a_new_rule_applies_to_the_plan_that_is_waiting() {
     let mut w = Window::new(|d| {
         example(d, "a", |j| {

@@ -651,3 +651,29 @@ fn logs_of_earlier_versions_are_found() {
     assert_eq!(logs(&s).len(), 2);
     assert_eq!(fs::read_dir(old).unwrap().count(), 2);
 }
+
+#[test]
+fn verified_copies_and_comparison_of_contents() {
+    let s = Setup::new(|j| j.behaviour.verify = true);
+    let o = s.artsync(&["run", "NAS/my-job", "--yes"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(all_output(&o).contains("copies verified"), "{o:?}");
+    // The target is damaged without any other trace.
+    let file = s.path("t/sub/new");
+    let time = fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file, "hellO").unwrap();
+    let f = fs::File::options().write(true).open(&file).unwrap();
+    f.set_modified(time).unwrap();
+    drop(f);
+    let o = s.artsync(&["plan", "NAS/my-job"]);
+    assert!(!all_output(&o).contains("sub/new"), "{o:?}");
+    let o = s.artsync(&["plan", "NAS/my-job", "--contents"]);
+    let text = all_output(&o);
+    assert!(
+        text.contains("sub/new") && text.contains("one side may be damaged"),
+        "{text}"
+    );
+    let o = s.artsync(&["run", "NAS/my-job", "--contents", "--yes"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "hello");
+}

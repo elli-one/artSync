@@ -162,13 +162,13 @@ fn with_control<T>(enabled: bool, control: ScanControl, f: impl FnOnce(&ScanCont
     let ticker = show.then(|| {
         let (control, done) = (Arc::clone(&control), Arc::clone(&done));
         std::thread::spawn(move || {
-            let mut last = 0;
+            let mut last = ScanControl::default().describe();
             while !done.load(Ordering::Relaxed) {
                 std::thread::park_timeout(Duration::from_millis(250));
-                let n = control.entries_seen.load(Ordering::Relaxed);
-                if n != last {
-                    eprint!("\r  {n} entries …");
-                    last = n;
+                let now = control.describe();
+                if now != last {
+                    eprint!("\r  {now} …\x1b[K");
+                    last = now;
                 }
             }
             eprint!("\r\x1b[K");

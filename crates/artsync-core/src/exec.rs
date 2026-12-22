@@ -25,6 +25,7 @@ use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 use crate::compare::{DiffKind, DiffReasons, SkipReason};
+use crate::contents::{self, ReadError};
 use crate::entry::Kind;
 use crate::format::human_bytes;
 use crate::mounts::{Mounts, resolve};
@@ -49,6 +50,8 @@ pub struct RunControl {
     pub attended: bool,
     /// The run is waiting for a slow target (`behaviour.slow_target`).
     pub target_busy: AtomicBool,
+    /// A copy is being compared with the source (`behaviour.verify`).
+    pub verifying: AtomicBool,
     pub items_done: AtomicU64,
     pub bytes_done: AtomicU64,
     /// The entry that was started last.
@@ -192,6 +195,9 @@ pub struct Report {
     pub conflicts: u64,
     /// Surplus entries that were kept because of failures or conflicts.
     pub deletions_postponed: u64,
+    /// Copies that were read again from the target and are the same as the source.
+    #[serde(default)]
+    pub verified: u64,
     /// The owner of some entries could not be set (`owner = if_possible`).
     pub owner_skipped: bool,
     pub aborted: Option<AbortReason>,
@@ -335,6 +341,7 @@ pub fn execute(
         warnings: s.warnings,
         conflicts: plan.summary.conflict.count,
         deletions_postponed: s.postponed,
+        verified: s.verified,
         owner_skipped: s.owner_skipped,
         aborted: s.aborted,
     })
@@ -413,6 +420,7 @@ struct State {
     failures: Vec<Problem>,
     warnings: Vec<Problem>,
     postponed: u64,
+    verified: u64,
     owner_skipped: bool,
     aborted: Option<AbortReason>,
 }
@@ -822,6 +830,9 @@ impl Run<'_> {
                 let st = self.src_stat(rel)?;
                 let p = dirs.place(rel).during("opening the parent directory")?;
                 self.set_metadata(&p, rel, &st)?;
+                if matches!(item.diff, DiffKind::Differs(r) if r.contains(DiffReasons::TIME)) {
+                    set_mtime(&p, &st).during("setting the time")?;
+                }
             }
             Action::DeleteFile | Action::DeleteDir => {
                 let r = self.delete(item, dirs);
@@ -882,12 +893,22 @@ impl Run<'_> {
         let copied = self.copy_data(&src, &dst, &before, self.is_slow())?;
         let after = rustix::fs::fstat(&src).during("reading the source")?;
         let id = |s: &Stat| (s.st_size, s.st_mtime, s.st_mtime_nsec);
-        let changed = id(&before) != id(&after) || copied != size(&before);
+        let mut changed = id(&before) != id(&after) || copied != size(&before);
+        let verify = self.job.behaviour.verify && !changed;
 
-        if self.job.behaviour.fsync == FsyncMode::PerFile || self.flush_early(copied) {
+        if verify || self.job.behaviour.fsync == FsyncMode::PerFile || self.flush_early(copied) {
             rustix::fs::fsync(&dst).during("writing to the device")?;
         }
         drop(dst);
+        if verify && !self.is_good_copy(&src, temp.place())? {
+            let now = rustix::fs::fstat(&src).during("reading the source")?;
+            changed = id(&before) != id(&now);
+            if !changed {
+                return Err(Fail::Other(
+                    "the copy in the target is not the same as the source; it was discarded".into(),
+                ));
+            }
+        }
         if let Some(old) = &old
             && !keep_mode
             && self.plan.info.unix_permissions
@@ -918,6 +939,30 @@ impl Run<'_> {
             );
         }
         Ok(())
+    }
+
+    /// Reads a copy that was just written from the device and compares it with the source.
+    fn is_good_copy(&self, src: &File, copy: &Place) -> Result<bool, Fail> {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let copy = rustix::fs::openat(&copy.dir, &copy.name, flags, Mode::empty())
+            .during("reading the copy")?;
+        #[cfg(test)]
+        tests::damage(&copy);
+        // Otherwise, the memory would be compared and not what is on the device.
+        rustix::fs::fadvise(&copy, 0, None, rustix::fs::Advice::DontNeed)
+            .during("reading the copy")?;
+        self.control.verifying.store(true, Ordering::Relaxed);
+        let r = contents::same(src, &File::from(copy), false, &|| self.go_on(), &|_| {});
+        self.control.verifying.store(false, Ordering::Relaxed);
+        match r {
+            Ok(same) => {
+                self.state().verified += u64::from(same);
+                Ok(same)
+            }
+            Err(ReadError::Cancelled) => Err(Fail::Cancelled),
+            Err(ReadError::First(e)) => Err(e).during("reading the source"),
+            Err(ReadError::Second(e)) => Err(e).during("reading the copy"),
+        }
     }
 
     /// On network filesystems, write errors only show up when the data is sent. For small
@@ -1577,5 +1622,66 @@ impl CopyData for Run<'_> {
         let r = self.copy_data(src, dst, st, false);
         self.control.bytes_done.store(before, Ordering::Relaxed);
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::fs;
+
+    use super::*;
+    use crate::plan::{PlanOptions, plan_job};
+    use crate::scan::ScanControl;
+
+    thread_local! {
+        /// How many copies the device damages.
+        static DAMAGE: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(super) fn damage(copy: &OwnedFd) {
+        let left = DAMAGE.get();
+        if left > 0 {
+            DAMAGE.set(left - 1);
+            use std::os::fd::AsRawFd;
+            let path = format!("/proc/self/fd/{}", copy.as_raw_fd());
+            let f = File::options().write(true).open(path).unwrap();
+            f.write_all_at(b"X", 2).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_damaged_copy_does_not_replace_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, t) = (dir.path().join("s"), dir.path().join("t"));
+        for (d, text) in [(&s, "new contents"), (&t, "old")] {
+            fs::create_dir(d).unwrap();
+            fs::write(d.join("f"), text).unwrap();
+        }
+        fs::write(t.join("surplus"), "").unwrap();
+        let mut job = Job::new("x", &s, &t);
+        job.behaviour.parallel_copies = 1;
+        job.behaviour.verify = true;
+        job.behaviour.retry_delay_s = 0;
+        job.safety.max_delete_percent = 100;
+        let run = |job: &Job, damaged| {
+            let plan =
+                plan_job("x", job, &PlanOptions::default(), &ScanControl::default()).unwrap();
+            DAMAGE.set(damaged);
+            let allow = Allow::default();
+            execute(&plan, job, &allow, &RunControl::default(), &|_| {}).unwrap()
+        };
+        let r = run(&job, 1);
+        assert_eq!((r.failures.len(), r.verified), (1, 0));
+        assert!(r.failures[0].message.contains("not the same"), "{r:?}");
+        assert_eq!(fs::read_to_string(t.join("f")).unwrap(), "old");
+        // Neither the copy nor the deletion.
+        assert_eq!(fs::read_dir(&t).unwrap().count(), 2);
+
+        job.behaviour.retry = 1;
+        let r = run(&job, 1);
+        assert_eq!((r.status(), r.verified), (RunStatus::Success, 1));
+        assert_eq!(fs::read_to_string(t.join("f")).unwrap(), "new contents");
+        assert!(!t.join("surplus").exists());
     }
 }

@@ -235,6 +235,10 @@ pub struct BehaviourOptions {
     pub fast_mode: bool,
     /// In fast mode, scan the target nevertheless in every n-th run.
     pub full_scan_every: u32,
+    /// Read every copy again and compare it with the source. Not written without need, so
+    /// that older versions can still read the file.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub verify: bool,
     pub retry: u32,
     pub retry_delay_s: u32,
 }
@@ -253,6 +257,7 @@ impl Default for BehaviourOptions {
             slow_pause_s: 30,
             fast_mode: false,
             full_scan_every: 10,
+            verify: false,
             retry: 0,
             retry_delay_s: 5,
         }

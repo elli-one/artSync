@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const UNIT: &str = "artsync.service";
+/// Part of the `.deb` package; not active until `install` is called.
+const PACKAGED: &str = "/usr/lib/systemd/user/artsync.service";
 
 /// `~/.config/systemd/user/artsync.service`; `config_dir` is `~/.config/artsync`.
 pub fn unit_file(config_dir: &Path) -> Option<PathBuf> {
@@ -42,15 +44,31 @@ WantedBy=default.target
     )
 }
 
+/// Is this program part of a package that contains a unit for it?
+fn is_packaged(unit_file: &Path, program: &Path) -> bool {
+    fs::read_to_string(unit_file).is_ok_and(|text| text == unit(program))
+}
+
 pub fn install(config_dir: &Path) -> io::Result<PathBuf> {
     let file = unit_file(config_dir).ok_or(io::ErrorKind::NotFound)?;
     let program = std::env::current_exe()?;
-    if let Some(d) = file.parent() {
-        fs::create_dir_all(d)?;
-    }
-    fs::write(&file, unit(&program))?;
+    let packaged = Path::new(PACKAGED);
+    let file = if is_packaged(packaged, &program) {
+        // One from an earlier installation without the package would have precedence.
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => packaged.to_owned(),
+        }
+    } else {
+        if let Some(d) = file.parent() {
+            fs::create_dir_all(d)?;
+        }
+        fs::write(&file, unit(&program))?;
+        file
+    };
     systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", UNIT])?;
+    // Again, if the link leads to another file.
+    systemctl(&["reenable", UNIT])?;
     // Also if another version is running.
     systemctl(&["restart", UNIT])?;
     Ok(file)
@@ -60,7 +78,11 @@ pub fn install(config_dir: &Path) -> io::Result<PathBuf> {
 pub fn uninstall(config_dir: &Path) -> io::Result<bool> {
     let file = unit_file(config_dir).ok_or(io::ErrorKind::NotFound)?;
     if !file.exists() {
-        return Ok(false);
+        let is_enabled = Path::new(PACKAGED).exists() && systemctl(&["is-enabled", UNIT]).is_ok();
+        if is_enabled {
+            systemctl(&["disable", "--now", UNIT])?;
+        }
+        return Ok(is_enabled);
     }
     systemctl(&["disable", "--now", UNIT])?;
     fs::remove_file(&file)?;
@@ -94,5 +116,15 @@ mod tests {
         );
         let f = unit_file(Path::new("/h/.config/artsync")).unwrap();
         assert_eq!(f, Path::new("/h/.config/systemd/user/artsync.service"));
+    }
+
+    #[test]
+    fn the_unit_in_the_package_is_the_same() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/artsync.service");
+        let program = Path::new("/usr/bin/artsync-daemon");
+        assert_eq!(fs::read_to_string(&file).unwrap(), unit(program));
+        assert!(is_packaged(&file, program));
+        assert!(!is_packaged(&file, Path::new("/home/x/artsync-daemon")));
+        assert!(!is_packaged(Path::new("/nonexistent"), program));
     }
 }

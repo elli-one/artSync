@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -691,6 +691,9 @@ pub struct Snapshot {
     stopping: bool,
     phase: Phase,
     entries_seen: Option<u64>,
+    /// Compared and to be compared, in bytes.
+    #[serde(default)]
+    contents: (u64, u64),
     run: Option<RunSnapshot>,
     pub plan_version: u64,
     question: Option<Question>,
@@ -717,6 +720,8 @@ impl Snapshot {
 struct RunSnapshot {
     pause: bool,
     target_busy: bool,
+    #[serde(default)]
+    verifying: bool,
     items_done: u64,
     bytes_done: u64,
     current: String,
@@ -739,9 +744,14 @@ impl Task {
                 .scan
                 .as_ref()
                 .map(|c| c.entries_seen.load(Ordering::Relaxed)),
+            contents: s.scan.as_ref().map_or((0, 0), |c| {
+                let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+                (get(&c.bytes_compared), get(&c.bytes_to_compare))
+            }),
             run: s.run.as_ref().map(|c| RunSnapshot {
                 pause: c.pause.load(Ordering::Relaxed),
                 target_busy: c.target_busy.load(Ordering::Relaxed),
+                verifying: c.verifying.load(Ordering::Relaxed),
                 items_done: c.items_done.load(Ordering::Relaxed),
                 bytes_done: c.bytes_done.load(Ordering::Relaxed),
                 current: c
@@ -803,11 +813,14 @@ impl Task {
             if let Some(n) = new.entries_seen {
                 let c = s.scan.get_or_insert_default();
                 c.entries_seen.store(n, Ordering::Relaxed);
+                c.bytes_compared.store(new.contents.0, Ordering::Relaxed);
+                c.bytes_to_compare.store(new.contents.1, Ordering::Relaxed);
             }
             if let Some(r) = new.run {
                 let c = s.run.get_or_insert_default();
                 c.pause.store(r.pause, Ordering::Relaxed);
                 c.target_busy.store(r.target_busy, Ordering::Relaxed);
+                c.verifying.store(r.verifying, Ordering::Relaxed);
                 c.items_done.store(r.items_done, Ordering::Relaxed);
                 c.bytes_done.store(r.bytes_done, Ordering::Relaxed);
                 if let Ok(mut current) = c.current.lock() {

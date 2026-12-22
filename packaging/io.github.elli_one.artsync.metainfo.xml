@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.elli_one.artsync</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>artsync</name>
+  <summary>Mirror directories to another disk or server</summary>
+  <developer id="io.github.elli_one"><name>elli-one</name></developer>
+  <description>
+    <p>artsync makes a target directory an exact copy of a source directory. Every planned
+    action is shown before anything is changed.</p>
+    <ul>
+      <li>Checks that the right device is mounted, that there is enough space, and that not too
+      much would be deleted</li>
+      <li>Runs jobs by schedule or when a disk is connected (not in the Flatpak)</li>
+      <li>Imports jobs of FreeFileSync</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.elli_one.artsync.desktop</launchable>
+  <url type="homepage">https://github.com/elli-one/artSync</url>
+  <url type="bugtracker">https://github.com/elli-one/artSync/issues</url>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="0.1.0" date="2026-12-22"/></releases>
+</component>

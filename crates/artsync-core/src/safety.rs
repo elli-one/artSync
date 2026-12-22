@@ -63,6 +63,7 @@ pub fn need(w: &SafetyWarning, plan: &Plan) -> Need {
         }
         SafetyWarning::ManyDeletions { .. }
         | SafetyWarning::DeletionsPostponed { .. }
+        | SafetyWarning::SameTimeOtherContents { .. }
         | SafetyWarning::HardLinksNotSupported { .. }
         | SafetyWarning::HooksNotExecuted { .. }
         | SafetyWarning::PermissionsNotSupported { .. }

@@ -56,7 +56,16 @@
   bei gleichem Typ und eindeutiger Zuordnung.
   **Erkennung:** Ein vorhandener Eintrag im Ziel wird mit vertauschter Schreibweise
   abgefragt (nur lesend). Gibt es keinen passenden Eintrag, entscheidet der Dateisystemtyp.
-- **Hash-Vergleich:** optional (BLAKE3), nur für Kandidaten mit gleicher Größe, sonst zu teuer.
+- **Vergleich nach Inhalt** (`compare.method = "hash"` oder einmalig `--contents`): nur für Dateien
+  gleicher Größe. Beide Seiten werden ganz gelesen und direkt Byte für Byte verglichen. Anders als
+  geplant ohne BLAKE3: Ein Hash bräuchte dieselben Lesezugriffe, wäre aber nicht exakt und könnte
+  nicht bei der ersten Abweichung aufhören. Er lohnt sich erst, wenn Hashes gespeichert werden.
+  - Inhalt gleich, Zeit verschieden: nur die Zeit wird gesetzt (`UpdateMeta`, Grund `TIME`).
+  - Inhalt verschieden, Größe **und Zeit** gleich: wird überschrieben (die Quelle gilt), der Plan
+    warnt aber (`SameTimeOtherContents`), denn auch die Quelle kann beschädigt sein.
+  - In der Quelle nicht lesbar: Fehler, die Kopie im Ziel bleibt, es wird nichts gelöscht.
+    Im Ziel nicht lesbar: Meldung, die Datei wird ersetzt.
+  - Eine Festplatte: eine Datei nach der anderen; sonst höchstens 8 zugleich.
 - **Ungültige Dateinamen auf dem Ziel** (z. B. `:` oder `?` auf exFAT/SMB): `Conflict`.
   Ebenso Symlinks auf FAT/exFAT und Dateien ab 4 GiB auf FAT.
 

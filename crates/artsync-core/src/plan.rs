@@ -13,6 +13,7 @@ use crate::compare::{
     CompareOptions, Comparison, DiffItem, DiffKind, DiffReasons, Hold, SkipReason, XattrSelection,
     compare,
 };
+use crate::contents::{Sides, Unreadable, compare_contents};
 use crate::entry::{Entry, Kind, Timestamp, ser_opt_path, ser_path};
 use crate::filter::{Filter, FilterError};
 use crate::format::human_bytes;
@@ -262,6 +263,11 @@ pub enum SafetyWarning {
         /// The space would suffice if surplus entries were deleted before copying.
         fits_if_deleted_first: bool,
     },
+    /// Files with the same size and time have other contents: one of them may be damaged,
+    /// or a program kept the time when changing it.
+    SameTimeOtherContents {
+        files: u64,
+    },
     /// The target does not exist yet; is the right device mounted?
     TargetMissing,
     /// Permissions and owner are ignored, because the target cannot store them.
@@ -378,6 +384,12 @@ impl std::fmt::Display for SafetyWarning {
                 } else {
                     ""
                 }
+            ),
+            Self::SameTimeOtherContents { files } => write!(
+                f,
+                "other contents in spite of the same size and time: {files} {}; one side may be \
+                 damaged. The run overwrites the copy in the target, so check the source first",
+                if *files == 1 { "file" } else { "files" }
             ),
             Self::TargetMissing => {
                 f.write_str("the target does not exist and would be created; is it mounted?")
@@ -658,11 +670,13 @@ impl Plan {
             }
             // Without what was to be replaced or deleted, less space is released.
             SafetyWarning::NotEnoughSpace { .. } => false,
+            SafetyWarning::SameTimeOtherContents { .. } => false,
             SafetyWarning::DeletionsPostponed { .. } => {
                 self.items.iter().any(PlanItem::is_surplus_deletion)
             }
             _ => true,
         });
+        self.warnings.extend(suspicious(&self.items));
         self.warnings.extend(space_warning(
             &self.items,
             self.space,
@@ -695,8 +709,8 @@ pub enum PlanError {
     },
     #[error("source and target overlap: {} and {} (after resolving links and mounts)", src.display(), dst.display())]
     Overlap { src: PathBuf, dst: PathBuf },
-    #[error("compare.method \"hash\" is not implemented yet")]
-    HashNotImplemented,
+    #[error("comparing the contents: {0}")]
+    Contents(#[source] std::io::Error),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -713,6 +727,8 @@ pub struct PlanOptions {
     pub saved_target: Option<PathBuf>,
     /// Scan the target even in fast mode.
     pub full_scan: bool,
+    /// Compare the contents of all files, whatever the job says.
+    pub contents: bool,
 }
 
 /// Device and inode of a directory.
@@ -739,9 +755,14 @@ pub fn plan_job(
     opts: &PlanOptions,
     control: &ScanControl,
 ) -> Result<Plan, PlanError> {
-    if job.compare.method == CompareMethod::Hash {
-        return Err(PlanError::HashNotImplemented);
-    }
+    let mut changed: Job;
+    let job = if opts.contents {
+        changed = job.clone();
+        changed.compare.method = CompareMethod::Hash;
+        &changed
+    } else {
+        job
+    };
     if overlap(&job.source, &job.target) {
         return Err(PlanError::Overlap {
             src: job.source.clone(),
@@ -859,12 +880,16 @@ pub fn plan_job(
     let write_mode = WriteMode::choose(job.behaviour.slow_target, &existing, &mounts);
     let build = |dst: &ScanResult| {
         let mode = write_mode.clone();
-        build_plan_in_order(job_id, job, &src, dst, &info, opts.delete_first, mode)
+        let how = How {
+            delete_first: opts.delete_first,
+            contents: Some((&setup, control)),
+        };
+        build_plan_in_order(job_id, job, &src, dst, &info, how, mode)
     };
     // Without a scan, the plan is based on the saved state, if that proves to be right.
     let mut fast_plan = None;
     if let (None, Some(s)) = (&dst, &saved.snapshot) {
-        let p = build(&s.scan);
+        let p = build(&s.scan)?;
         match saved::verify(&p, s, job, &info, setup.target.option()) {
             Ok(()) => fast_plan = Some(p),
             Err(why) => saved.full = Some(why),
@@ -881,7 +906,7 @@ pub fn plan_job(
                 Some(d) => d,
                 None => scan_target().map_err(PlanError::Target)?,
             };
-            let mut p = build(&dst);
+            let mut p = build(&dst)?;
             if let Some(why) = saved.full {
                 p.target_scan = TargetScan::FullBecause(why);
                 if let Some(s) = before {
@@ -895,7 +920,7 @@ pub fn plan_job(
     if target_missing {
         plan.warnings.insert(0, SafetyWarning::TargetMissing);
     }
-    plan.scan = Some(setup);
+    plan.scan = Some(setup.clone());
     // Again: something may have been unmounted during the scan.
     let mounts = Mounts::read();
     let target = resolve(&job.target).map_err(target_info_error)?;
@@ -996,7 +1021,8 @@ fn check_devices(
 }
 
 /// Creates the plan from two scans. The target must have been scanned without size
-/// limits and with `SymlinkMode::CopyLink`, as `plan_job` does.
+/// limits and with `SymlinkMode::CopyLink`, as `plan_job` does. The contents of files are
+/// not compared.
 pub fn build_plan(
     job_id: &str,
     job: &Job,
@@ -1005,7 +1031,18 @@ pub fn build_plan(
     info: &TargetInfo,
 ) -> Plan {
     let mode = WriteMode::specified(job.behaviour.slow_target);
-    build_plan_in_order(job_id, job, src, dst, info, false, mode)
+    let how = How {
+        delete_first: false,
+        contents: None,
+    };
+    build_plan_in_order(job_id, job, src, dst, info, how, mode)
+        .expect("only comparing the contents can fail")
+}
+
+struct How<'a> {
+    delete_first: bool,
+    /// Needed to compare the contents, if the job requires it.
+    contents: Option<(&'a ScanSetup, &'a ScanControl)>,
 }
 
 fn build_plan_in_order(
@@ -1014,10 +1051,25 @@ fn build_plan_in_order(
     src: &ScanResult,
     dst: &ScanResult,
     info: &TargetInfo,
-    delete_first: bool,
+    how: How<'_>,
     write_mode: WriteMode,
-) -> Plan {
-    let comparison = compare(src, dst, &compare_options(job, info));
+) -> Result<Plan, PlanError> {
+    let delete_first = how.delete_first;
+    let mut comparison = compare(src, dst, &compare_options(job, info));
+    let mut unreadable = Unreadable::default();
+    if job.compare.method == CompareMethod::Hash
+        && let Some((setup, control)) = how.contents
+    {
+        let sides = Sides {
+            source: &job.source,
+            target: &job.target,
+            follow: job.behaviour.symlinks == SymlinkMode::Follow,
+            times: job.metadata.times,
+        };
+        unreadable = compare_contents(&mut comparison.items, &sides, setup, control)
+            .map_err(PlanError::Contents)?
+            .ok_or(PlanError::Source(ScanError::Cancelled))?;
+    }
     let (mut items, equal) = Planner::new(job, info).run(&comparison);
     if write_mode.mode == SlowTarget::Smr {
         new_files_first(&mut items);
@@ -1053,7 +1105,8 @@ fn build_plan_in_order(
         });
     }
     warnings.extend(space_warning(&items, space, info, delete_first));
-    let source_errors = src.errors.len() as u64;
+    warnings.extend(suspicious(&items));
+    let source_errors = (src.errors.len() + unreadable.source.len()) as u64;
     let conflicts = summary.conflict.count;
     if source_errors + conflicts > 0 && items.iter().any(PlanItem::is_surplus_deletion) {
         warnings.push(SafetyWarning::DeletionsPostponed {
@@ -1088,7 +1141,7 @@ fn build_plan_in_order(
             fs_type: info.fs_type.clone(),
         });
     }
-    Plan {
+    Ok(Plan {
         job_id: job_id.to_owned(),
         job_name: job.name.clone(),
         source: job.source.clone(),
@@ -1102,7 +1155,9 @@ fn build_plan_in_order(
             .errors
             .iter()
             .map(|e| format!("source: {e}"))
+            .chain(unreadable.source)
             .chain(dst.errors.iter().map(|e| format!("target: {e}")))
+            .chain(unreadable.target)
             .collect(),
         source_errors,
         delete_first,
@@ -1116,7 +1171,18 @@ fn build_plan_in_order(
         deviations: Vec::new(),
         contents: None,
         roots: None,
-    }
+    })
+}
+
+/// Normally, changed contents come with another time.
+fn suspicious(items: &[PlanItem]) -> Option<SafetyWarning> {
+    let is_suspicious = |i: &&PlanItem| {
+        i.overwrites()
+            && matches!(i.diff, DiffKind::Differs(r)
+                if r.contains(DiffReasons::CONTENTS) && !r.contains(DiffReasons::MTIME))
+    };
+    let files = items.iter().filter(is_suspicious).count() as u64;
+    (files > 0).then_some(SafetyWarning::SameTimeOtherContents { files })
 }
 
 fn space_warning(

@@ -19,6 +19,9 @@ pub struct Mount {
     pub source: PathBuf,
     /// Options of the filesystem (not of the mount).
     pub options: String,
+    /// Not a filesystem of its own, but a directory of the system disk that a sandbox
+    /// makes accessible, e.g. `/media`.
+    pub is_passed_on: bool,
 }
 
 /// The mounts of this process and the mount points configured in `/etc/fstab`.
@@ -35,7 +38,30 @@ const MOUNT_AREAS: [&str; 3] = ["/mnt", "/media", "/run/media"];
 impl Mounts {
     pub fn read() -> Self {
         let read = |p: &str| fs::read(p).unwrap_or_default();
-        Self::parse(&read("/proc/self/mountinfo"), &read("/etc/fstab"))
+        let mounts = read("/proc/self/mountinfo");
+        if Path::new("/.flatpak-info").exists() {
+            Self::parse_in_sandbox(&mounts, &read("/run/host/etc/fstab"))
+        } else {
+            Self::parse(&mounts, &read("/etc/fstab"))
+        }
+    }
+
+    /// In a Flatpak, every directory in the root of the system is a mount, whether a device
+    /// is mounted there or not.
+    fn parse_in_sandbox(mountinfo: &[u8], fstab: &[u8]) -> Self {
+        let mut out = Self::parse(mountinfo, fstab);
+        let lines = mountinfo.split(|&b| b == b'\n');
+        let roots = lines.filter(|l| parse_mount(l).is_some()).map(|l| {
+            let root = l.split(|&b| b == b' ').nth(3).unwrap_or_default();
+            PathBuf::from(unescape(root))
+        });
+        for (m, root) in out.mounts.iter_mut().zip(roots) {
+            // Of a device, usually `/` is mounted. With btrfs, the system itself may be in a
+            // subvolume: `/@/media`.
+            let rel = m.point.strip_prefix("/").unwrap_or(&m.point);
+            m.is_passed_on = !rel.as_os_str().is_empty() && root.ends_with(rel);
+        }
+        out
     }
 
     pub fn parse(mountinfo: &[u8], fstab: &[u8]) -> Self {
@@ -73,6 +99,7 @@ impl Mounts {
     /// such a filesystem. `path` must not contain symlinks, but need not exist.
     pub fn missing_mount(&self, path: &Path) -> Option<PathBuf> {
         let mount = self.containing(path)?;
+        let is_below = |dir: &Path| mount.point.starts_with(dir) && !mount.is_passed_on;
         // The most specific mount point decides: `/mnt/a/b` may be mounted without `/mnt/a`.
         let configured = self
             .configured
@@ -81,14 +108,14 @@ impl Mounts {
             .max_by_key(|c| c.components().count());
         if let Some(c) = configured
             // An automount point that was accessed, but whose device did not appear.
-            && (!mount.point.starts_with(c) || mount.fs_type == "autofs")
+            && (!is_below(c) || mount.fs_type == "autofs")
         {
             return Some(c.clone());
         }
         let area = MOUNT_AREAS
             .iter()
             .map(Path::new)
-            .find(|a| path.starts_with(a) && !mount.point.starts_with(a))?;
+            .find(|a| path.starts_with(a) && !is_below(a))?;
         // The mount point itself is unknown here; name the directory below the area.
         let below = path.strip_prefix(area).ok()?.iter().next();
         Some(below.map_or(area.to_owned(), |name| area.join(name)))
@@ -98,7 +125,12 @@ impl Mounts {
     pub fn missing_below(&self, path: &Path) -> Vec<PathBuf> {
         self.configured
             .iter()
-            .filter(|c| !self.mounts.iter().any(|m| m.point == **c))
+            .filter(|c| {
+                !self
+                    .mounts
+                    .iter()
+                    .any(|m| m.point == **c && !m.is_passed_on)
+            })
             .filter_map(|c| c.strip_prefix(path).ok())
             .filter(|rel| !rel.as_os_str().is_empty())
             .map(Path::to_owned)
@@ -232,6 +264,7 @@ fn parse_mount(line: &[u8]) -> Option<Mount> {
         fs_type: text(sep + 1)?,
         source: unescape(fields.get(sep + 2)?).into(),
         options: text(sep + 3)?,
+        is_passed_on: false,
     })
 }
 
@@ -259,6 +292,32 @@ fn unescape(field: &[u8]) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_a_sandbox() {
+        for system in ["", "/@"] {
+            let info = format!(
+                "1 0 0:120 /newroot / rw - tmpfs tmpfs rw\n\
+                 2 1 259:1 {system}/home /home rw - ext4 /dev/nvme0n1p1 rw\n\
+                 3 1 259:1 {system}/media /media rw - ext4 /dev/nvme0n1p1 rw\n\
+                 4 3 8:1 / /media/u/usb rw - ext4 /dev/sda1 rw\n\
+                 5 1 259:1 {system}/data /data rw - ext4 /dev/nvme0n1p1 rw\n\
+                 6 1 8:2 / /big rw - ext4 /dev/sda2 rw\n"
+            );
+            let fstab = b"UUID=1 /data ext4 defaults 0 0\nUUID=2 /big ext4 defaults 0 0\n";
+            let m = Mounts::parse_in_sandbox(info.as_bytes(), fstab);
+            let missing = |p: &str| m.missing_mount(Path::new(p));
+            assert_eq!(missing("/media/u/usb/backup"), None);
+            assert_eq!(missing("/media/u/other/x"), Some("/media/u".into()));
+            assert_eq!(missing("/data/x"), Some("/data".into()));
+            assert_eq!(missing("/big/x"), None);
+            assert_eq!(missing("/home/u"), None);
+            assert_eq!(m.missing_below(Path::new("/")), [Path::new("data")]);
+            // Without looking for this, everything would seem to be mounted.
+            let naive = Mounts::parse(info.as_bytes(), fstab);
+            assert_eq!(naive.missing_mount(Path::new("/media/u/other/x")), None);
+        }
+    }
 
     const INFO: &[u8] = b"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
         23 22 0:5 / /run rw - tmpfs tmpfs rw\n\

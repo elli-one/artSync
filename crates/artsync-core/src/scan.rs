@@ -30,6 +30,7 @@ use serde::Serialize;
 
 use crate::entry::{Entry, Kind};
 use crate::filter::{FileRejection, Filter};
+use crate::format::human_bytes;
 use crate::names::show;
 
 #[derive(Debug, Clone)]
@@ -179,7 +180,24 @@ impl ScanResult {
 #[derive(Debug, Default)]
 pub struct ScanControl {
     pub entries_seen: AtomicU64,
+    /// Set when the contents of files are compared after the scan.
+    pub bytes_to_compare: AtomicU64,
+    pub bytes_compared: AtomicU64,
     pub cancel: Arc<AtomicBool>,
+}
+
+impl ScanControl {
+    /// What is being done, e.g. "120 entries".
+    pub fn describe(&self) -> String {
+        let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let total = get(&self.bytes_to_compare);
+        if total > 0 {
+            let done = human_bytes(get(&self.bytes_compared));
+            format!("contents: {done} of {}", human_bytes(total))
+        } else {
+            format!("{} entries", get(&self.entries_seen))
+        }
+    }
 }
 
 struct Ctx<'a> {

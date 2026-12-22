@@ -30,7 +30,8 @@ bitflags::bitflags! {
     pub struct DiffReasons: u16 {
         const SIZE = 1 << 0;
         const MTIME = 1 << 1;
-        const HASH = 1 << 2;
+        /// Same size, but other contents (`compare.method = "hash"`).
+        const CONTENTS = 1 << 2;
         const MODE = 1 << 3;
         const OWNER = 1 << 4;
         const XATTR = 1 << 5;
@@ -39,6 +40,8 @@ bitflags::bitflags! {
         const NAME_CASE = 1 << 7;
         /// Not connected with the other names of the file, as it is in the source.
         const HARD_LINK = 1 << 8;
+        /// The contents were compared and are the same, only the time differs.
+        const TIME = 1 << 9;
     }
 }
 
@@ -47,9 +50,12 @@ impl DiffReasons {
     /// only means setting the time).
     pub const CONTENT: Self = Self::SIZE
         .union(Self::MTIME)
-        .union(Self::HASH)
+        .union(Self::CONTENTS)
         .union(Self::LINK_TARGET);
-    pub const METADATA: Self = Self::MODE.union(Self::OWNER).union(Self::XATTR);
+    pub const METADATA: Self = Self::MODE
+        .union(Self::OWNER)
+        .union(Self::XATTR)
+        .union(Self::TIME);
 
     /// Lower-case names of all set flags, e.g. `["size", "mtime"]`.
     pub fn names(self) -> Vec<String> {
@@ -216,7 +222,8 @@ pub struct Comparison<'a> {
     pub items: Vec<DiffItem<'a>>,
 }
 
-/// Compares two scans. The entries must have the order `scan` produces.
+/// Compares two scans. The entries must have the order `scan` produces. The contents of
+/// files are not read; `plan_job` does that afterwards if it is required.
 pub fn compare<'a>(
     src: &'a ScanResult,
     dst: &'a ScanResult,
