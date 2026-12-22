@@ -91,17 +91,22 @@ pub fn append(file: &Path, record: &Record) -> io::Result<()> {
     f.sync_data()
 }
 
-/// The last run of every job, by job file. Lines that cannot be read are left out.
-pub fn last_runs(file: &Path) -> io::Result<HashMap<PathBuf, Record>> {
+/// All runs, oldest first. Lines that cannot be read are left out.
+pub fn all_runs(file: &Path) -> io::Result<Vec<Record>> {
     let text = match fs::read(file) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         r => r?,
     };
     Ok(text
         .split(|&b| b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
-        .map(|r| (r.job_file.clone(), r))
+        .filter_map(|line| serde_json::from_slice(line).ok())
         .collect())
+}
+
+/// The last run of every job, by job file.
+pub fn last_runs(file: &Path) -> io::Result<HashMap<PathBuf, Record>> {
+    let runs = all_runs(file)?;
+    Ok(runs.into_iter().map(|r| (r.job_file.clone(), r)).collect())
 }
 
 #[cfg(test)]

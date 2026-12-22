@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -42,12 +43,31 @@ pub fn cmd_ffs(a: FfsArgs) -> Result<ExitCode> {
                 .map_err(|e| e.to_string())
         })
         .collect();
+    let report =
+        |out: &mut dyn Write, color| print(out, &import, &results, &a.root, &dir, a.dry_run, color);
+    // It says what differs from FreeFileSync, which may only matter much later.
+    let saved = (!a.dry_run).then(|| {
+        let mut text = Vec::new();
+        report(&mut text, false)?;
+        save_report(&text)
+    });
+    let color =
+        io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let mut out = io::stdout().lock();
-    match print(&mut out, &import, &results, &a.root, &dir, a.dry_run) {
+    let printed = report(&mut out, color).and_then(|()| match &saved {
+        Some(Ok(file)) => writeln!(out, "Report: {}", show(file)),
+        _ => Ok(()),
+    });
+    match printed {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
         r => r.context("writing the report")?,
     }
-    let failed = !import.failures.is_empty() || results.iter().any(Result::is_err);
+    if let Some(Err(e)) = &saved {
+        eprintln!("error: the report could not be saved: {e}");
+    }
+    let failed = matches!(saved, Some(Err(_)))
+        || !import.failures.is_empty()
+        || results.iter().any(Result::is_err);
     Ok(if failed {
         ExitCode::from(1)
     } else {
@@ -55,16 +75,46 @@ pub fn cmd_ffs(a: FfsArgs) -> Result<ExitCode> {
     })
 }
 
+/// Saves the report as `import-<date>.log` in the state directory.
+fn save_report(text: &[u8]) -> io::Result<PathBuf> {
+    let dir = Paths::from_env()
+        .ok_or_else(|| io::Error::other("HOME is not set"))?
+        .state_dir;
+    std::fs::create_dir_all(&dir)?;
+    let now = jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%d_%H%M%S")
+        .to_string();
+    let mut n = 1;
+    loop {
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let path = dir.join(format!("import-{now}{suffix}.log"));
+        // Commands and paths are nobody else's business.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        match options.open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            f => {
+                f?.write_all(text)?;
+                return Ok(path);
+            }
+        }
+    }
+}
+
 fn print(
-    out: &mut impl Write,
+    out: &mut dyn Write,
     import: &Import,
     results: &[Result<Outcome, String>],
     root: &Path,
     dir: &Path,
     dry_run: bool,
+    color: bool,
 ) -> io::Result<()> {
-    let color =
-        io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let message = |m: &Message| {
         let label = match m.level {
             Level::Warning => paint(color, "33", "warning:"),

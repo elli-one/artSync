@@ -229,6 +229,8 @@ impl Draft {
             match c.attribute("Condition").unwrap_or("Completion") {
                 _ if command.is_empty() => {}
                 "Completion" => self.job.hooks.post.push(command),
+                "Success" => self.job.hooks.post_success.push(command),
+                "Errors" => self.job.hooks.post_error.push(command),
                 other => self.warn(format!(
                     "command after synchronization was not taken over, because artsync has no condition {other:?}: {command}"
                 )),

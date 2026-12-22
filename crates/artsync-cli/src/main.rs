@@ -1,3 +1,4 @@
+mod history;
 mod import;
 mod jobs;
 mod plan;
@@ -29,10 +30,12 @@ struct Cli {
 enum Command {
     /// Scan a directory and print statistics (benchmark).
     Scan(ScanArgs),
-    /// Show what a run of a job would do (dry run); nothing is changed.
+    /// Show what a run of jobs or groups would do (dry run); nothing is changed.
     Plan(plan::PlanArgs),
-    /// Execute a job: make the target a mirror of the source.
+    /// Execute jobs or groups: make the target a mirror of the source.
     Run(run::RunArgs),
+    /// Show past runs, their results and logs.
+    Log(history::LogArgs),
     /// List configured items as a table.
     #[command(subcommand)]
     List(ListCommand),
@@ -130,6 +133,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Scan(a) => cmd_scan(a),
         Command::Plan(a) => plan::cmd_plan(a),
         Command::Run(a) => run::cmd_run(a),
+        Command::Log(a) => history::cmd_log(a),
         Command::List(ListCommand::Jobs(a)) => jobs::cmd_list_jobs(a),
         Command::Jobs(a) => jobs::cmd_jobs(a),
         Command::Import(ImportCommand::Ffs(a)) => import::cmd_ffs(a),

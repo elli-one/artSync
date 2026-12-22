@@ -9,6 +9,7 @@ fn artsync(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME")
         .output()
         .unwrap()
 }
@@ -31,6 +32,8 @@ fn import_into_the_default_directory() {
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     assert!(stdout(&o).contains("5 new, 0 overwritten"), "{o:?}");
     assert!(!jobs.exists());
+    let state = home.path().join(".local/state/artsync");
+    assert!(!state.exists());
 
     let text = stdout(&artsync(home.path(), &["import", "ffs", SAMPLES]));
     assert!(
@@ -38,6 +41,15 @@ fn import_into_the_default_directory() {
         "{text}"
     );
     assert_eq!(text.matches("recycle bin").count(), 4, "{text}");
+    let report = fs::read_dir(&state)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let (shown, name) = text.rsplit_once("Report: ").unwrap();
+    assert_eq!(name.trim_end(), report.to_str().unwrap());
+    assert_eq!(fs::read_to_string(&report).unwrap(), shown);
     assert_eq!(text.matches("one_filesystem").count(), 1, "{text}");
     let list = stdout(&artsync(home.path(), &["list", "jobs"]));
     assert_eq!(list.lines().count(), 6, "{list}");

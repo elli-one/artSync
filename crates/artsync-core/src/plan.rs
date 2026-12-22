@@ -246,8 +246,8 @@ pub enum SafetyWarning {
     },
     /// The job has commands, which only a run executes.
     HooksNotExecuted {
-        pre: Vec<String>,
-        post: Vec<String>,
+        /// When, and which.
+        commands: Vec<(&'static str, Vec<String>)>,
     },
     /// More than `safety.max_delete_percent` of the target would be deleted.
     ManyDeletions {
@@ -346,14 +346,11 @@ impl std::fmt::Display for SafetyWarning {
                 "{fs_type} does not support hard links (or does not number its files); \
                  each one is copied as a separate file"
             ),
-            Self::HooksNotExecuted { pre, post } => {
+            Self::HooksNotExecuted { commands } => {
                 f.write_str("commands of the job, which `plan` does not execute:")?;
-                if !pre.is_empty() {
-                    write!(f, " before the scan: {}", crate::hooks::list(pre))?;
-                }
-                if !post.is_empty() {
-                    let sep = if pre.is_empty() { "" } else { ";" };
-                    write!(f, "{sep} after the run: {}", crate::hooks::list(post))?;
+                for (n, (when, c)) in commands.iter().enumerate() {
+                    let sep = if n == 0 { "" } else { ";" };
+                    write!(f, "{sep} {when}: {}", crate::hooks::list(c))?;
                 }
                 Ok(())
             }
@@ -886,8 +883,13 @@ fn build_plan_in_order(
     }
     if !job.hooks.is_empty() {
         warnings.push(SafetyWarning::HooksNotExecuted {
-            pre: job.hooks.pre.clone(),
-            post: job.hooks.post.clone(),
+            commands: job
+                .hooks
+                .all()
+                .iter()
+                .filter(|(_, c)| !c.is_empty())
+                .map(|(when, c)| (*when, c.to_vec()))
+                .collect(),
         });
     }
     let m = &job.metadata;

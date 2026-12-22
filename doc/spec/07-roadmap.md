@@ -124,15 +124,15 @@ Gemessen (2026-12-22, im Arbeitsspeicher, 200 000 Dateien): Zustand 6 MB; `plan`
 
 ## Phase 4 – Jobs, Logs, Hooks, FFS-Import
 
-- [ ] Mehrere Jobs, Gruppen (Ordnerstruktur)
+- [x] Mehrere Jobs, Gruppen (Ordnerstruktur), Reihenfolge in `group.json`
 - [x] `artsync import ffs <ordner>` mit `--dry-run`, `--overwrite` und Bericht auf der Konsole
       (09; vor Phase 3 gezogen, um `plan` mit echten Jobs zu testen)
-- [ ] Importbericht zusätzlich als Datei speichern (09, Schritt 8)
-- [x] Pre-/Post-Hooks (in Phase 3 erledigt); offen: Bedingung `Success`/`Errors` beim FFS-Import
+- [x] Importbericht zusätzlich als Datei speichern (09, Schritt 8)
+- [x] Pre-/Post-Hooks (in Phase 3 erledigt), mit Bedingung (`post_success`, `post_error`), auch beim FFS-Import
 - [x] Logs: JSONL intern, HTML-Log pro Lauf, Aufbewahrung (`keep_successful`, `keep_days`), Historie
 - [x] `artsync jobs`, `artsync list jobs`
 - [x] `artsync list jobs`: letzten Lauf aus `history.jsonl` lesen
-- [ ] `artsync log`
+- [x] `artsync log`, mit `--last` (Probleme) und `--open` (Browser)
 
 ## Phase 5 – GUI
 

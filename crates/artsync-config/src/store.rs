@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{ConfigError, Job, Settings};
 
 /// A loaded job together with its position in the group hierarchy.
@@ -86,15 +88,51 @@ pub fn load_settings(path: &Path) -> Result<Settings, ConfigError> {
     }
 }
 
-/// Reads all jobs below `root`; folders become groups.
+/// Optional settings of a group, `group.json` in its folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GroupOptions {
+    /// Jobs (file names without `.json`) and subgroups in the order in which they are run.
+    /// Everything else follows: first the jobs, then the subgroups, by name.
+    pub order: Vec<String>,
+}
+
+/// Reads the order of a group. Problems are reported, but do not hide the jobs.
+fn group_order(dir: &Path, names: &[String], errors: &mut Vec<ConfigError>) -> Vec<String> {
+    let path = dir.join("group.json");
+    let text = match fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(source) => {
+            errors.push(ConfigError::Io { path, source });
+            return Vec::new();
+        }
+        Ok(t) => t,
+    };
+    let options: GroupOptions = match serde_json::from_str(&text) {
+        Ok(o) => o,
+        Err(source) => {
+            errors.push(ConfigError::Json { path, source });
+            return Vec::new();
+        }
+    };
+    let unknown = options.order.iter().filter(|o| !names.contains(o));
+    let problems: Vec<_> = unknown
+        .map(|o| format!("order: there is no job or group {o:?} here"))
+        .collect();
+    if !problems.is_empty() {
+        errors.push(ConfigError::Invalid { path, problems });
+    }
+    options.order
+}
+
+/// Reads all jobs below `root`; folders become groups. The jobs are in the order in which
+/// a group runs them.
 /// A missing directory yields an empty tree.
 pub fn load_tree(root: &Path) -> JobTree {
     let mut tree = JobTree::default();
     if root.is_dir() {
         walk(root, &mut Vec::new(), &mut tree);
     }
-    tree.jobs
-        .sort_by(|a, b| a.group.cmp(&b.group).then(a.key.cmp(&b.key)));
     tree
 }
 
@@ -110,7 +148,20 @@ fn walk(dir: &Path, group: &mut Vec<String>, tree: &mut JobTree) {
         }
     };
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
-    entries.sort_by_key(|e| e.file_name());
+    let name_of = |e: &fs::DirEntry| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        match name.strip_suffix(".json") {
+            Some(key) if !e.path().is_dir() => key.to_owned(),
+            _ => name,
+        }
+    };
+    let names: Vec<_> = entries.iter().map(name_of).collect();
+    let order = group_order(dir, &names, &mut tree.errors);
+    entries.sort_by_cached_key(|e| {
+        let name = name_of(e);
+        let rank = order.iter().position(|o| *o == name);
+        (rank.unwrap_or(usize::MAX), e.path().is_dir(), name)
+    });
     for e in entries {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
@@ -157,6 +208,32 @@ mod tests {
         let ids: Vec<_> = tree.jobs.iter().map(JobEntry::id).collect();
         assert_eq!(ids, ["single", "NAS/Fotos/photos"]);
         assert_eq!(tree.errors.len(), 1);
+    }
+
+    #[test]
+    fn order_of_a_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for f in ["a", "b", "c", "sub/x", "sub/y", "zero/z"] {
+            let job = Job::new(f, "/a", "/b");
+            save_job(&root.join(format!("{f}.json")), &job).unwrap();
+        }
+        let ids = |tree: &JobTree| tree.jobs.iter().map(JobEntry::id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(&load_tree(root)),
+            ["a", "b", "c", "sub/x", "sub/y", "zero/z"]
+        );
+        let write = |p: &str, text: &str| fs::write(root.join(p), text).unwrap();
+        write("group.json", r#"{"order": ["zero", "c"]}"#);
+        write("sub/group.json", r#"{"order": ["y"]}"#);
+        let tree = load_tree(root);
+        assert_eq!(ids(&tree), ["zero/z", "c", "a", "b", "sub/y", "sub/x"]);
+        assert!(tree.errors.is_empty());
+        // A mistake is reported, but no job is lost.
+        write("group.json", r#"{"order": ["d"]}"#);
+        write("sub/group.json", r#"{"schedule": 1}"#);
+        let tree = load_tree(root);
+        assert_eq!((tree.jobs.len(), tree.errors.len()), (6, 2));
     }
 
     #[test]

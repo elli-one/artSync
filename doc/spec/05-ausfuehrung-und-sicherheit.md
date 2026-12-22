@@ -170,6 +170,8 @@ Entschieden in 08/28–30.
    Lauf nicht startet. Alle Befehle werden ausgeführt; scheitert einer, endet der Lauf mindestens
    mit `warnings`.
 
+- **Mit Bedingung:** `post_success` läuft nach `success` und `warnings`, `post_error` nach
+  `failed`, `aborted` und `not_started`. Beide laufen vor `post`, das oft aushängt.
 - **Ausführung:** `/bin/sh -c`, eigene Sitzung ohne Terminal, Eingabe leer, Verzeichnis `/` (damit
   das Ziel nicht belegt ist). Prozesse im Hintergrund halten den Lauf nicht auf.
 - **Angaben:** `{date}` wird durch `JJJJ-MM-TT_hhmmss` ersetzt. Alles andere steht in Variablen,
@@ -180,6 +182,19 @@ Entschieden in 08/28–30.
   bekommen der Befehl und alles, was er gestartet hat, SIGTERM und nach 5 s SIGKILL.
 - **Log:** Befehl, Dauer, Ergebnis und die letzten 64 KiB der Ausgabe. Startet der Lauf nach `pre`
   nicht, bleibt das Log mit dem Status `not_started` erhalten; in die Historie kommt er nicht.
+
+## Mehrere Jobs
+
+`run` nimmt Jobs und Gruppen und führt sie nacheinander aus.
+
+- Jeder Job wird einzeln geplant und bestätigt, unmittelbar bevor er läuft.
+- Scheitert einer oder startet nicht, laufen die übrigen trotzdem. Strg+C beendet den
+  laufenden, danach startet keiner mehr.
+- Deaktivierte Jobs werden übersprungen, nicht lesbare Job-Dateien gemeldet (Exit-Code 2).
+- Am Ende steht eine Tabelle mit allen Ergebnissen; der Exit-Code ist der höchste.
+- Optionen, die eine Sicherheitsregel für einen bestimmten Fall aufheben (`--allow-deletions`,
+  `--delete-first`, `--create-target`, `--allow-changed-device`, `--allow-unmounted-source`),
+  gelten nur für einen einzelnen Job.
 
 ## Fortschritt und Abbruch
 

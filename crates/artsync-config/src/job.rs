@@ -278,7 +278,11 @@ pub struct Hooks {
     /// Shell commands run before source and target are scanned. If one fails, the run
     /// does not start.
     pub pre: Vec<String>,
-    /// Shell commands run at the end, whatever the result.
+    /// Shell commands run after a run with the result `success` or `warnings`.
+    pub post_success: Vec<String>,
+    /// Shell commands run after a run that failed, was aborted or did not start.
+    pub post_error: Vec<String>,
+    /// Shell commands run at the end, whatever the result; after the two above.
     pub post: Vec<String>,
     /// Each command is stopped after this time; 0 = no limit.
     pub timeout_s: u32,
@@ -288,6 +292,8 @@ impl Default for Hooks {
     fn default() -> Self {
         Self {
             pre: Vec::new(),
+            post_success: Vec::new(),
+            post_error: Vec::new(),
             post: Vec::new(),
             timeout_s: 3600,
         }
@@ -296,7 +302,26 @@ impl Default for Hooks {
 
 impl Hooks {
     pub fn is_empty(&self) -> bool {
-        self.pre.is_empty() && self.post.is_empty()
+        self.all().iter().all(|(_, c)| c.is_empty())
+    }
+
+    /// All commands in the order in which they are run, with a description of when.
+    pub fn all(&self) -> [(&'static str, &[String]); 4] {
+        [
+            ("before the scan", &self.pre),
+            ("after success", &self.post_success),
+            ("after an error", &self.post_error),
+            ("after the run", &self.post),
+        ]
+    }
+
+    /// The commands to be run after a run with this status, see `ARTSYNC_STATUS`.
+    pub fn after(&self, status: &str) -> impl Iterator<Item = &String> {
+        let conditional = match status {
+            "success" | "warnings" => &self.post_success,
+            _ => &self.post_error,
+        };
+        conditional.iter().chain(&self.post)
     }
 }
 

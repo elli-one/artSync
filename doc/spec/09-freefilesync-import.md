@@ -59,7 +59,7 @@ nicht stillschweigend verworfen.
 | lokaler Filter am `Pair` | | wird mit globalem Filter zusammengeführt | |
 | `Errors` (`Ignore`, `Retry`, `Delay`) | z. B. `false`, `0`, `5` | `behaviour.retry`, `retry_delay_s` | `Ignore="false"` heißt in FFS: bei Fehler nachfragen. artsync fragt nie, sondern überspringt (05). Hinweis im Bericht |
 | `PostSyncCommand` leer | nur `Condition` | kein Hook | |
-| `PostSyncCommand` | Befehl, `Condition` | `hooks.post` | Bedingung (bei Erfolg/Fehler) übernehmen |
+| `PostSyncCommand` | Befehl, `Condition` | `hooks.post`, `post_success`, `post_error` | je nach Bedingung |
 | `Notes` | Text (oft leer) | `notes` | neues Feld |
 | `GridViewType` | `Action` · `Difference` | Startansicht der Vergleichsansicht in `ui-state.json` | gehört nicht in den Job |
 | `LogFolder` | Pfad (oft leer) | ignoriert | artsync hat eigene Logs |
@@ -161,10 +161,12 @@ Wo dieses Dokument Spielraum lässt oder das Job-Modell nicht reicht, gilt:
 | `TimeSpan` | nicht unterstützt: deaktiviert |
 | `SizeMin`/`SizeMax` in KB/MB | mit 1024 umgerechnet, Warnung mit dem Ergebnis (**Umrechnung in FFS unter Linux noch prüfen**) |
 | `Versioning` | `version_overwritten = true`; ohne `MaxAge` oder mit Anzahl-Grenzen `keep_days = 36500` (praktisch unbegrenzt) |
-| `PostSyncCommand` mit Bedingung `Success`/`Errors` | nicht übernommen, Warnung mit dem Befehl (Hooks kennen noch keine Bedingung) |
+| `PostSyncCommand` mit Bedingung `Success`/`Errors` | `hooks.post_success` bzw. `hooks.post_error`; andere Bedingungen: Warnung mit dem Befehl. Dass FFS Warnungen als Erfolg und einen Abbruch als Fehler zählt, ist **nicht nachgeprüft** |
 | Datei oder Ordner versteckt oder mit Namen `group` | nicht importiert, artsync würde den Job nicht finden |
 
-Noch offen: Importbericht als Datei (Schritt 8), einzelne Jobs abwählen (GUI), Abgleich des
+Der Bericht liegt danach auch in `~/.local/state/artsync/import-<datum>.log` (nicht bei `--dry-run`).
+
+Noch offen: einzelne Jobs abwählen (GUI), Abgleich des
 Filters mit echtem FFS (unten).
 
 ## Tests

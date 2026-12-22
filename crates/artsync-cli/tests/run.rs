@@ -439,3 +439,192 @@ fn fast_mode() {
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     assert!(run(&[]).contains("no saved state"));
 }
+
+// ------------------------------------------------------------ groups and the log
+
+/// Adds a job `id` that copies a file `x` to a target of its own.
+fn add_job(s: &Setup, id: &str, change: impl FnOnce(&mut Job)) -> PathBuf {
+    let name = id.replace('/', "_");
+    let (src, dst) = (s.path("src").join(&name), s.path("dst").join(&name));
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("x"), "1").unwrap();
+    let mut job = Job::new(format!("Name of {id}"), src, &dst);
+    change(&mut job);
+    save_job(&s.path(&format!("jobs/{id}.json")), &job).unwrap();
+    dst.join("x")
+}
+
+#[test]
+fn running_a_group() {
+    let s = Setup::new(|_| {});
+    let good = add_job(&s, "G/a", |_| {});
+    let refused = add_job(&s, "G/b", |j| j.source = "/nonexistent".into());
+    let after = add_job(&s, "G/sub/c", |_| {});
+    let disabled = add_job(&s, "G/d", |j| j.enabled = false);
+    let other = add_job(&s, "G2/e", |_| {});
+    let o = s.artsync(&["plan", "G"]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(all_output(&o).contains("[3/3] G/sub/c"), "{o:?}");
+    // Without `--yes`, nothing happens.
+    assert_eq!(s.artsync(&["run", "G"]).status.code(), Some(3));
+    assert!(!good.exists());
+
+    let o = s.artsync(&["run", "G", "G/a", "--yes"]);
+    let text = all_output(&o);
+    assert_eq!(o.status.code(), Some(2), "{text}");
+    // An error does not stop the following jobs.
+    assert!(good.exists() && after.exists() && !refused.exists());
+    assert!(!disabled.exists() && !other.exists());
+    assert!(text.contains("skipped: G/d is disabled"), "{text}");
+    assert!(
+        text.contains("\nG/a      success\nG/b      error: "),
+        "{text}"
+    );
+    assert!(text.contains("\nG/sub/c  success\n"), "{text}");
+
+    // Options that switch off a safety rule are meant for one job.
+    for option in [
+        &["--allow-deletions", "5"][..],
+        &["--create-target"],
+        &["--delete-first"],
+        &["--allow-changed-device"],
+        &["--allow-unmounted-source"],
+    ] {
+        let o = s.artsync(&[&["run", "G2", "--yes"], option].concat());
+        assert_eq!(o.status.code(), Some(3), "{o:?}");
+        assert!(all_output(&o).contains("single job"), "{o:?}");
+    }
+    assert!(!other.exists());
+
+    fs::write(s.path("jobs/G2/broken.json"), "{").unwrap();
+    let o = s.artsync(&["run", "G2", "--yes"]);
+    assert!(other.exists());
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(all_output(&o).contains("broken.json"), "{o:?}");
+
+    let o = s.artsync(&["run", "--all-jobs", "--yes"]);
+    assert!(all_output(&o).contains("[5/5]"), "{o:?}");
+    assert!(!s.path("t/old").exists() && !disabled.exists());
+    assert_eq!(s.artsync(&["run", "--yes"]).status.code(), Some(2));
+    assert_eq!(
+        s.artsync(&["run", "nothing", "--yes"]).status.code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn a_job_has_priority_over_a_group_with_the_same_name() {
+    let s = Setup::new(|_| {});
+    let job = add_job(&s, "X", |_| {});
+    let member = add_job(&s, "X/y", |j| j.name = "Z".into());
+    let in_z = add_job(&s, "Z/z", |_| {});
+    assert_eq!(s.artsync(&["run", "X", "--yes"]).status.code(), Some(0));
+    assert!(job.exists() && !member.exists());
+    assert_eq!(s.artsync(&["run", "X/", "--yes"]).status.code(), Some(0));
+    assert!(member.exists());
+    let o = s.artsync(&["run", "Z", "--yes"]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(!in_z.exists());
+}
+
+#[test]
+fn cancelling_a_group_starts_no_other_job() {
+    let s = Setup::new(|_| {});
+    let started = s.path("started");
+    add_job(&s, "G/a", |j| {
+        j.hooks.pre = vec![format!("touch {}; sleep 30", started.display())];
+        // Resets the cancellation, but only for itself.
+        j.hooks.post = vec!["true".into()];
+    });
+    let second = add_job(&s, "G/b", |_| {});
+    let mut child = s
+        .command(&["run", "G", "--yes", "--allow-hooks"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    while !started.exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pid = child.id().to_string();
+    Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(3));
+    assert!(!second.exists());
+}
+
+#[test]
+fn commands_with_a_condition() {
+    let s = with_hooks(&[], &[NOTE_STATUS]);
+    let file = s.path("jobs/NAS/my-job.json");
+    let mut job = artsync_config::load_job(&file).unwrap();
+    let echo = |what: &str| vec![format!("echo {what} >> {}", s.path("status").display())];
+    job.hooks.post_success = echo("good");
+    job.hooks.post_error = echo("bad");
+    save_job(&file, &job).unwrap();
+    let args = ["run", "NAS/my-job", "--yes", "--allow-hooks"];
+    let o = s.artsync(&args);
+    assert!(all_output(&o).contains("after an error"), "{o:?}");
+    assert_eq!(status_of(&s), "good\nsuccess\n");
+    fs::remove_dir_all(s.path("s")).unwrap();
+    s.artsync(&args);
+    assert_eq!(status_of(&s), "good\nsuccess\nbad\nnot_started\n");
+}
+
+#[test]
+fn the_log_command() {
+    let s = Setup::new(|_| {});
+    let log = |args: &[&str]| {
+        let mut c = s.command(&[]);
+        // Without `--dir`, which `log` does not need.
+        c = {
+            let mut n = Command::new(c.get_program());
+            n.arg("log").args(args);
+            for (k, v) in c.get_envs() {
+                n.env(k, v.unwrap());
+            }
+            n
+        };
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    assert_eq!(log(&[]), "no runs found\n");
+    s.artsync(&["run", "NAS/my-job", "--yes"]);
+    add_job(&s, "G/a", |j| {
+        j.hooks.pre = vec!["echo oops; exit 7".into()];
+    });
+    s.artsync(&["run", "G/a", "--yes", "--allow-hooks"]);
+    // As after a power failure.
+    let dir = s.path("state/artsync/logs");
+    let start = r#"{"event":"start","job_file":"/j.json","job_id":"G/crash","job_name":"C","started":"2026-01-02T03:04:05Z"}"#;
+    let crashed = dir.join("2026-01-02_030405_G_crash.jsonl");
+    fs::write(
+        &crashed,
+        format!("{start}\n{{\"event\":\"warning\",\"path\":\"p\",\"message\":\"hm\"}}\n{{\"ev"),
+    )
+    .unwrap();
+
+    let all = log(&[]);
+    let lines: Vec<_> = all.lines().collect();
+    assert_eq!(lines.len(), 4, "{all}");
+    assert!(lines[0].starts_with("STARTED"));
+    assert!(lines[1].contains("G/crash     interrupted"), "{all}");
+    assert!(
+        lines[2].contains("NAS/my-job  success      1       1"),
+        "{all}"
+    );
+    assert!(lines[3].contains("G/a         not started"), "{all}");
+    assert_eq!(log(&["G"]).lines().count(), 3);
+    assert_eq!(log(&["NAS/my-job"]).lines().count(), 2);
+    assert_eq!(log(&["My job"]).lines().count(), 2);
+    assert_eq!(log(&["--problems"]).lines().count(), 3);
+    assert_eq!(log(&["-n", "1"]).lines().count(), 2);
+    let last = log(&["--last"]);
+    assert!(
+        last.contains("command: echo oops; exit 7: exit code 7"),
+        "{last}"
+    );
+    assert!(log(&["G/crash", "--last"]).contains("warning: p: hm"));
+    assert!(log(&["NAS", "--last"]).contains("not kept"));
+}

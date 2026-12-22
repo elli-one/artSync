@@ -12,7 +12,15 @@ use crate::mounts::resolve;
 
 /// Held until it is dropped (or the process ends, however that happens).
 #[derive(Debug)]
-pub struct TargetLock(#[allow(dead_code)] File);
+pub struct TargetLock(File);
+
+impl Drop for TargetLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough while a process that is just being started still
+        // has a copy of it.
+        let _ = rustix::fs::flock(&self.0, FlockOperation::Unlock);
+    }
+}
 
 impl TargetLock {
     /// `None` if another run is using the target. The lock file is in `dir`, not in the

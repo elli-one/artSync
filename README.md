@@ -16,7 +16,7 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | 1 | Filters (glob + FreeFileSync syntax), parallel sorted scanner, `artsync scan` | first version, benchmarks on real data pending |
 | 2 | Compare, plan (dry run), `artsync plan` | done |
 | 3 | Execution, safety rules, versions, history, `artsync run` | done; values for slow targets not measured yet |
-| 4 | Import of FreeFileSync jobs (`artsync import ffs`, brought forward) | done, the rest of phase 4 is open |
+| 4 | Groups, hooks, logs, `artsync log`, import of FreeFileSync jobs | done |
 | 3b | Fast mode | done; not measured yet on NAS and USB targets |
 | 5+ | GUI, scheduling | open |
 
@@ -56,7 +56,8 @@ target/release/artsync scan /path --json
 
 # Import FreeFileSync jobs (.ffs_gui, .ffs_batch); subfolders become groups. The original
 # files are only read. Existing jobs are kept unless --overwrite is given; --dry-run only
-# shows the result. Deviations from FreeFileSync are listed for each job.
+# shows the result. Deviations from FreeFileSync are listed for each job; the report is also
+# saved as ~/.local/state/artsync/import-<date>.log.
 target/release/artsync import ffs path/to/ffs-jobs --dry-run
 target/release/artsync import ffs path/to/ffs-jobs
 
@@ -70,6 +71,15 @@ target/release/artsync plan path/to/job.json --json
 target/release/artsync run NAS-Backup/NAS-development
 target/release/artsync run path/to/job.json --yes      # do not ask, for scripts
 target/release/artsync run path/to/job.json --yes --allow-hooks   # job with commands
+
+# Several jobs, whole groups or everything, one after the other
+target/release/artsync run NAS-Backup USB-Backup/USB-photos
+target/release/artsync run --all-jobs --yes
+
+# Past runs with results and logs; what went wrong last time
+target/release/artsync log
+target/release/artsync log NAS-Backup --problems -n 50
+target/release/artsync log NAS-Backup/NAS-development --last      # or --open
 
 # Table of all jobs (default: ~/.config/artsync/jobs): name, source, target, last run
 # with its result; a dry run does not count.
@@ -87,6 +97,27 @@ deletions, not enough space, device not mounted).
 
 `run` has its own exit codes: 0 = success, 1 = done with warnings, 2 = failed (at least one
 entry could not be processed), 3 = aborted, refused by a safety rule or not confirmed.
+
+## Groups
+
+The folders below `~/.config/artsync/jobs` are groups. `plan` and `run` accept any number of
+jobs and groups; a group includes its subgroups. If a job has the same ID as a group, `group/`
+means the group.
+
+- The jobs run one after the other, and each one asks before it starts (unless `--yes`).
+- A job that fails or cannot start, e.g. because its disk is not connected, does not stop the
+  others. Ctrl+C ends the current one and starts no more.
+- Disabled jobs are skipped. A table with all results is shown at the end; the exit code is
+  the highest of all jobs.
+- `--allow-deletions`, `--delete-first`, `--create-target`, `--allow-changed-device` and
+  `--allow-unmounted-source` are only accepted for a single job.
+
+The order is alphabetical, first the jobs, then the subgroups. To change it, create
+`group.json` in the folder. What is not listed follows afterwards:
+
+```json
+{ "order": ["photos", "music", "Subgroup"] }
+```
 
 ## Safety rules of `run`
 
@@ -117,14 +148,16 @@ With `--yes` or without a terminal, a run never waits: a full target aborts it.
 
 ## Commands of a job (hooks)
 
-`hooks.pre` and `hooks.post` are lists of shell commands. Imported FreeFileSync jobs may
+`hooks.pre`, `hooks.post_success`, `hooks.post_error` and `hooks.post` are lists of shell
+commands. Imported FreeFileSync jobs may
 contain some. `plan` only shows them. `run` shows them and asks before the first one is
 executed; scripts need `--allow-hooks` in addition to `--yes`. `--no-hooks` runs the job
 without them.
 
 - `pre` runs before source and target are scanned, so it can mount a drive or write a dump.
   All safety checks come afterwards. If a command fails, the run does not start.
-- `post` runs at the end in any case, even if the run failed, was cancelled or did not start
+- `post_success` runs after "success" and "warnings", `post_error` after everything else.
+- `post` runs after these in any case, even if the run failed, was cancelled or did not start
   after `pre`. A failed command there makes the result at least "warnings".
 - The commands are run by `/bin/sh` in `/`, without a terminal and input. A command is stopped
   after `hooks.timeout_s` seconds (default 3600, 0 = no limit) or with Ctrl+C.

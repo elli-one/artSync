@@ -6,7 +6,7 @@
 //! created from it. If that did not happen, the next run of the job makes up for it.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -322,6 +322,121 @@ pub fn tidy(dir: &Path, job_file: &Path, keep_days: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// A log in the log directory.
+#[derive(Debug, Clone)]
+pub struct LogInfo {
+    /// The page or, if there is none, the `.jsonl` file.
+    pub file: PathBuf,
+    pub job_file: PathBuf,
+    pub job_id: String,
+    pub job_name: String,
+    pub started: Timestamp,
+    /// As in the page; `running` if the run is still in progress.
+    pub status: String,
+}
+
+/// All logs in a directory, in no particular order. Other files are ignored.
+pub fn list(dir: &Path) -> io::Result<Vec<LogInfo>> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r?,
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let path = e?.path();
+        if is_log_name(&path)
+            && let Some(info) = info(&path)
+        {
+            out.push(info);
+        }
+    }
+    Ok(out)
+}
+
+fn info(path: &Path) -> Option<LogInfo> {
+    let start = first_line(path)?;
+    let text = |key: &str| Some(start[key].as_str()?.to_owned());
+    let end = last_line(path).filter(|v| v["event"] == "end");
+    let status = match &end {
+        Some(v) => v["status"].as_str()?.to_owned(),
+        None if in_use(path) => "running".into(),
+        None => "interrupted".into(),
+    };
+    let html = path.with_extension("html");
+    Some(LogInfo {
+        file: if html.exists() { html } else { path.to_owned() },
+        job_file: text("job_file")?.into(),
+        job_id: text("job_id")?,
+        job_name: text("job_name")?,
+        started: text("started")?.parse().ok()?,
+        status,
+    })
+}
+
+/// The first line, if it is the beginning of a log.
+fn first_line(path: &Path) -> Option<Value> {
+    let mut first = Vec::new();
+    BufReader::new(File::open(path).ok()?)
+        .read_until(b'\n', &mut first)
+        .ok()?;
+    let v: Value = serde_json::from_slice(&first).ok()?;
+    (v["event"] == "start").then_some(v)
+}
+
+fn last_line(path: &Path) -> Option<Value> {
+    /// The end of a run is much shorter.
+    const TAIL: u64 = 64 << 10;
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data).ok()?;
+    let line = data.trim_ascii_end().rsplit(|&b| b == b'\n').next()?;
+    serde_json::from_slice(line).ok()
+}
+
+/// Something in a log that deserves attention.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedProblem {
+    /// `error`, `warning`, `conflict` or `command`.
+    pub kind: &'static str,
+    pub serious: bool,
+    pub text: String,
+}
+
+/// Errors, warnings, conflicts and failed commands from a log (either of its two files).
+pub fn problems(file: &Path) -> io::Result<Vec<LoggedProblem>> {
+    let mut out = Vec::new();
+    for line in BufReader::new(File::open(file.with_extension("jsonl"))?).split(b'\n') {
+        // The last line may be incomplete.
+        let Ok(v) = serde_json::from_slice::<Value>(&line?) else {
+            continue;
+        };
+        let (kind, serious) = match v["event"].as_str() {
+            Some("failed") => ("error", true),
+            Some("conflict") => ("conflict", true),
+            Some("warning") => ("warning", false),
+            Some("hook") if v["ok"] == false => ("command", true),
+            Some("end") if v["status"] == "not_started" => ("not started", true),
+            _ => continue,
+        };
+        let mut text = String::new();
+        if let Some(p) = shown_path(&v, "path").filter(|p| !p.is_empty()) {
+            text = format!("{p}: ");
+        }
+        if let Some(c) = v["command"].as_str() {
+            text = format!("{c}: ");
+        }
+        text += v["message"].as_str().or(v["reason"].as_str()).unwrap_or("");
+        out.push(LoggedProblem {
+            kind,
+            serious,
+            text,
+        });
+    }
+    Ok(out)
+}
+
 /// `<date>_<time>_<job>.jsonl`
 fn is_log_name(path: &Path) -> bool {
     let stamp = path
@@ -336,17 +451,12 @@ fn is_log_name(path: &Path) -> bool {
 
 /// When the run was started, if it is a log of this job.
 fn started_by(path: &Path, job_file: &Path) -> Option<Timestamp> {
-    let mut first = Vec::new();
-    BufReader::new(File::open(path).ok()?)
-        .read_until(b'\n', &mut first)
-        .ok()?;
-    let v: Value = serde_json::from_slice(&first).ok()?;
+    let v = first_line(path)?;
     let mut expected = Map::new();
     put_path(&mut expected, "job_file", job_file);
-    let same = v["event"] == "start"
-        && ["job_file", "job_file_hex"]
-            .iter()
-            .all(|k| v.get(k) == expected.get(*k));
+    let same = ["job_file", "job_file_hex"]
+        .iter()
+        .all(|k| v.get(k) == expected.get(*k));
     if !same {
         return None;
     }

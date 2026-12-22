@@ -11,11 +11,16 @@ use artsync_core::history;
 use artsync_core::plan::Count;
 use artsync_core::saved::{self, TargetScan};
 use artsync_core::{Action, DiffKind, DiffReasons, Kind, Plan, PlanItem, PlanOptions, plan_job};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(clap::Args)]
 pub struct PlanArgs {
-    /// Job as listed by `artsync jobs` (`group/job`), or path to a job file (.json).
-    job: String,
+    /// Jobs as listed by `artsync jobs` (`group/job`), groups, or paths to job files (.json).
+    #[arg(required_unless_present = "all_jobs", value_name = "JOB")]
+    jobs: Vec<String>,
+    /// All jobs that are not disabled.
+    #[arg(long, conflicts_with = "jobs")]
+    all_jobs: bool,
     /// Job directory (default: ~/.config/artsync/jobs).
     #[arg(long)]
     dir: Option<PathBuf>,
@@ -43,8 +48,32 @@ pub struct PlanArgs {
 }
 
 pub fn cmd_plan(a: PlanArgs) -> Result<ExitCode> {
-    let found = find_job(&a.job, a.dir.as_deref())?;
-    let opts = plan_options(&found, a.threads, a.delete_first, a.full_scan);
+    let selected = find_jobs(&a.jobs, a.all_jobs, a.dir.as_deref())?;
+    if !selected.series {
+        let codes = selected.jobs.iter().map(|f| plan_one(&a, f));
+        let code = codes.sum::<Result<u8>>()?;
+        return Ok(ExitCode::from(code));
+    }
+    if a.json {
+        bail!("--json is only possible for a single job");
+    }
+    let mut code = selected.report();
+    let count = selected.jobs.len();
+    for (i, found) in selected.jobs.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        println!("[{}/{count}] {}", i + 1, printable(&found.id));
+        code = code.max(plan_one(&a, found).unwrap_or_else(|e| {
+            eprintln!("error: {}", printable(&format!("{e:#}")));
+            2
+        }));
+    }
+    Ok(ExitCode::from(code))
+}
+
+fn plan_one(a: &PlanArgs, found: &FoundJob) -> Result<u8> {
+    let opts = plan_options(found, a.threads, a.delete_first, a.full_scan);
     let plan = crate::with_progress(!a.json, |control| {
         plan_job(&found.id, &found.job, &opts, control)
     })?;
@@ -57,7 +86,7 @@ pub fn cmd_plan(a: PlanArgs) -> Result<ExitCode> {
             .map_err(io::Error::from)
             .and_then(|()| writeln!(out))
     } else {
-        print_text(&mut out, &plan, &a, color)
+        print_text(&mut out, &plan, a, color)
     }
     .and_then(|()| out.flush());
     match printed {
@@ -73,11 +102,7 @@ pub fn cmd_plan(a: PlanArgs) -> Result<ExitCode> {
             eprintln!("… {} more errors", plan.errors.len() - a.show_errors);
         }
     }
-    Ok(if plan.is_clean() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    })
+    Ok(u8::from(!plan.is_clean()))
 }
 
 pub struct FoundJob {
@@ -125,6 +150,126 @@ pub fn saved_target(paths: &Paths, found: &FoundJob) -> PathBuf {
     paths
         .targets_dir()
         .join(saved::file_name(&found.id, &found.file))
+}
+
+/// The jobs a command was called for.
+pub struct Selected {
+    pub jobs: Vec<FoundJob>,
+    /// A group or several jobs, as opposed to a single one.
+    pub series: bool,
+    /// Disabled jobs of the groups.
+    disabled: Vec<String>,
+    /// Job files of the groups that cannot be read.
+    errors: Vec<String>,
+}
+
+impl Selected {
+    /// Prints what is left out and returns the exit code that is due to it.
+    pub fn report(&self) -> u8 {
+        for id in &self.disabled {
+            eprintln!("skipped: {} is disabled", printable(id));
+        }
+        for e in &self.errors {
+            eprintln!("error: {}", printable(e));
+        }
+        if self.errors.is_empty() { 0 } else { 2 }
+    }
+}
+
+/// Finds jobs and groups (`group`, or `group/` if there is a job with the same ID).
+/// No job is listed twice.
+pub fn find_jobs(specs: &[String], all: bool, dir: Option<&Path>) -> Result<Selected> {
+    let mut out = Selected {
+        jobs: Vec::new(),
+        series: all || specs.len() > 1,
+        disabled: Vec::new(),
+        errors: Vec::new(),
+    };
+    let is_file = |s: &str| Path::new(s).extension().is_some_and(|e| e == "json");
+    let mut tree = None;
+    // The empty group contains everything.
+    let specs: Vec<&str> = if all {
+        vec![""]
+    } else {
+        specs.iter().map(String::as_str).collect()
+    };
+    for spec in specs {
+        if (!all && spec.is_empty()) || is_file(spec) || Path::new(spec).is_file() {
+            out.jobs.push(find_job(spec, dir)?);
+            continue;
+        }
+        let root = match dir {
+            Some(d) => d.to_owned(),
+            None => Paths::from_env().context("HOME is not set")?.jobs_dir(),
+        };
+        let tree = tree.get_or_insert_with(|| load_tree(&root));
+        let is_job =
+            tree.jobs.iter().any(|e| e.id() == spec) || root.join(format!("{spec}.json")).is_file();
+        let group: Vec<&str> = spec.split('/').filter(|p| !p.is_empty()).collect();
+        let members: Vec<_> = tree
+            .jobs
+            .iter()
+            .filter(|e| {
+                e.group
+                    .iter()
+                    .map(String::as_str)
+                    .take(group.len())
+                    .eq(group.iter().copied())
+            })
+            .collect();
+        let folder = root.join(group.join("/"));
+        let broken: Vec<_> = tree
+            .errors
+            .iter()
+            .filter(|e| e.path().starts_with(&folder))
+            .collect();
+        if !all && (is_job || (members.is_empty() && broken.is_empty())) {
+            out.jobs.push(find_job(spec, dir)?);
+            continue;
+        }
+        if !all && !spec.ends_with('/') && tree.jobs.iter().any(|e| e.job.name == spec) {
+            bail!(
+                "{spec:?} is a group and the name of a job; use \"{spec}/\" or the ID of the job"
+            );
+        }
+        out.series = true;
+        out.errors.extend(broken.iter().map(ToString::to_string));
+        for e in members {
+            if e.job.enabled {
+                out.jobs.push(FoundJob::new(e.id(), e.job.clone(), &e.path));
+            } else {
+                out.disabled.push(e.id());
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.jobs.retain(|j| seen.insert(j.file.clone()));
+    for list in [&mut out.disabled, &mut out.errors] {
+        list.sort();
+        list.dedup();
+    }
+    Ok(out)
+}
+
+/// Writes rows with aligned columns. `style` may add colors to a cell (row, column, text).
+pub fn write_columns<const N: usize>(
+    out: &mut (impl Write + ?Sized),
+    rows: &[[String; N]],
+    style: impl Fn(usize, usize, &str) -> String,
+) -> io::Result<()> {
+    // Columns on the screen, not bytes or characters: `ü` may consist of two characters.
+    let widths: [usize; N] =
+        std::array::from_fn(|c| rows.iter().map(|r| r[c].width()).max().unwrap_or(0));
+    for (r, row) in rows.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            out.write_all(style(r, c, cell).as_bytes())?;
+            if c + 1 < N {
+                write!(out, "{:pad$}  ", "", pad = widths[c] - cell.width())?;
+            }
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 /// Finds a job by path, by ID (`group/job`) or by its unique name.

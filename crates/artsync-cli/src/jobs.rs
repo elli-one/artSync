@@ -8,9 +8,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use artsync_config::{JobEntry, JobTree, Paths, load_tree};
 use artsync_core::history::{self, Record};
-use unicode_width::UnicodeWidthStr;
 
-use crate::plan::{printable, show};
+use crate::plan::{printable, show, write_columns};
 
 #[derive(clap::Args)]
 pub struct JobsArgs {
@@ -104,17 +103,7 @@ fn write_table(
             last,
         ]
     }));
-    // Columns on the screen, not bytes or characters: `ü` may consist of two characters.
-    let widths: [usize; 4] =
-        std::array::from_fn(|c| rows.iter().map(|r| r[c].width()).max().unwrap_or(0));
-    for row in &rows {
-        let (last, cells) = row.split_last().expect("a row has four cells");
-        for (cell, width) in cells.iter().zip(widths) {
-            write!(out, "{cell}{:pad$}  ", "", pad = width - cell.width())?;
-        }
-        writeln!(out, "{last}")?;
-    }
-    Ok(())
+    write_columns(out, &rows, |_, _, cell| cell.to_owned())
 }
 
 /// When the job was last executed, and with which result. A dry run does not count.

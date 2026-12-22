@@ -34,3 +34,12 @@ pub enum ConfigError {
         problems: Vec<String>,
     },
 }
+
+impl ConfigError {
+    /// The file or directory concerned.
+    pub fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Io { path, .. } | Self::Json { path, .. } | Self::Invalid { path, .. } => path,
+        }
+    }
+}

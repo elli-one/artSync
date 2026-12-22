@@ -260,8 +260,21 @@ fn commands_and_unknown_settings() {
         PAIR,
         r#"<PostSyncCommand Condition="Errors">alarm</PostSyncCommand>"#,
     ));
-    assert!(c.job.hooks.post.is_empty());
-    assert_warns(&c, "alarm");
+    assert!(c.job.hooks.post.is_empty() && c.job.hooks.post_success.is_empty());
+    assert_eq!(c.job.hooks.post_error, ["alarm"]);
+    let c = one(&mirror(
+        "",
+        PAIR,
+        r#"<PostSyncCommand Condition="Success">snap</PostSyncCommand>"#,
+    ));
+    assert_eq!(c.job.hooks.post_success, ["snap"]);
+    let c = one(&mirror(
+        "",
+        PAIR,
+        r#"<PostSyncCommand Condition="Sometimes">what</PostSyncCommand>"#,
+    ));
+    assert!(c.job.hooks.is_empty());
+    assert_warns(&c, "what");
     let c = one(&mirror("", PAIR, "").replace("\"23\"", "\"17\""));
     assert_warns(&c, "format 17");
 }

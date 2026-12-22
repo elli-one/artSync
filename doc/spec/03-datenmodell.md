@@ -118,7 +118,9 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
 - Gruppenname = Ordnername, Jobname = `name` in der Datei (Dateiname ist nur der Schlüssel).
 - Unterordner sind verschachtelte Gruppen (z. B. `NAS/Fotos/`).
 - Die Reihenfolge in einer Gruppe steht optional in `jobs/<Gruppe>/group.json`
-  (`order`, `run_sequential`, Zeitplan der Gruppe).
+  (`order`: Jobs und Untergruppen; was fehlt, folgt alphabetisch, Jobs vor Untergruppen).
+  `run_sequential` und ein Zeitplan der Gruppe kommen mit Phase 6.
+- Hat ein Job dieselbe ID wie eine Gruppe, meint `Gruppe/` die Gruppe.
 - Jede Job-Datei trägt `format_version`, damit spätere Formatänderungen migriert werden können.
 
 ### settings.json (Auszug)
@@ -225,6 +227,7 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
 | `behaviour.full_scan_every` | ab 1, Standard 10 | im Fast Mode bei jedem n-ten Lauf das Ziel trotzdem scannen |
 | `behaviour.hardlinks` | `false` (Standard) · `true` | Hardlinks der Quelle im Ziel nachbilden (04, 05) |
 | `hooks.pre` · `hooks.post` | Shell-Befehle | vor dem Scan bzw. am Ende, siehe 05 |
+| `hooks.post_success` · `hooks.post_error` | Shell-Befehle | nur nach `success`/`warnings` bzw. nur nach allem anderen, jeweils vor `post` |
 | `hooks.timeout_s` | Standard 3600, `0` = ohne Grenze | Zeitlimit je Befehl |
 | `behaviour.on_target_full` | `pause` · `abort` | `pause` wartet nur im Terminal; mit `--yes` oder ohne Terminal wird abgebrochen (siehe 05) |
 | `imported_from` | Pfad oder `null` | Quelle bei FFS-Import (siehe 09) |
