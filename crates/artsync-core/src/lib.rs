@@ -9,6 +9,7 @@ pub mod exec;
 pub mod filter;
 pub mod format;
 pub mod history;
+pub mod hooks;
 pub mod lock;
 pub mod log;
 mod log_html;
@@ -20,6 +21,7 @@ pub mod scan;
 pub mod storage;
 pub mod target;
 mod target_fs;
+mod throttle;
 mod versions;
 mod xattr;
 

@@ -27,7 +27,7 @@ pub use crate::xattr::XattrSelection;
 bitflags::bitflags! {
     /// What differs between two entries of the same type.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub struct DiffReasons: u8 {
+    pub struct DiffReasons: u16 {
         const SIZE = 1 << 0;
         const MTIME = 1 << 1;
         const HASH = 1 << 2;
@@ -37,6 +37,8 @@ bitflags::bitflags! {
         const LINK_TARGET = 1 << 6;
         /// The names differ only in upper/lower case.
         const NAME_CASE = 1 << 7;
+        /// Not connected with the other names of the file, as it is in the source.
+        const HARD_LINK = 1 << 8;
     }
 }
 

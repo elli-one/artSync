@@ -13,14 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use artsync_config::Job;
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use rustix::fs::FlockOperation;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::exec::{Event, Problem, Report, RunStatus};
+use crate::hooks::HookResult;
 use crate::log_html;
-use crate::names::show;
+use crate::names::{show, visible};
 use crate::plan::{Action, Plan, PlanItem};
 
 /// The log of the current run.
@@ -48,14 +50,14 @@ const STAMP: &str = "%Y-%m-%d_%H%M%S";
 const STAMP_LEN: usize = "2026-12-21_153000".len();
 
 impl RunLog {
-    /// Creates the log and writes down what is planned.
-    pub fn create(dir: &Path, job_file: &Path, plan: &Plan) -> io::Result<Self> {
+    /// Creates the log of a run. The plan follows as soon as there is one.
+    pub fn create(dir: &Path, job_file: &Path, job_id: &str, job: &Job) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let now = Timestamp::now();
         let base = format!(
             "{}_{}",
             now.to_zoned_datetime(TimeZone::system()).strftime(STAMP),
-            file_name_part(&plan.job_id)
+            file_name_part(job_id)
         );
         let mut n = 1;
         let (jsonl, file) = loop {
@@ -85,26 +87,33 @@ impl RunLog {
                 torn: false,
             }),
         };
-        log.start(job_file, plan, now).inspect_err(|_| {
+        log.start(job_file, job_id, job, now).inspect_err(|_| {
             let _ = fs::remove_file(&log.jsonl);
         })?;
         Ok(log)
     }
 
-    fn start(&self, job_file: &Path, plan: &Plan, now: Timestamp) -> io::Result<()> {
+    fn start(&self, job_file: &Path, job_id: &str, job: &Job, now: Timestamp) -> io::Result<()> {
         let mut m = event("start");
         m.insert("format_version".into(), 1.into());
         m.insert("artsync".into(), env!("CARGO_PKG_VERSION").into());
         put_path(&mut m, "job_file", job_file);
-        m.insert("job_id".into(), plan.job_id.as_str().into());
-        m.insert("job_name".into(), plan.job_name.as_str().into());
-        put_path(&mut m, "source", &plan.source);
-        put_path(&mut m, "target", &plan.target);
+        m.insert("job_id".into(), job_id.into());
+        m.insert("job_name".into(), job.name.as_str().into());
+        put_path(&mut m, "source", &job.source);
+        put_path(&mut m, "target", &job.target);
+        put(&mut m, "started", &now);
+        self.write(m)
+    }
+
+    /// Writes down what is planned.
+    pub fn plan(&self, plan: &Plan) -> io::Result<()> {
+        let mut m = event("plan");
         put(&mut m, "source_device", &plan.source_device);
         put(&mut m, "target_device", &plan.target_device);
-        put(&mut m, "started", &now);
         put(&mut m, "delete_mode", &plan.delete_mode);
         put(&mut m, "scan", &plan.scan);
+        put(&mut m, "write_mode", &plan.write_mode.to_string());
         let scan = plan.scan.as_ref().map(ToString::to_string);
         put(&mut m, "scan_text", &scan);
         put(&mut m, "planned", &plan.summary);
@@ -129,8 +138,19 @@ impl RunLog {
             m.insert("message".into(), why.into());
             lines.extend(line(m));
         }
-        let state = self.state.lock().expect("no panic while holding the lock");
-        (&state.file).write_all(&lines)
+        self.write_bytes(lines)
+    }
+
+    pub fn hook(&self, h: &HookResult) -> io::Result<()> {
+        let mut m = event("hook");
+        put(&mut m, "phase", &h.phase);
+        put(&mut m, "command", &visible(&h.command));
+        put(&mut m, "ok", &h.is_ok());
+        put(&mut m, "message", &h.outcome.to_string());
+        put(&mut m, "duration_ms", &(h.duration.as_millis() as u64));
+        put(&mut m, "output", &h.output);
+        put(&mut m, "shortened", &h.shortened);
+        self.write(m)
     }
 
     /// Where the complete log is, also during the run.
@@ -146,6 +166,17 @@ impl RunLog {
             Event::Postponed(i) => item("postponed", i),
             Event::Failed(p) => problem("failed", p),
             Event::Warning(p) => problem("warning", p),
+            Event::Paused(why) => {
+                let mut m = event("paused");
+                m.insert("message".into(), why.to_string().into());
+                m
+            }
+            Event::Resumed => event("resumed"),
+            Event::Note(text) => {
+                let mut m = event("note");
+                m.insert("message".into(), (*text).into());
+                m
+            }
             Event::VersionsIn(p) => path_event("versions_in", p),
             Event::TempRemoved(p) => path_event("temp_removed", p),
             Event::VersionsExpired(p) => path_event("versions_expired", p),
@@ -154,7 +185,10 @@ impl RunLog {
     }
 
     fn write(&self, m: Map<String, Value>) -> io::Result<()> {
-        let mut bytes = line(m);
+        self.write_bytes(line(m))
+    }
+
+    fn write_bytes(&self, mut bytes: Vec<u8>) -> io::Result<()> {
         let mut s = self.state.lock().expect("no panic while holding the lock");
         if s.torn {
             bytes.insert(0, b'\n');
@@ -182,6 +216,16 @@ impl RunLog {
         let _ = fs::remove_file(&self.jsonl);
     }
 
+    /// Completes the log of a run that did not start although commands were executed.
+    pub fn finish_not_started(self, reasons: &[String]) -> PathBuf {
+        let mut m = event("end");
+        put(&mut m, "status", &"not_started");
+        put(&mut m, "reason", &reasons.join("; "));
+        // Without the end, the page says that the run was interrupted.
+        let _ = self.write(m);
+        log_html::render(&self.jsonl).unwrap_or(self.jsonl)
+    }
+
     /// Completes the log and returns the file to read, or `None` if the run was successful
     /// and `keep_successful` is not set. Problems with the log become warnings of the run.
     pub fn finish(self, report: &mut Report, keep_successful: bool) -> Option<PathBuf> {
@@ -204,6 +248,8 @@ impl RunLog {
         }
         let mut m = event("end");
         put(&mut m, "duration_ms", &(report.duration.as_millis() as u64));
+        put(&mut m, "waited_ms", &(report.waited.as_millis() as u64));
+        put(&mut m, "paused_ms", &(report.paused.as_millis() as u64));
         put(&mut m, "status", &report.status());
         put(
             &mut m,
@@ -357,6 +403,9 @@ fn item(name: &str, i: &PlanItem) -> Map<String, Value> {
     m.insert("bytes".into(), i.bytes.into());
     if let Some(from) = &i.rename_from {
         put_path(&mut m, "rename_from", from);
+    }
+    if let Some(to) = &i.link_to {
+        put_path(&mut m, "link_to", to);
     }
     if let crate::DiffKind::Differs(r) = i.diff {
         put(&mut m, "reasons", &r);

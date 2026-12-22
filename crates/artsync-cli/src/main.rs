@@ -148,7 +148,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
 /// Shows the number of scanned entries on stderr (if it is a terminal) while `f` runs.
 fn with_progress<T>(enabled: bool, f: impl FnOnce(&ScanControl) -> T) -> T {
-    let control = Arc::new(ScanControl::default());
+    with_control(enabled, ScanControl::default(), f)
+}
+
+fn with_control<T>(enabled: bool, control: ScanControl, f: impl FnOnce(&ScanControl) -> T) -> T {
+    let control = Arc::new(control);
     let done = Arc::new(AtomicBool::new(false));
     let show = enabled && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let ticker = show.then(|| {

@@ -10,6 +10,7 @@ use std::num::NonZero;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+use artsync_config::SlowTarget;
 use serde::Serialize;
 
 use crate::mounts::{Mount, Mounts};
@@ -132,6 +133,43 @@ impl std::fmt::Display for ScanSetup {
     }
 }
 
+/// How the target is written to (`behaviour.slow_target`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WriteMode {
+    /// Never `Auto`.
+    pub mode: SlowTarget,
+    /// Chosen by `auto`, so the behaviour of the disk may still change it.
+    pub automatic: bool,
+    pub why: String,
+}
+
+const SMR_MODELS: &str = include_str!("smr-models.txt");
+
+impl WriteMode {
+    pub fn choose(setting: SlowTarget, target: &Path, mounts: &Mounts) -> Self {
+        System::new(Path::new("/")).write_mode(setting, target, mounts)
+    }
+
+    pub(crate) fn specified(mode: SlowTarget) -> Self {
+        Self {
+            mode,
+            automatic: false,
+            why: "specified".into(),
+        }
+    }
+}
+
+impl std::fmt::Display for WriteMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mode = match self.mode {
+            SlowTarget::Bounded => "bounded",
+            SlowTarget::Smr => "smr",
+            SlowTarget::Off | SlowTarget::Auto => "normal",
+        };
+        write!(f, "{mode} ({})", self.why)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Storage {
     kind: StorageKind,
@@ -153,6 +191,36 @@ impl System {
         Self {
             sys: root.join("sys"),
             udev: root.join("run/udev/data"),
+        }
+    }
+
+    fn write_mode(&self, setting: SlowTarget, target: &Path, mounts: &Mounts) -> WriteMode {
+        if setting != SlowTarget::Auto {
+            return WriteMode::specified(setting);
+        }
+        let s = self.storage(target, mounts);
+        let model = s.disks.iter().find_map(|d| {
+            let m = self.property(d, "ID_MODEL")?.replace('_', " ");
+            SMR_MODELS
+                .lines()
+                .any(|l| !l.trim().is_empty() && !l.starts_with('#') && m.starts_with(l.trim()))
+                .then_some(m)
+        });
+        let is_usb = |d: &PathBuf| {
+            d.strip_prefix(&self.sys)
+                .is_ok_and(|p| p.iter().any(|c| c.to_string_lossy().starts_with("usb")))
+        };
+        let (mode, why) = if let Some(m) = model {
+            (SlowTarget::Smr, format!("auto: known SMR disk {m}"))
+        } else if s.kind == StorageKind::Rotating && s.disks.iter().any(is_usb) {
+            (SlowTarget::Bounded, "auto: USB hard disk".into())
+        } else {
+            (SlowTarget::Off, format!("auto: {}", s.kind))
+        };
+        WriteMode {
+            mode,
+            automatic: true,
+            why,
         }
     }
 
@@ -263,11 +331,19 @@ impl System {
     /// The rotation rate the disk itself reports, 0 for an SSD. Many USB adapters do not
     /// tell the kernel that they contain an SSD, but udev asks the disk.
     fn rotation_rate(&self, disk: &Path) -> Option<u32> {
+        self.property(disk, "ID_ATA_ROTATION_RATE_RPM")?
+            .parse()
+            .ok()
+    }
+
+    /// What udev knows about a disk.
+    fn property(&self, disk: &Path, name: &str) -> Option<String> {
         let number = read(&disk.join("dev"))?.into_string().ok()?;
         let data = fs::read(self.udev.join(format!("b{number}"))).ok()?;
-        data.split(|&b| b == b'\n')
-            .find_map(|l| l.strip_prefix(b"E:ID_ATA_ROTATION_RATE_RPM="))
-            .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
+        String::from_utf8_lossy(&data)
+            .lines()
+            .find_map(|l| l.strip_prefix("E:")?.strip_prefix(name)?.strip_prefix('='))
+            .map(str::to_owned)
     }
 }
 
@@ -437,6 +513,35 @@ mod tests {
         f.write("run/udev/data/b9:0", "E:ID_ATA_ROTATION_RATE_RPM=5400");
         assert_eq!(f.kind("1 0 8:1 / /m rw - ext4 /dev/sda1 rw"), Fast);
         assert_eq!(f.kind("1 0 9:1 / /m rw - ext4 /dev/sdb1 rw"), Rotating);
+    }
+
+    #[test]
+    fn slow_targets() {
+        let f = Fake::new();
+        f.disk("sda", 8, "1");
+        f.disk("sdb", 9, "0");
+        f.disk("sdc", 10, "1");
+        f.device("pci/sdd", "11:0");
+        f.write("sys/devices/pci/sdd/queue/rotational", "1");
+        f.write("run/udev/data/b10:0", "E:ID_MODEL=WDC_WD50NDZW-11BCSS1");
+        f.mapped("dm-0", "253:0", "crypt", &["sdc1"]);
+        let mode = |number: &str, setting| {
+            let m = format!("1 0 {number} / /m rw - ext4 /dev/x rw");
+            let mounts = Mounts::parse(m.as_bytes(), b"");
+            System::new(f.0.path()).write_mode(setting, Path::new("/m"), &mounts)
+        };
+        let auto = |number| mode(number, SlowTarget::Auto).mode;
+        assert_eq!(auto("8:1"), SlowTarget::Bounded);
+        assert_eq!(auto("9:1"), SlowTarget::Off);
+        assert_eq!(auto("253:0"), SlowTarget::Smr);
+        assert_eq!(auto("11:0"), SlowTarget::Off, "not USB");
+        assert_eq!(
+            mode("10:1", SlowTarget::Auto).to_string(),
+            "smr (auto: known SMR disk WDC WD50NDZW-11BCSS1)"
+        );
+        // What the job says is not questioned.
+        assert_eq!(mode("10:1", SlowTarget::Off).mode, SlowTarget::Off);
+        assert!(!mode("9:1", SlowTarget::Smr).automatic);
     }
 
     #[test]

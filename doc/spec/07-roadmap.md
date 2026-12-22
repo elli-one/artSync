@@ -71,7 +71,6 @@ Gemessen (2026-12-21, lokal, warm): 2 × 200 000 Einträge scannen, vergleichen 
 
 Noch nicht enthalten:
 - `compare.method = "hash"` wird mit einer Fehlermeldung abgelehnt (Phase 7).
-- `hardlinks = true` ändert den Plan nicht; der Platzbedarf wird dann zu hoch geschätzt.
 - Das Wurzelverzeichnis selbst (Rechte, Zeit) wird nicht verglichen.
 - Mit echten exFAT- und SMB-Zielen noch nicht ausprobiert.
 
@@ -81,28 +80,30 @@ Noch nicht enthalten:
 
 - [x] Sicheres Kopieren (Temp + fsync + rename)
 - [x] `copy_file_range`, Reflink, Sparse
-- [x] Metadaten (ohne Hardlinks)
+- [x] Metadaten
+- [x] Hardlinks (`behaviour.hardlinks`), mit richtigem Platzbedarf
 - [x] Löschen (Standard) / Versionierung als Option / Aufräumen
 - [x] Sicherheitsnetz (nicht eingehängte Ziele und Quellen, UUID, leere Quelle, Löschschwelle, Überlappung)
 - [x] `artsync run <job>` mit Rückfrage, Fortschritt und Abbruch (Strg+C)
-- [ ] Pause/Fortsetzen (erst mit der GUI sinnvoll)
-- [x] Platzmangel (`ENOSPC`): sauberer Abbruch in der CLI
+- [x] Pause/Fortsetzen im Terminal, auch bei vollem Ziel; unbeaufsichtigt wird nie gewartet
+- [x] Pre-/Post-Hooks (05, vorgezogen aus Phase 4)
+- [x] Platzmangel (`ENOSPC`): Pause oder sauberer Abbruch
 - [x] Fehler überspringen, Lauf-Status `success`/`warnings`/`failed`/`aborted`, Exit-Codes
 - [x] fsync-Modi (`per_file`, `end_of_run`, `off`)
 - [ ] Langsame Ziele (05, „Langsame Ziele“), `behaviour.slow_target`:
-  - [ ] `bounded`: Dirty-Daten per `sync_file_range` je Block begrenzen, sequenziell schreiben
-  - [ ] Messung der echten Schreibrate und Latenz pro Block, Anzeige und Log
-  - [ ] `smr`: Einbruch-Erkennung (Latenz über Ausgangswert) mit Pausen, Reihenfolge neue vor überschriebenen Dateien
-  - [ ] Test auf der SMR-Platte (WD50NDZW): Vergleich `off` / `bounded` / `smr` gegen rsync bzw. FreeFileSync
-  - [ ] `auto`: USB/rotierend über sysfs/udev erkennen, Liste bekannter SMR-Modelle
+  - [x] `bounded`: Dirty-Daten per `fdatasync` je Block begrenzen, sequenziell schreiben
+  - [x] Messung der echten Schreibrate und Latenz pro Block, Anzeige und Log
+  - [x] `smr`: Einbruch-Erkennung (Latenz über Ausgangswert) mit Pausen, Reihenfolge neue vor überschriebenen Dateien
+  - [ ] Test auf der SMR-Platte (WD50NDZW): Vergleich `off` / `bounded` / `smr` gegen rsync bzw. FreeFileSync;
+        danach die Schwellwerte in `throttle.rs` anpassen
+  - [x] `auto`: USB/rotierend über sysfs/udev erkennen, Liste bekannter SMR-Modelle
         (erster Eintrag `WDC WD50NDZW-11BCSS1`), Umschalten auf `smr` bei erkanntem Einbruch
 - [x] Property-Tests: zufällige Bäume → nach Lauf Ziel == Quelle
 - [x] Tests: Abbruch mitten im Lauf, volles Ziel, fehlende Quelle/Ziel, Löschschwelle,
       Toleranzfälle, Typwechsel
 
 Noch nicht enthalten:
-- `behaviour.slow_target` (siehe oben) und Hardlinks.
-- Hooks (Phase 4); der Plan weist darauf hin, wenn ein Job welche hat.
+- Die Schwellwerte für langsame Ziele sind ungemessen (siehe oben).
 - Mit echten NTFS-, exFAT- und SMB-Zielen noch nicht ausprobiert.
 
 **Meilenstein:** `artsync run <job>` wird für echte Backups eingesetzt.
@@ -124,7 +125,7 @@ Noch nicht enthalten:
 - [x] `artsync import ffs <ordner>` mit `--dry-run`, `--overwrite` und Bericht auf der Konsole
       (09; vor Phase 3 gezogen, um `plan` mit echten Jobs zu testen)
 - [ ] Importbericht zusätzlich als Datei speichern (09, Schritt 8)
-- [ ] Pre-/Post-Hooks
+- [x] Pre-/Post-Hooks (in Phase 3 erledigt); offen: Bedingung `Success`/`Errors` beim FFS-Import
 - [x] Logs: JSONL intern, HTML-Log pro Lauf, Aufbewahrung (`keep_successful`, `keep_days`), Historie
 - [x] `artsync jobs`, `artsync list jobs`
 - [x] `artsync list jobs`: letzten Lauf aus `history.jsonl` lesen

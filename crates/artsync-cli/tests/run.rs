@@ -301,3 +301,108 @@ fn metadata_and_directory_times_are_reported() {
         "{html}"
     );
 }
+
+// ------------------------------------------------------------ commands of the job
+
+/// `{dir}` in the commands is the directory of the test.
+fn with_hooks(pre: &[&str], post: &[&str]) -> Setup {
+    let s = Setup::new(|_| {});
+    let file = s.path("jobs/NAS/my-job.json");
+    let mut job = artsync_config::load_job(&file).unwrap();
+    let dir = s.dir.path().to_str().unwrap();
+    let commands = |c: &[&str]| c.iter().map(|c| c.replace("{dir}", dir)).collect();
+    job.hooks.pre = commands(pre);
+    job.hooks.post = commands(post);
+    save_job(&file, &job).unwrap();
+    s
+}
+
+const NOTE_STATUS: &str = "echo $ARTSYNC_STATUS >> {dir}/status";
+
+fn status_of(s: &Setup) -> String {
+    fs::read_to_string(s.path("status")).unwrap_or_default()
+}
+
+#[test]
+fn commands_need_an_explicit_permission() {
+    let s = with_hooks(&["touch {dir}/ran"], &[NOTE_STATUS]);
+    let o = s.artsync(&["plan", "NAS/my-job"]);
+    assert!(all_output(&o).contains("which `plan` does not execute: before the scan: touch"));
+    for args in [&["run", "NAS/my-job", "--yes"][..], &["run", "NAS/my-job"]] {
+        let o = s.artsync(args);
+        assert_eq!(o.status.code(), Some(3), "{o:?}");
+        assert!(all_output(&o).contains("before the scan  touch"), "{o:?}");
+        assert!(s.path("t/old").exists());
+    }
+    let o = s.artsync(&["run", "NAS/my-job", "--yes", "--no-hooks"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(!s.path("t/old").exists());
+    assert!(!s.path("ran").exists() && status_of(&s).is_empty());
+}
+
+#[test]
+fn commands_before_and_after_the_run() {
+    let s = with_hooks(
+        &["echo dump > {dir}/s/dump; echo 'dump <done>'"],
+        &[NOTE_STATUS, "exit 4", "touch {dir}/last"],
+    );
+    let o = s.artsync(&["run", "NAS/my-job", "--yes", "--allow-hooks"]);
+    // Created before the scan, so it is part of the run.
+    assert!(s.path("t/dump").exists(), "{o:?}");
+    assert_eq!(status_of(&s), "success\n");
+    // A failed command at the end is a warning and does not stop the others.
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(s.path("last").exists());
+    let names = logs(&s);
+    let html = fs::read_to_string(s.path("state/artsync/logs").join(&names[0])).unwrap();
+    for part in [
+        "Commands (4)",
+        "dump &lt;done&gt;",
+        "exit code 4",
+        "Copied (2)",
+        "The command",
+    ] {
+        assert!(
+            html.to_lowercase().contains(&part.to_lowercase()),
+            "{part}: {html}"
+        );
+    }
+}
+
+#[test]
+fn a_run_that_does_not_start_cleans_up() {
+    // The command fails, or it empties the source (e.g. because it unmounts something).
+    for pre in ["echo no; false", "rm -r {dir}/s/*"] {
+        let s = with_hooks(&[pre, "touch {dir}/second"], &[NOTE_STATUS]);
+        let o = s.artsync(&["run", "NAS/my-job", "--yes", "--allow-hooks"]);
+        assert_eq!(o.status.code(), Some(3), "{o:?}");
+        assert!(s.path("t/old").exists());
+        assert_eq!(s.path("second").exists(), pre.starts_with("rm"));
+        assert_eq!(status_of(&s), "not_started\n");
+        let names = logs(&s);
+        let html = fs::read_to_string(s.path("state/artsync/logs").join(&names[0])).unwrap();
+        assert!(
+            html.contains("<span class=\"status not_started\">"),
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn cancelling_a_command() {
+    let s = with_hooks(&["touch {dir}/started; sleep 30"], &[NOTE_STATUS]);
+    let mut child = s
+        .command(&["run", "NAS/my-job", "--yes", "--allow-hooks"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    while !s.path("started").exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pid = child.id().to_string();
+    Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(3));
+    assert_eq!(status_of(&s), "not_started\n");
+    assert!(s.path("t/old").exists());
+}

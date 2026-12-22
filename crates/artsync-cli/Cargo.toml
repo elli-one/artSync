@@ -21,6 +21,7 @@ serde_json.workspace = true
 unicode-width.workspace = true
 signal-hook = "0.4.6"
 jiff = "1.1.1"
+rustix = { version = "1", features = ["event", "process", "termios"] }
 
 [dev-dependencies]
 tempfile.workspace = true

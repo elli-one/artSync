@@ -17,18 +17,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use artsync_config::{CompareMethod, DeleteMode, FsyncMode, Job, OwnerMode, SymlinkMode};
+use artsync_config::{
+    CompareMethod, DeleteMode, FsyncMode, Job, OnTargetFull, OwnerMode, SlowTarget, SymlinkMode,
+};
 use rustix::fs::{AtFlags, Gid, Mode, OFlags, Stat, Timespec, Timestamps, UTIME_OMIT, Uid};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
+use crate::compare::{DiffKind, DiffReasons};
 use crate::entry::Kind;
+use crate::format::human_bytes;
 use crate::mounts::{Mounts, resolve};
 use crate::names::show;
 use crate::plan::{Action, Plan, PlanItem, PlanSummary, dir_id};
 use crate::safety::{Allow, blockers};
 use crate::scan::temp_name;
 use crate::target_fs::{Dirs, Place, Unlocked, open_root, proc_path};
+use crate::throttle::Detector;
 use crate::versions::Versions;
 use crate::xattr::{self, XattrSelection};
 
@@ -37,6 +42,13 @@ use crate::xattr::{self, XattrSelection};
 pub struct RunControl {
     /// Stops the run; a file that is being copied is discarded.
     pub cancel: Arc<AtomicBool>,
+    /// The run waits while this is set. The executor sets it itself if the target is full
+    /// and `attended` is set.
+    pub pause: AtomicBool,
+    /// Somebody is there who can end a pause. Otherwise, a full target aborts the run.
+    pub attended: bool,
+    /// The run is waiting for a slow target (`behaviour.slow_target`).
+    pub target_busy: AtomicBool,
     pub items_done: AtomicU64,
     pub bytes_done: AtomicU64,
     /// The entry that was started last.
@@ -52,6 +64,10 @@ pub enum Event<'a> {
     Postponed(&'a PlanItem),
     Failed(&'a Problem),
     Warning(&'a Problem),
+    Paused(&'a PauseReason),
+    Resumed,
+    /// Something worth knowing that is not a problem.
+    Note(&'a str),
     /// Deleted and overwritten entries are moved to this directory.
     VersionsIn(&'a Path),
     /// The leftover of an interrupted run was removed.
@@ -89,6 +105,30 @@ impl std::fmt::Display for Problem {
             f.write_str(&self.message)
         } else {
             write!(f, "{}: {}", show(&self.rel_path), self.message)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PauseReason {
+    User,
+    /// Sizes in bytes; `needed` is the entry that did not fit.
+    TargetFull {
+        needed: u64,
+        available: u64,
+    },
+}
+
+impl std::fmt::Display for PauseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::User => f.write_str("paused by the user"),
+            Self::TargetFull { needed, available } => write!(
+                f,
+                "the target is full: {} available, the next file has {}",
+                human_bytes(*available),
+                human_bytes(*needed)
+            ),
         }
     }
 }
@@ -138,6 +178,10 @@ impl std::fmt::Display for RunStatus {
 pub struct Report {
     pub started: jiff::Timestamp,
     pub duration: Duration,
+    /// How much of `duration` the run was paused.
+    pub paused: Duration,
+    /// How much of `duration` the run waited for a slow target.
+    pub waited: Duration,
     /// What was actually done.
     pub done: PlanSummary,
     /// Entries that could not be processed, including those that could not be scanned.
@@ -243,8 +287,17 @@ pub fn execute(
         way_clear: Mutex::default(),
         next_id: AtomicU64::new(random_id()),
         copy_failures: AtomicU64::new(0),
+        not_copied: Mutex::default(),
+        links_refused: AtomicBool::new(false),
         source_checked: AtomicBool::new(false),
         stop: AtomicBool::new(false),
+        pause: Mutex::default(),
+        slow: Mutex::new(Slow {
+            mode: plan.write_mode.mode,
+            detector: Detector::default(),
+            unsynced: 0,
+            waited: Duration::ZERO,
+        }),
         state: Mutex::new(State::default()),
     };
     for e in &plan.errors {
@@ -258,9 +311,13 @@ pub fn execute(
     }
     run.all();
     let s = run.state.into_inner().expect("all threads are done");
+    let paused = run.pause.into_inner().expect("all threads are done").total;
+    let waited = run.slow.into_inner().expect("all threads are done").waited;
     Ok(Report {
         started,
         duration: clock.elapsed(),
+        paused,
+        waited,
         done: s.done,
         failures: s.failures,
         warnings: s.warnings,
@@ -348,6 +405,23 @@ struct State {
     aborted: Option<AbortReason>,
 }
 
+#[derive(Default)]
+struct Pause {
+    since: Option<Instant>,
+    total: Duration,
+    /// Set if the target is full.
+    full: Option<PauseReason>,
+}
+
+/// Writing to a slow target; only used by one thread at a time.
+struct Slow {
+    mode: SlowTarget,
+    detector: Detector,
+    /// Bytes of small files that may not be on the device yet.
+    unsynced: u64,
+    waited: Duration,
+}
+
 struct Run<'a> {
     plan: &'a Plan,
     job: &'a Job,
@@ -365,8 +439,13 @@ struct Run<'a> {
     next_id: AtomicU64,
     /// Entries of the source that did not make it to the target.
     copy_failures: AtomicU64,
+    /// Files that were to be copied, but were not.
+    not_copied: Mutex<BTreeSet<PathBuf>>,
+    links_refused: AtomicBool,
     source_checked: AtomicBool,
     stop: AtomicBool,
+    pause: Mutex<Pause>,
+    slow: Mutex<Slow>,
     state: Mutex<State>,
 }
 
@@ -380,12 +459,142 @@ impl Run<'_> {
         self.state.lock().expect("no panic while holding the lock")
     }
 
+    fn pause(&self) -> MutexGuard<'_, Pause> {
+        self.pause.lock().expect("no panic while holding the lock")
+    }
+
+    /// Waits as long as the run is paused, and returns whether it is to go on.
+    fn go_on(&self) -> bool {
+        while self.control.pause.load(Ordering::Relaxed) && !self.stopped() {
+            let mut p = self.pause();
+            if p.since.is_none() {
+                p.since = Some(Instant::now());
+                let reason = p.full.clone().unwrap_or(PauseReason::User);
+                (self.on_event)(Event::Paused(&reason));
+            }
+            drop(p);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut p = self.pause();
+        if let Some(since) = p.since.take() {
+            p.total += since.elapsed();
+            if !self.stopped() {
+                p.full = None;
+                // Much may have happened meanwhile.
+                self.source_checked.store(false, Ordering::Relaxed);
+                (self.on_event)(Event::Resumed);
+            }
+        }
+        !self.stopped()
+    }
+
+    /// The target is full. Returns whether to try again.
+    fn wait_for_space(&self, item: &PlanItem) -> bool {
+        if !self.control.attended
+            || self.job.behaviour.on_target_full != OnTargetFull::Pause
+            || self.stopped()
+        {
+            return false;
+        }
+        let available =
+            rustix::fs::fstatvfs(&self.root).map_or(0, |s| s.f_bavail.saturating_mul(s.f_frsize));
+        {
+            let mut p = self.pause();
+            // If another thread has already reported a pause, this is a part of it. Pausing
+            // again could come just after the user continued, and nobody would notice.
+            if p.since.is_none() {
+                p.full = Some(PauseReason::TargetFull {
+                    needed: item.bytes,
+                    available,
+                });
+                self.control.pause.store(true, Ordering::Relaxed);
+            }
+        }
+        self.go_on()
+    }
+
+    fn is_slow(&self) -> bool {
+        self.plan.write_mode.mode != SlowTarget::Off
+    }
+
+    fn slow(&self) -> MutexGuard<'_, Slow> {
+        self.slow.lock().expect("no panic while holding the lock")
+    }
+
+    fn block_size(&self) -> u64 {
+        u64::from(self.job.behaviour.slow_block_mib) << 20
+    }
+
+    /// Waits until a block of a file is on the device, and longer if that is exhausted.
+    fn flush_block(&self, dst: &File, bytes: u64) -> Result<(), Fail> {
+        let clock = Instant::now();
+        rustix::fs::fdatasync(dst).during("writing to the device")?;
+        let mut s = self.slow();
+        let Some(c) = s.detector.block(bytes, clock.elapsed()) else {
+            return Ok(());
+        };
+        let rate = |r: f64| format!("{}/s", human_bytes(r as u64));
+        if s.mode == SlowTarget::Bounded {
+            if self.plan.write_mode.automatic && s.detector.looks_like_smr() {
+                s.mode = SlowTarget::Smr;
+                (self.on_event)(Event::Note(&format!(
+                    "the target dropped from {} to {}, as disks with SMR do; from now on, \
+                     artsync waits when that happens. To make this permanent, set \
+                     behaviour.slow_target to \"smr\"",
+                    rate(c.best),
+                    rate(c.now)
+                )));
+            } else {
+                return Ok(());
+            }
+        }
+        if !s.detector.should_wait() {
+            if s.detector.gave_up() {
+                (self.on_event)(Event::Note(
+                    "waiting does not make the target faster; the run continues without",
+                ));
+            }
+            return Ok(());
+        }
+        let time = Duration::from_secs(self.job.behaviour.slow_pause_s.into());
+        (self.on_event)(Event::Note(&format!(
+            "target busy ({} instead of {}), waiting {} s",
+            rate(c.now),
+            rate(c.best),
+            time.as_secs()
+        )));
+        drop(s);
+        let clock = Instant::now();
+        self.control.target_busy.store(true, Ordering::Relaxed);
+        self.wait(time);
+        self.control.target_busy.store(false, Ordering::Relaxed);
+        self.slow().waited += clock.elapsed();
+        Ok(())
+    }
+
+    /// Small files are written together: waiting for each would take much longer.
+    fn flush_rest(&self, bytes: u64) -> Result<(), Fail> {
+        let mut s = self.slow();
+        s.unsynced += bytes;
+        if s.unsynced >= self.block_size() {
+            s.unsynced = 0;
+            rustix::fs::syncfs(&self.root).during("writing to the device")?;
+        }
+        Ok(())
+    }
+
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed) || self.control.cancel.load(Ordering::Relaxed)
     }
 
     fn abort(&self, reason: AbortReason) {
         self.stop.store(true, Ordering::Relaxed);
+        // Giving up while the target is full is not merely a wish of the user.
+        let reason = if reason == AbortReason::Cancelled && self.pause().full.is_some() {
+            AbortReason::TargetFull
+        } else {
+            reason
+        };
         self.state().aborted.get_or_insert(reason);
     }
 
@@ -443,7 +652,7 @@ impl Run<'_> {
             .unwrap_or(self.plan.items.len());
         let (changes, dir_ends) = self.plan.items.split_at(end);
         for group in changes.chunk_by(|a, b| is_file(a) && is_file(b)) {
-            if self.stopped() {
+            if !self.go_on() {
                 break;
             }
             // Directories may be created, renamed or removed between the groups.
@@ -469,13 +678,17 @@ impl Run<'_> {
     }
 
     fn copy_files(&self, items: &[PlanItem]) {
-        let threads = (self.job.behaviour.parallel_copies as usize)
-            .min(items.len())
-            .max(1);
+        let threads = if self.is_slow() {
+            1
+        } else {
+            (self.job.behaviour.parallel_copies as usize)
+                .min(items.len())
+                .max(1)
+        };
         let next = AtomicUsize::new(0);
         let work = || {
             let mut dirs = self.dirs();
-            while !self.stopped()
+            while self.go_on()
                 && let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed))
             {
                 self.item(item, &mut dirs);
@@ -500,12 +713,15 @@ impl Run<'_> {
             .expect("no panic while holding the lock")
             .clone_from(&item.rel_path);
         let mut tries_left = match item.action {
-            Action::CopyNew | Action::Overwrite => self.job.behaviour.retry,
+            Action::CopyNew | Action::Overwrite | Action::HardLink => self.job.behaviour.retry,
             _ => 0,
         };
         let result = loop {
             let before = self.control.bytes_done.load(Ordering::Relaxed);
             match self.execute_item(item, dirs) {
+                Err(e) if is_full(&e) && self.wait_for_space(item) => {
+                    self.control.bytes_done.store(before, Ordering::Relaxed);
+                }
                 Err(e) if tries_left > 0 && !self.is_fatal(&e) => {
                     tries_left -= 1;
                     // Approximate with parallel copies; only used for the display.
@@ -543,6 +759,10 @@ impl Run<'_> {
         }
         if !item.is_surplus_deletion() && item.action != Action::UpdateMeta {
             self.copy_failures.fetch_add(1, Ordering::Relaxed);
+            self.not_copied
+                .lock()
+                .expect("no panic while holding the lock")
+                .insert(item.rel_path.clone());
         }
         self.record_failure(Problem {
             action: Some(item.action.clone()),
@@ -585,6 +805,7 @@ impl Run<'_> {
                 Kind::Symlink { target } => self.create_link(item, target, dirs)?,
                 _ => self.copy_file(item, dirs)?,
             },
+            Action::HardLink => return self.hard_link(item, dirs),
             Action::UpdateMeta => {
                 let st = self.src_stat(rel)?;
                 let p = dirs.place(rel).during("opening the parent directory")?;
@@ -646,7 +867,7 @@ impl Run<'_> {
         // Not readable by others before the final permissions are set.
         let mode = Mode::from_raw_mode(if keep_mode { 0o600 } else { 0o666 });
         let dst = temp.create(mode).during("creating the temporary file")?;
-        let copied = self.copy_data(&src, &dst, &before)?;
+        let copied = self.copy_data(&src, &dst, &before, self.is_slow())?;
         let after = rustix::fs::fstat(&src).during("reading the source")?;
         let id = |s: &Stat| (s.st_size, s.st_mtime, s.st_mtime_nsec);
         let changed = id(&before) != id(&after) || copied != size(&before);
@@ -665,7 +886,7 @@ impl Run<'_> {
                 .during("keeping the permissions")?;
         }
         self.set_metadata(temp.place(), rel, &before)?;
-        self.replace(old.is_some(), temp, &place, rel)?;
+        self.replace(old.is_some(), temp, &place, item)?;
         // After closing and renaming: some network filesystems change the time then.
         if self.job.metadata.times || self.job.compare.method == CompareMethod::SizeMtime {
             let mut time = before;
@@ -702,7 +923,7 @@ impl Run<'_> {
     /// is overwritten.
     fn old_entry(&self, item: &PlanItem, place: &Place) -> Result<Option<Stat>, Fail> {
         match place.stat() {
-            Ok(st) if item.action == Action::Overwrite => Ok(Some(st)),
+            Ok(st) if item.replaces_entry() => Ok(Some(st)),
             Ok(_) => Err(Fail::Other(
                 "something with this name appeared in the target after planning".into(),
             )),
@@ -712,14 +933,86 @@ impl Run<'_> {
     }
 
     /// Puts the finished temporary entry in its place.
-    fn replace(&self, exists: bool, temp: Temp, place: &Place, rel: &Path) -> Result<(), Fail> {
+    fn replace(
+        &self,
+        exists: bool,
+        temp: Temp,
+        place: &Place,
+        item: &PlanItem,
+    ) -> Result<(), Fail> {
         if exists
+            && item.diff != DiffKind::Differs(DiffReasons::HARD_LINK)
             && self.job.delete.mode == DeleteMode::Versioned
             && self.job.delete.version_overwritten
         {
-            self.versions.keep_copy(self, place, rel)?;
+            self.versions.keep_copy(self, place, &item.rel_path)?;
         }
         temp.rename_to(place).during("renaming the temporary file")
+    }
+
+    /// Gives the file `link_to` another name. If that is not possible, the entry is copied
+    /// like any other file.
+    fn hard_link(&self, item: &PlanItem, dirs: &mut Dirs<'_>) -> Result<bool, Fail> {
+        let rel = &item.rel_path;
+        let first = item.link_to.as_deref().unwrap_or(rel);
+        let failed = |p: &Path| {
+            let set = self.not_copied.lock();
+            set.expect("no panic while holding the lock").contains(p)
+        };
+        if failed(first) {
+            return Err(Fail::Other(format!(
+                "it is linked to {}, which could not be copied",
+                show(first)
+            )));
+        }
+        // Still the same file in the source, and is it what the target contains?
+        let (a, b) = (self.src_stat(rel)?, self.src_stat(first)?);
+        let from = dirs.place(first).during("opening the parent directory")?;
+        let there = from.stat().during("reading the target")?;
+        let is_copy = (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+            && rustix::fs::FileType::from_raw_mode(there.st_mode).is_file()
+            && size(&there) == size(&a);
+        if is_copy {
+            let place = dirs.place(rel).during("opening the parent directory")?;
+            let old = self.old_entry(item, &place)?;
+            if old.is_some_and(|o| (o.st_dev, o.st_ino) == (there.st_dev, there.st_ino)) {
+                return Ok(true);
+            }
+            let temp = self.temp(&place);
+            let t = temp.place();
+            match rustix::fs::linkat(&from.dir, &from.name, &t.dir, &t.name, AtFlags::empty()) {
+                Ok(()) => {
+                    self.replace(old.is_some(), temp, &place, item)?;
+                    return Ok(true);
+                }
+                // Not supported, not permitted, too many links or another filesystem.
+                Err(
+                    e @ (Errno::PERM
+                    | Errno::OPNOTSUPP
+                    | Errno::NOSYS
+                    | Errno::INVAL
+                    | Errno::MLINK
+                    | Errno::XDEV),
+                ) => {
+                    if !self.links_refused.swap(true, Ordering::Relaxed) {
+                        self.warn(
+                            rel,
+                            format!(
+                                "creating a hard link: {e}; this and similar files are \
+                                 separate copies in the target"
+                            ),
+                        );
+                    }
+                    if item.diff == DiffKind::Differs(DiffReasons::HARD_LINK) {
+                        // The copy that is already there is up to date.
+                        return Ok(false);
+                    }
+                }
+                Err(e) => return Err(e).during("creating the hard link"),
+            }
+        }
+        self.copy_file(item, dirs)?;
+        Ok(true)
     }
 
     fn create_link(&self, item: &PlanItem, target: &Path, dirs: &mut Dirs<'_>) -> Result<(), Fail> {
@@ -733,7 +1026,7 @@ impl Run<'_> {
         self.set_metadata(t, rel, &st)?;
         // Not every filesystem stores times of links, and they are not compared.
         let _ = set_mtime(t, &st);
-        self.replace(old.is_some(), temp, &place, rel)
+        self.replace(old.is_some(), temp, &place, item)
     }
 
     /// Owner, permissions and extended attributes. Problems are only warnings, because the
@@ -793,7 +1086,13 @@ impl Run<'_> {
     }
 
     /// Copies the contents and returns their size.
-    pub(crate) fn copy_data(&self, src: &File, dst: &File, st: &Stat) -> Result<u64, Fail> {
+    pub(crate) fn copy_data(
+        &self,
+        src: &File,
+        dst: &File,
+        st: &Stat,
+        slow: bool,
+    ) -> Result<u64, Fail> {
         let len = size(st);
         // Shares the data on btrfs and XFS; fails at once everywhere else.
         if len > 0 && rustix::fs::ioctl_ficlone(dst, src).is_ok() {
@@ -805,6 +1104,8 @@ impl Run<'_> {
             src,
             dst,
             in_kernel: true,
+            block: slow.then(|| self.block_size()),
+            unsynced: 0,
             // Many files are empty; do not prepare a large buffer for them.
             buffer: vec![0; usize::try_from(len).unwrap_or(BUFFER).clamp(4096, BUFFER)],
         };
@@ -812,9 +1113,12 @@ impl Run<'_> {
         if u64::try_from(st.st_blocks).unwrap_or(0) * 512 < len
             && let Some(end) = copier.sparse(len)?
         {
+            copier.finish()?;
             return Ok(end);
         }
-        copier.range(0, u64::MAX)
+        let end = copier.range(0, u64::MAX)?;
+        copier.finish()?;
+        Ok(end)
     }
 
     fn delete(&self, item: &PlanItem, dirs: &mut Dirs<'_>) -> Result<bool, Fail> {
@@ -976,7 +1280,7 @@ impl Run<'_> {
             }
         }
         for item in items {
-            if self.stopped() {
+            if !self.go_on() {
                 return;
             }
             let rel = &item.rel_path;
@@ -1059,10 +1363,21 @@ struct Copier<'a> {
     src: &'a File,
     dst: &'a File,
     in_kernel: bool,
+    /// For slow targets: wait for the device after this many bytes.
+    block: Option<u64>,
+    /// Written since then.
+    unsynced: u64,
     buffer: Vec<u8>,
 }
 
 impl Copier<'_> {
+    fn finish(&mut self) -> Result<(), Fail> {
+        match self.block {
+            Some(_) if self.unsynced > 0 => self.run.flush_rest(self.unsynced),
+            _ => Ok(()),
+        }
+    }
+
     /// Copies only the parts that contain data. `None` if holes cannot be found.
     fn sparse(&mut self, len: u64) -> Result<Option<u64>, Fail> {
         use rustix::fs::SeekFrom::{Data, Hole};
@@ -1100,10 +1415,14 @@ impl Copier<'_> {
     fn range(&mut self, mut pos: u64, end: u64) -> Result<u64, Fail> {
         let start = pos;
         while pos < end {
-            if self.run.stopped() {
+            if !self.run.go_on() {
                 return Err(Fail::Cancelled);
             }
             let want = usize::try_from(end - pos).unwrap_or(usize::MAX).min(CHUNK);
+            let want = match self.block {
+                Some(b) => want.min(usize::try_from(b - self.unsynced).unwrap_or(want)),
+                None => want,
+            };
             let n = if self.in_kernel {
                 let (mut from, mut to) = (pos, pos);
                 match rustix::fs::copy_file_range(
@@ -1150,9 +1469,20 @@ impl Copier<'_> {
             }
             pos += n as u64;
             self.count(n as u64);
+            if let Some(block) = self.block {
+                self.unsynced += n as u64;
+                if self.unsynced >= block {
+                    self.run.flush_block(self.dst, self.unsynced)?;
+                    self.unsynced = 0;
+                }
+            }
         }
         Ok(pos)
     }
+}
+
+fn is_full(e: &Fail) -> bool {
+    matches!(e.errno(), Some(Errno::NOSPC | Errno::DQUOT))
 }
 
 /// A temporary entry that is removed unless it was renamed.
@@ -1222,7 +1552,8 @@ impl CopyData for Run<'_> {
 
     fn copy(&self, src: &File, dst: &File, st: &Stat) -> Result<u64, Fail> {
         let before = self.control.bytes_done.load(Ordering::Relaxed);
-        let r = self.copy_data(src, dst, st);
+        // The versions may be on another device.
+        let r = self.copy_data(src, dst, st, false);
         self.control.bytes_done.store(before, Ordering::Relaxed);
         r
     }

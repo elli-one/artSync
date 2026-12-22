@@ -1,0 +1,4 @@
+# Hard disks with shingled recording (SMR) that rewrite data on their own while idle.
+# Beginning of the model name as reported by `udevadm info` in ID_MODEL (with spaces
+# instead of underscores), one per line.
+WDC WD50NDZW-11BCSS1

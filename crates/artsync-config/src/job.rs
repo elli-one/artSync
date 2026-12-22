@@ -199,6 +199,21 @@ pub enum OnTargetFull {
     Abort,
 }
 
+/// How to write to targets that cannot keep up, e.g. USB hard disks with SMR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SlowTarget {
+    /// Normal writing through the cache of the system.
+    #[default]
+    Off,
+    /// Never more than one block that is not on the device yet; one file at a time.
+    Bounded,
+    /// Also wait when the disk collapses, and copy new files before changed ones.
+    Smr,
+    /// Decided by the device and its behaviour.
+    Auto,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BehaviourOptions {
@@ -208,6 +223,11 @@ pub struct BehaviourOptions {
     pub parallel_copies: u32,
     pub fsync: FsyncMode,
     pub on_target_full: OnTargetFull,
+    pub slow_target: SlowTarget,
+    /// Block size for slow targets.
+    pub slow_block_mib: u32,
+    /// Wait when a slow target collapses.
+    pub slow_pause_s: u32,
     pub retry: u32,
     pub retry_delay_s: u32,
 }
@@ -221,6 +241,9 @@ impl Default for BehaviourOptions {
             parallel_copies: 2,
             fsync: FsyncMode::EndOfRun,
             on_target_full: OnTargetFull::Pause,
+            slow_target: SlowTarget::Off,
+            slow_block_mib: 16,
+            slow_pause_s: 30,
             retry: 0,
             retry_delay_s: 5,
         }
@@ -243,11 +266,32 @@ impl Default for SafetyOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Hooks {
+    /// Shell commands run before source and target are scanned. If one fails, the run
+    /// does not start.
     pub pre: Vec<String>,
+    /// Shell commands run at the end, whatever the result.
     pub post: Vec<String>,
+    /// Each command is stopped after this time; 0 = no limit.
+    pub timeout_s: u32,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self {
+            pre: Vec::new(),
+            post: Vec::new(),
+            timeout_s: 3600,
+        }
+    }
+}
+
+impl Hooks {
+    pub fn is_empty(&self) -> bool {
+        self.pre.is_empty() && self.post.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -320,6 +364,9 @@ impl Job {
         }
         if self.behaviour.parallel_copies == 0 {
             p.push("behaviour.parallel_copies must be at least 1".into());
+        }
+        if !(1..=1024).contains(&self.behaviour.slow_block_mib) {
+            p.push("behaviour.slow_block_mib must be between 1 and 1024".into());
         }
         if self.safety.max_delete_percent > 100 {
             p.push("safety.max_delete_percent must be between 0 and 100".into());

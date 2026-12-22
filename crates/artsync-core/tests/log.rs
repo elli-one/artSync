@@ -44,7 +44,8 @@ impl Fixture {
             &ScanControl::default(),
         )
         .unwrap();
-        let log = RunLog::create(&self.logs(), &self.file, &plan).unwrap();
+        let log = RunLog::create(&self.logs(), &self.file, "group/job", &self.job).unwrap();
+        log.plan(&plan).unwrap();
         let mut r = execute(&plan, &self.job, &Allow::default(), control, &|e| {
             log.event(&e).unwrap();
         })
@@ -289,7 +290,8 @@ fn a_log_that_becomes_unwritable_is_reported() {
         &ScanControl::default(),
     )
     .unwrap();
-    let log = RunLog::create(&f.logs(), &f.file, &plan).unwrap();
+    let log = RunLog::create(&f.logs(), &f.file, "job", &f.job).unwrap();
+    log.plan(&plan).unwrap();
     let errors = std::sync::atomic::AtomicU32::new(0);
     let mut r = execute(
         &plan,

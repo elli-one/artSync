@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use artsync_config::{DeleteMode, Job, Paths, load_job, load_tree};
+use artsync_config::{DeleteMode, Job, Paths, SlowTarget, load_job, load_tree};
 use artsync_core::format::human_bytes;
 use artsync_core::history;
 use artsync_core::plan::Count;
@@ -191,6 +191,9 @@ pub fn print_paths(out: &mut impl Write, plan: &Plan) -> io::Result<()> {
     if let Some(s) = &plan.scan {
         writeln!(out, "  scan    {s}")?;
     }
+    if plan.write_mode.automatic || plan.write_mode.mode != SlowTarget::Off {
+        writeln!(out, "  writes  {}", plan.write_mode)?;
+    }
     writeln!(out)
 }
 
@@ -245,6 +248,7 @@ pub fn print_summary(out: &mut impl Write, plan: &Plan, color: bool) -> io::Resu
     line("create directories", s.create_dir, false)?;
     line("copy new", s.copy_new, true)?;
     line("overwrite", s.overwrite, true)?;
+    line("hard links", s.hard_link, false)?;
     line("update metadata", s.update_meta, false)?;
     line(&delete("files"), s.delete_file, true)?;
     line(&delete("directories"), s.delete_dir, false)?;
@@ -286,6 +290,7 @@ fn label(item: &PlanItem, mode: DeleteMode) -> (&'static str, &'static str) {
         Action::CopyNew if item.kind.is_symlink() => ("link", GREEN),
         Action::CopyNew => ("copy", GREEN),
         Action::Overwrite => ("overwrite", BLUE),
+        Action::HardLink => ("hardlink", BLUE),
         Action::UpdateMeta => ("metadata", CYAN),
         Action::SetDirTimes => ("dir time", CYAN),
         Action::RenameCase => ("rename", CYAN),
@@ -303,6 +308,10 @@ fn describe(item: &PlanItem) -> String {
         s = format!("{} → ", show(from));
     }
     s.push_str(&show(&item.rel_path));
+    if let Some(to) = &item.link_to {
+        s.push_str(" = ");
+        s.push_str(&show(to));
+    }
     match &item.kind {
         Kind::Dir => s.push('/'),
         Kind::Symlink { target } if matches!(item.action, Action::CopyNew | Action::Overwrite) => {

@@ -51,8 +51,8 @@ pub fn blockers(plan: &Plan, allow: &Allow) -> Vec<String> {
                 | SafetyWarning::TargetMissing
                 | SafetyWarning::ManyDeletions { .. }
                 | SafetyWarning::DeletionsPostponed { .. }
-                | SafetyWarning::HardlinksNotPreserved
-                | SafetyWarning::HooksNotExecuted
+                | SafetyWarning::HardLinksNotSupported { .. }
+                | SafetyWarning::HooksNotExecuted { .. }
                 | SafetyWarning::PermissionsNotSupported { .. }
                 | SafetyWarning::XattrsNotSupported { .. } => return None,
             };

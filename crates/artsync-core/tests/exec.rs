@@ -8,12 +8,12 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
-use artsync_config::{DeleteMode, FsyncMode, Job, TargetDevice};
-use artsync_core::exec::AbortReason;
+use artsync_config::{DeleteMode, FsyncMode, Job, OnTargetFull, SlowTarget, TargetDevice};
+use artsync_core::exec::{AbortReason, Event, PauseReason};
 use artsync_core::plan::{PlanError, SafetyWarning};
 use artsync_core::scan::ScanControl;
 use artsync_core::{
-    Allow, Plan, PlanOptions, Report, RunControl, RunError, RunStatus, execute, plan_job,
+    Allow, Kind, Plan, PlanOptions, Report, RunControl, RunError, RunStatus, execute, plan_job,
 };
 use tempfile::TempDir;
 
@@ -736,4 +736,190 @@ fn versions_on_another_filesystem() {
     let old = fs::metadata(dir.join("gone/sub/file")).unwrap();
     assert_eq!(old.mtime(), T0 as i64);
     assert_eq!(f.target(), ["changed", "x"]);
+}
+
+// ------------------------------------------------------------ hard links
+
+#[test]
+fn links_to_a_file_that_could_not_be_copied() {
+    if is_root() {
+        return;
+    }
+    let mut f = Fixture::new();
+    f.job.behaviour.hardlinks = true;
+    write(&f.src("a"), "new contents", T0 + 100);
+    fs::hard_link(f.src("a"), f.src("b")).unwrap();
+    write(&f.dst("a"), "old", T0);
+    write(&f.dst("b"), "older", T0);
+    write(&f.dst("surplus"), "x", T0);
+    let plan = f.plan();
+    chmod(&f.src("a"), 0);
+    let r = f.execute(&plan);
+    assert_eq!(r.failures.len(), 2, "{r:?}");
+    assert!(
+        r.failures[1]
+            .message
+            .contains("linked to a, which could not")
+    );
+    // Nothing old was linked, nothing deleted.
+    assert_eq!(fs::read_to_string(f.dst("b")).unwrap(), "older");
+    assert_eq!(f.target(), ["a", "b", "surplus"]);
+}
+
+#[test]
+fn a_link_that_was_replaced_after_planning_is_copied() {
+    let mut f = Fixture::new();
+    f.job.behaviour.hardlinks = true;
+    write(&f.src("a"), "one", T0);
+    fs::hard_link(f.src("a"), f.src("b")).unwrap();
+    let plan = f.plan();
+    fs::remove_file(f.src("b")).unwrap();
+    write(&f.src("b"), "two", T0);
+    let r = f.execute(&plan);
+    assert_eq!(r.status(), RunStatus::Success, "{r:?}");
+    assert_eq!(fs::read_to_string(f.dst("a")).unwrap(), "one");
+    assert_eq!(fs::read_to_string(f.dst("b")).unwrap(), "two");
+}
+
+// ------------------------------------------------------------ pause
+
+#[test]
+fn pausing_and_continuing() {
+    let f = Fixture::new();
+    for i in 0..20 {
+        write(&f.src(&format!("f{i}")), vec![1u8; 100_000], T0);
+    }
+    let plan = f.plan();
+    let control = RunControl::default();
+    control.pause.store(true, Ordering::Relaxed);
+    let events = std::sync::Mutex::new(Vec::new());
+    let r = std::thread::scope(|s| {
+        let run = s.spawn(|| {
+            execute(&plan, &f.job, &Allow::default(), &control, &|e| match e {
+                Event::Paused(why) => events.lock().unwrap().push(why.to_string()),
+                Event::Resumed => events.lock().unwrap().push("resumed".into()),
+                _ => {}
+            })
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(f.target().is_empty(), "nothing happens during a pause");
+        control.pause.store(false, Ordering::Relaxed);
+        run.join().unwrap().unwrap()
+    });
+    assert_eq!(r.status(), RunStatus::Success, "{r:?}");
+    assert_eq!(f.target().len(), 20);
+    assert!(r.paused >= Duration::from_millis(200) && r.paused <= r.duration);
+    assert_eq!(
+        events.into_inner().unwrap(),
+        ["paused by the user", "resumed"]
+    );
+}
+
+#[test]
+fn a_paused_run_can_be_cancelled() {
+    let f = Fixture::new();
+    write(&f.src("a"), "x", T0);
+    let plan = f.plan();
+    let control = RunControl::default();
+    control.pause.store(true, Ordering::Relaxed);
+    let r = execute(&plan, &f.job, &Allow::default(), &control, &|e| {
+        if matches!(e, Event::Paused(_)) {
+            control.cancel.store(true, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    assert_eq!(r.aborted, Some(AbortReason::Cancelled));
+    assert!(f.target().is_empty());
+}
+
+#[test]
+fn waiting_for_space() {
+    in_small_filesystem("waiting_for_space_inner");
+}
+
+#[test]
+#[ignore = "started by waiting_for_space"]
+fn waiting_for_space_inner() {
+    let Some(dir) = std::env::var_os("SMALL_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let mut f = Fixture::new();
+    f.job.target = dir;
+    write(&f.dst("surplus"), vec![1u8; 700 << 10], T0);
+    write(&f.src("b"), vec![2u8; 600 << 10], T0);
+    write(&f.src("c"), vec![2u8; 200 << 10], T0);
+    let mut plan = f.plan();
+    plan.warnings.clear();
+    let attended = || RunControl {
+        attended: true,
+        ..RunControl::default()
+    };
+
+    // The user gives up.
+    let control = attended();
+    let r = execute(&plan, &f.job, &Allow::default(), &control, &|e| {
+        if matches!(e, Event::Paused(PauseReason::TargetFull { .. })) {
+            control.cancel.store(true, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    assert_eq!(r.aborted, Some(AbortReason::TargetFull), "{r:?}");
+    assert!(!f.target().iter().any(|n| n.contains("tmp")));
+
+    // The job does not want to wait.
+    let _ = fs::remove_file(f.dst("c"));
+    f.job.behaviour.on_target_full = OnTargetFull::Abort;
+    let r = execute(&plan, &f.job, &Allow::default(), &attended(), &|_| {}).unwrap();
+    assert_eq!(r.aborted, Some(AbortReason::TargetFull), "{r:?}");
+
+    // The user makes room.
+    let _ = fs::remove_file(f.dst("c"));
+    f.job.behaviour.on_target_full = OnTargetFull::Pause;
+    let control = attended();
+    let r = execute(&plan, &f.job, &Allow::default(), &control, &|e| {
+        if matches!(e, Event::Paused(PauseReason::TargetFull { .. })) {
+            let _ = fs::remove_file(f.dst("surplus"));
+            control.pause.store(false, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    assert_eq!(r.status(), RunStatus::Success, "{r:?}");
+    assert_eq!(f.target(), ["b", "c"]);
+}
+
+// ------------------------------------------------------------ slow targets
+
+#[test]
+fn slow_targets_get_the_same_contents() {
+    for mode in [SlowTarget::Bounded, SlowTarget::Smr, SlowTarget::Auto] {
+        let mut f = Fixture::new();
+        f.job.behaviour.slow_target = mode;
+        f.job.behaviour.slow_block_mib = 1;
+        let data: Vec<u8> = (0..(5 << 20) + 123u32).map(|i| (i % 251) as u8).collect();
+        write(&f.src("a-old"), &data, T0);
+        write(&f.dst("a-old"), "x", T0);
+        write(&f.src("b-exact"), &data[..2 << 20], T0);
+        write(&f.src("c-empty"), "", T0);
+        for i in 0..30 {
+            write(&f.src(&format!("small/{i}")), &data[i..100_000], T0);
+        }
+        let sparse = File::create(f.src("d-sparse")).unwrap();
+        sparse.write_all_at(&data[..3 << 20], 7 << 20).unwrap();
+        sparse.set_len(20 << 20).unwrap();
+        let plan = f.plan();
+        let mut copies = plan.items.iter().filter(|i| i.kind == Kind::File);
+        let last = copies.next_back().unwrap();
+        // New files first; within them, the order of the directories.
+        let overwrite_last = last.rel_path == Path::new("a-old");
+        assert_eq!(overwrite_last, mode == SlowTarget::Smr, "{last:?}");
+        let r = f.execute(&plan);
+        assert_eq!(r.status(), RunStatus::Success, "{r:?}");
+        assert_eq!(names(&f.job.source), f.target());
+        for n in f.target() {
+            if f.src(&n).is_file() {
+                assert!(fs::read(f.src(&n)).unwrap() == fs::read(f.dst(&n)).unwrap());
+            }
+        }
+        assert!(!f.plan().summary.has_changes());
+    }
 }

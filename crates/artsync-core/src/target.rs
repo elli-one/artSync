@@ -23,6 +23,7 @@ pub struct TargetInfo {
     pub unix_permissions: bool,
     pub xattrs: bool,
     pub symlinks: bool,
+    pub hard_links: bool,
     /// Characters that cannot be part of a name (besides `/` and NUL).
     pub forbidden_chars: &'static str,
     /// Trailing dots of a name are dropped by the filesystem.
@@ -45,6 +46,7 @@ impl Default for TargetInfo {
             unix_permissions: true,
             xattrs: true,
             symlinks: true,
+            hard_links: true,
             forbidden_chars: "",
             strips_trailing_dots: false,
             max_file_size: None,
@@ -101,6 +103,7 @@ impl TargetInfo {
                 info.unix_permissions = false;
                 info.xattrs = false;
                 info.symlinks = false;
+                info.hard_links = false;
                 info.forbidden_chars = WINDOWS_CHARS;
                 info.strips_trailing_dots = !has("keep_last_dots");
                 if fs_type != "exfat" {
@@ -108,6 +111,8 @@ impl TargetInfo {
                 }
             }
             "cifs" | "smb3" => {
+                // Without the numbers of the server, links cannot be recognized again.
+                info.hard_links = !has("noserverino");
                 // With the POSIX/Unix extensions the server behaves like a Linux filesystem.
                 if !has("posix") && !has("unix") {
                     info.case_insensitive = true;
@@ -231,7 +236,7 @@ mod tests {
     #[test]
     fn properties_from_mount() {
         let i = TargetInfo::from_mount("exfat", "rw");
-        assert!(i.case_insensitive && !i.unix_permissions && !i.symlinks);
+        assert!(i.case_insensitive && !i.unix_permissions && !i.symlinks && !i.hard_links);
         assert!(i.name_problem(OsStr::new("a:b")).is_some());
         assert!(i.name_problem(OsStr::new("a.")).is_some());
         assert!(i.name_problem(OsStr::new("Größe.txt")).is_none());

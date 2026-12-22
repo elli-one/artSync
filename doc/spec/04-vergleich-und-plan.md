@@ -84,10 +84,23 @@ Liegt ein solcher Eintrag einem Eintrag der Quelle im Weg, ist das ein `Conflict
 3. Dateien kopieren / überschreiben (große Dateien optional zuerst oder zuletzt)
 4. Symlinks anlegen
 5. Metadaten von Dateien aktualisieren
-6. Dateien löschen
-7. Verzeichnisse löschen (bottom-up)
-8. Metadaten und mtimes von Verzeichnissen setzen (bottom-up, ganz zum Schluss: jede
+6. Hardlinks anlegen (`HardLink`)
+7. Dateien löschen
+8. Verzeichnisse löschen (bottom-up)
+9. Metadaten und mtimes von Verzeichnissen setzen (bottom-up, ganz zum Schluss: jede
    Änderung am Inhalt ändert die mtime, und die endgültigen Rechte könnten Änderungen verbieten)
+
+Bei `slow_target = smr` stehen neue Dateien vor überschriebenen.
+
+### Hardlinks
+
+- `hardlinks = true`: Der erste Name einer Datei wird kopiert, jeder weitere verlinkt. Der
+  Platzbedarf zählt sie nur einmal. Getrennte Kopien im Ziel werden zu Links.
+- Kann das Ziel keine Hardlinks (FAT, exFAT, CIFS mit `noserverino`), wird jede Datei einzeln
+  kopiert; der Plan weist darauf hin.
+- Unabhängig von der Einstellung: Hat eine Datei im Ziel weitere Namen, wird sie ersetzt und nie
+  an Ort und Stelle geändert, auch wenn nur Rechte oder Zeit abweichen. Ausnahme: Alle Namen
+  gehören zur selben Gruppe und werden gemeinsam geändert. Platz wird erst mit dem letzten Namen frei.
 
 ## Prüfungen vor der Ausführung
 

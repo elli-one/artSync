@@ -31,9 +31,11 @@ pub struct Record {
     pub copied: u64,
     pub overwritten: u64,
     pub deleted: u64,
-    /// Not present in the lines of older versions, like the next two.
+    /// Not present in the lines of older versions, like the next three.
     #[serde(default)]
     pub renamed: u64,
+    #[serde(default)]
+    pub hard_links: u64,
     #[serde(default)]
     pub meta_updated: u64,
     #[serde(default)]
@@ -66,6 +68,7 @@ impl Record {
             overwritten: d.overwrite.count,
             deleted: d.deletions(),
             renamed: d.rename_case.count,
+            hard_links: d.hard_link.count,
             meta_updated: d.update_meta.count,
             dir_times_set: d.set_dir_times.count,
             bytes: d.copy_new.bytes + d.overwrite.bytes,

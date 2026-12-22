@@ -1,10 +1,11 @@
 //! Turns a comparison into an ordered list of actions (see
 //! `doc/spec/04-vergleich-und-plan.md`). Nothing is executed here.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use artsync_config::{CompareMethod, DeleteMode, Job, OwnerMode, SymlinkMode};
+use artsync_config::{CompareMethod, DeleteMode, Job, OwnerMode, SlowTarget, SymlinkMode};
 use serde::Serialize;
 
 use crate::compare::{
@@ -16,7 +17,7 @@ use crate::filter::{Filter, FilterError};
 use crate::format::human_bytes;
 use crate::mounts::{Mounts, resolve};
 use crate::scan::{ScanControl, ScanError, ScanOptions, ScanResult, scan_with_control};
-use crate::storage::{ScanSetup, ScanThreads};
+use crate::storage::{ScanSetup, ScanThreads, WriteMode};
 use crate::target::TargetInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -27,6 +28,8 @@ pub enum Action {
     CopyNew,
     /// Copy the contents again (for symlinks: create the link again).
     Overwrite,
+    /// Create another name for the file `link_to` (`behaviour.hardlinks`).
+    HardLink,
     /// Adjust permissions, owner or attributes; for directories also the time.
     UpdateMeta,
     /// Set the time of a directory, because it differs or because the run changes it.
@@ -53,6 +56,12 @@ pub struct PlanItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub rename_from: Option<PathBuf>,
+    /// For `HardLink`: another name of the same file, which is in place by then.
+    #[serde(
+        serialize_with = "ser_opt_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub link_to: Option<PathBuf>,
     /// Type of the entry the action applies to.
     pub kind: Kind,
     pub diff: DiffKind,
@@ -70,9 +79,46 @@ pub struct PlanItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub makes_way_for: Option<PathBuf>,
+    /// The file in the target that loses this name.
+    #[serde(skip)]
+    pub(crate) removes: Option<Inode>,
+}
+
+/// A file in the target with several names. Its space is only released with the last one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Inode {
+    id: (u64, u64),
+    names: u64,
+    size: u64,
 }
 
 impl PlanItem {
+    fn releases(&mut self, e: &Entry) {
+        if e.nlink > 1 {
+            // Decided by `release_shared`.
+            self.removes = Some(Inode {
+                id: (e.dev, e.ino),
+                names: e.nlink,
+                size: e.size,
+            });
+        } else {
+            self.frees = e.size;
+        }
+    }
+
+    /// Is there an entry in the target that this item replaces?
+    pub(crate) fn replaces_entry(&self) -> bool {
+        self.action == Action::Overwrite
+            || (self.action == Action::HardLink && matches!(self.diff, DiffKind::Differs(_)))
+    }
+
+    /// Replaces an entry in the target by one with other contents.
+    pub fn overwrites(&self) -> bool {
+        self.action == Action::Overwrite
+            || (self.action == Action::HardLink
+                && matches!(self.diff, DiffKind::Differs(r) if r.intersects(DiffReasons::CONTENT)))
+    }
+
     /// Deletes something that is missing in the source (and does not merely make way).
     pub fn is_surplus_deletion(&self) -> bool {
         matches!(self.action, Action::DeleteFile | Action::DeleteDir)
@@ -99,6 +145,7 @@ pub struct PlanSummary {
     pub create_dir: Count,
     pub copy_new: Count,
     pub overwrite: Count,
+    pub hard_link: Count,
     pub update_meta: Count,
     pub set_dir_times: Count,
     pub rename_case: Count,
@@ -116,6 +163,7 @@ impl PlanSummary {
             Action::CreateDir => &mut self.create_dir,
             Action::CopyNew => &mut self.copy_new,
             Action::Overwrite => &mut self.overwrite,
+            Action::HardLink => &mut self.hard_link,
             Action::UpdateMeta => &mut self.update_meta,
             Action::SetDirTimes => &mut self.set_dir_times,
             Action::RenameCase => &mut self.rename_case,
@@ -137,6 +185,7 @@ impl PlanSummary {
             self.create_dir,
             self.copy_new,
             self.overwrite,
+            self.hard_link,
             self.update_meta,
             self.set_dir_times,
             self.rename_case,
@@ -189,10 +238,15 @@ pub enum SafetyWarning {
         errors: u64,
         conflicts: u64,
     },
-    /// `behaviour.hardlinks` is not implemented yet.
-    HardlinksNotPreserved,
-    /// Hooks are not implemented yet.
-    HooksNotExecuted,
+    /// `behaviour.hardlinks` is set, but the target cannot store them.
+    HardLinksNotSupported {
+        fs_type: String,
+    },
+    /// The job has commands, which only a run executes.
+    HooksNotExecuted {
+        pre: Vec<String>,
+        post: Vec<String>,
+    },
     /// More than `safety.max_delete_percent` of the target would be deleted.
     ManyDeletions {
         deletions: u64,
@@ -285,11 +339,21 @@ impl std::fmt::Display for SafetyWarning {
                 "nothing will be deleted, because not everything in the source can be copied \
                  ({errors} read errors, {conflicts} conflicts)"
             ),
-            Self::HardlinksNotPreserved => f.write_str(
-                "hard links are not supported yet; each one is copied as a separate file",
+            Self::HardLinksNotSupported { fs_type } => write!(
+                f,
+                "{fs_type} does not support hard links (or does not number its files); \
+                 each one is copied as a separate file"
             ),
-            Self::HooksNotExecuted => {
-                f.write_str("hooks are not supported yet and are not executed")
+            Self::HooksNotExecuted { pre, post } => {
+                f.write_str("commands of the job, which `plan` does not execute:")?;
+                if !pre.is_empty() {
+                    write!(f, " before the scan: {}", crate::hooks::list(pre))?;
+                }
+                if !post.is_empty() {
+                    let sep = if pre.is_empty() { "" } else { ";" };
+                    write!(f, "{sep} after the run: {}", crate::hooks::list(post))?;
+                }
+                Ok(())
             }
             Self::ManyDeletions {
                 deletions,
@@ -380,6 +444,7 @@ pub struct Plan {
     pub(crate) info: TargetInfo,
     /// How the directories were scanned.
     pub scan: Option<ScanSetup>,
+    pub write_mode: WriteMode,
     /// The directories that were scanned; the executor refuses to work on others.
     #[serde(skip)]
     pub(crate) roots: Option<Roots>,
@@ -561,7 +626,16 @@ pub fn plan_job(
         path: job.target.clone(),
         source,
     })?;
-    let mut plan = build_plan_in_order(job_id, job, &src, &dst, &info, opts.delete_first);
+    let write_mode = WriteMode::choose(job.behaviour.slow_target, &existing, &mounts);
+    let mut plan = build_plan_in_order(
+        job_id,
+        job,
+        &src,
+        &dst,
+        &info,
+        opts.delete_first,
+        write_mode,
+    );
     if target_missing {
         plan.warnings.insert(0, SafetyWarning::TargetMissing);
     }
@@ -674,7 +748,8 @@ pub fn build_plan(
     dst: &ScanResult,
     info: &TargetInfo,
 ) -> Plan {
-    build_plan_in_order(job_id, job, src, dst, info, false)
+    let mode = WriteMode::specified(job.behaviour.slow_target);
+    build_plan_in_order(job_id, job, src, dst, info, false, mode)
 }
 
 fn build_plan_in_order(
@@ -684,12 +759,17 @@ fn build_plan_in_order(
     dst: &ScanResult,
     info: &TargetInfo,
     delete_first: bool,
+    write_mode: WriteMode,
 ) -> Plan {
     let comparison = compare(src, dst, &compare_options(job, info));
     let (mut items, equal) = Planner::new(job, info).run(&comparison);
+    if write_mode.mode == SlowTarget::Smr {
+        new_files_first(&mut items);
+    }
     if delete_first {
         items = deletions_first(items);
     }
+    release_shared(&mut items);
 
     let mut summary = PlanSummary {
         equal,
@@ -733,11 +813,16 @@ fn build_plan_in_order(
             conflicts,
         });
     }
-    if job.behaviour.hardlinks {
-        warnings.push(SafetyWarning::HardlinksNotPreserved);
+    if job.behaviour.hardlinks && !info.hard_links {
+        warnings.push(SafetyWarning::HardLinksNotSupported {
+            fs_type: info.fs_type.clone(),
+        });
     }
-    if !job.hooks.pre.is_empty() || !job.hooks.post.is_empty() {
-        warnings.push(SafetyWarning::HooksNotExecuted);
+    if !job.hooks.is_empty() {
+        warnings.push(SafetyWarning::HooksNotExecuted {
+            pre: job.hooks.pre.clone(),
+            post: job.hooks.post.clone(),
+        });
     }
     let m = &job.metadata;
     if !info.unix_permissions && (m.mode || m.owner != OwnerMode::Never) {
@@ -773,7 +858,20 @@ fn build_plan_in_order(
         temp_files: dst.temp_files.clone(),
         info: info.clone(),
         scan: None,
+        write_mode,
         roots: None,
+    }
+}
+
+/// Overwriting is the most expensive thing for a disk with SMR; it comes after what fits
+/// into the buffer.
+fn new_files_first(items: &mut [PlanItem]) {
+    let is_file = |i: &PlanItem| {
+        i.kind == Kind::File && matches!(i.action, Action::CopyNew | Action::Overwrite)
+    };
+    for group in items.chunk_by_mut(|a, b| is_file(a) && is_file(b)) {
+        // Keeps the order otherwise.
+        group.sort_by_key(|i| i.action == Action::Overwrite);
     }
 }
 
@@ -787,6 +885,7 @@ fn deletions_first(items: Vec<PlanItem>) -> Vec<PlanItem> {
         rest.into_iter().partition(PlanItem::is_surplus_deletion);
     out.extend(deletions);
     out.extend(rest);
+    release_shared(&mut out);
     out
 }
 
@@ -865,6 +964,8 @@ struct Steps {
     create_dirs: Vec<PlanItem>,
     files: Vec<PlanItem>,
     symlinks: Vec<PlanItem>,
+    /// After the files they refer to.
+    hard_links: Vec<PlanItem>,
     metadata: Vec<PlanItem>,
     delete_files: Vec<PlanItem>,
     delete_dirs: Vec<PlanItem>,
@@ -911,6 +1012,8 @@ impl<'j> Planner<'j> {
 
         let mut steps = Steps::default();
         let mut equal = 0;
+        let shared = self.shared_files(diffs);
+        let mut linked: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
         for (i, d) in diffs.iter().enumerate() {
             if d.parent.is_some_and(|p| state[p].blocked) {
                 state[i].blocked = true;
@@ -939,6 +1042,19 @@ impl<'j> Planner<'j> {
                 steps.not_executed.push(item(d, Action::Conflict(why)));
                 continue;
             }
+            if let Some(id) = d
+                .src
+                .map(|s| (s.dev, s.ino))
+                .filter(|id| shared.contains(id))
+            {
+                if let DiffKind::TypeMismatch { .. } = &d.diff {
+                    state[i].makes_way = Some(i);
+                    self.delete(d, state[i].kept, Some(&d.rel_path), &mut steps);
+                }
+                // Decided when all names are known.
+                linked.entry(id).or_default().push(i);
+                continue;
+            }
             let touches_parent = match &d.diff {
                 DiffKind::Equal => {
                     equal += 1;
@@ -965,6 +1081,18 @@ impl<'j> Planner<'j> {
                 state[p].touched = true;
             }
         }
+        // In a fixed order, so the same situation always leads to the same plan.
+        let mut linked: Vec<_> = linked.into_values().collect();
+        linked.sort_unstable();
+        for names in &linked {
+            self.link(diffs, names, &mut state, &mut steps, &mut equal);
+        }
+        if !linked.is_empty() {
+            // Keep the files of a directory together.
+            for step in [&mut steps.files, &mut steps.hard_links] {
+                step.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            }
+        }
         for (d, state) in diffs.iter().zip(&state) {
             if !state.blocked {
                 self.finish_dir(d, state.touched, &mut steps);
@@ -981,6 +1109,7 @@ impl<'j> Planner<'j> {
             steps.files,
             steps.symlinks,
             steps.metadata,
+            steps.hard_links,
             steps.delete_files,
             steps.delete_dirs,
             steps.dir_metadata,
@@ -988,6 +1117,109 @@ impl<'j> Planner<'j> {
         ]
         .concat();
         (items, equal)
+    }
+
+    /// The files in the source with several names that are to be linked in the target, too.
+    fn shared_files(&self, diffs: &[DiffItem<'_>]) -> HashSet<(u64, u64)> {
+        if !self.job.behaviour.hardlinks || !self.info.hard_links {
+            return HashSet::new();
+        }
+        let mut seen = HashSet::new();
+        let files = diffs.iter().filter_map(|d| d.src);
+        files
+            .filter(|s| s.kind == Kind::File && s.nlink > 1)
+            .map(|s| (s.dev, s.ino))
+            .filter(|id| !seen.insert(*id))
+            .collect()
+    }
+
+    /// Plans the names of one file in the source: one of them is brought up to date like
+    /// any other file, the others become links to it.
+    fn link(
+        &self,
+        diffs: &[DiffItem<'_>],
+        names: &[usize],
+        state: &mut [State],
+        steps: &mut Steps,
+        equal: &mut u64,
+    ) {
+        let reasons = |i: usize| match diffs[i].diff {
+            DiffKind::Equal => Some(DiffReasons::empty()),
+            DiffKind::Differs(r) if !r.intersects(DiffReasons::CONTENT) => Some(r),
+            _ => None,
+        };
+        let inode = |i: usize| diffs[i].dst.map(|d| (d.dev, d.ino));
+        // How many of the names already belong to this file in the target?
+        let mut used: HashMap<(u64, u64), u64> = HashMap::new();
+        for &i in names {
+            if reasons(i).is_some()
+                && let Some(id) = inode(i)
+            {
+                *used.entry(id).or_default() += 1;
+            }
+        }
+        // The file that needs the fewest changes.
+        let best = names
+            .iter()
+            .copied()
+            .filter_map(|i| {
+                let n = used.get(&inode(i)?)?;
+                let changes = reasons(i)?.intersects(DiffReasons::METADATA);
+                Some((std::cmp::Reverse(*n), changes, i))
+            })
+            .min();
+        let first = best.map_or(names[0], |(_, _, i)| i);
+        // Set if the target already contains the right file.
+        let mut kept = best.and(inode(first));
+        if reasons(first).is_some_and(|r| r.intersects(DiffReasons::METADATA))
+            && diffs[first].dst.map(|d| d.nlink) != kept.and_then(|id| used.get(&id).copied())
+        {
+            // It has more names, which must not change; `update` replaces it.
+            kept = None;
+        }
+        for &i in names {
+            let d = &diffs[i];
+            let changed = if i == first {
+                match d.diff {
+                    DiffKind::Equal => {
+                        *equal += 1;
+                        false
+                    }
+                    DiffKind::Differs(r) => self.update_file(d, r, kept.is_some(), steps),
+                    _ => {
+                        self.create(d, steps);
+                        true
+                    }
+                }
+            } else {
+                let mut renamed = false;
+                if let DiffKind::Differs(r) = d.diff {
+                    renamed = self.rename(d, r, steps);
+                }
+                if kept.is_some() && reasons(i).is_some() && inode(i) == kept {
+                    *equal += u64::from(!renamed);
+                    renamed
+                } else {
+                    let mut it = item(d, Action::HardLink);
+                    it.link_to = Some(diffs[first].rel_path.clone());
+                    match d.diff {
+                        DiffKind::Equal => it.diff = DiffKind::Differs(DiffReasons::HARD_LINK),
+                        DiffKind::Differs(r) => {
+                            it.diff = DiffKind::Differs(r | DiffReasons::HARD_LINK);
+                        }
+                        _ => {}
+                    }
+                    if matches!(it.diff, DiffKind::Differs(_)) {
+                        self.replaces(d, &mut it);
+                    }
+                    steps.hard_links.push(it);
+                    true
+                }
+            };
+            if changed && let Some(p) = d.parent {
+                state[p].touched = true;
+            }
+        }
     }
 
     /// Determines which target entries have to stay. A directory stays as soon as
@@ -1098,7 +1330,7 @@ impl<'j> Planner<'j> {
         } else {
             it.bytes = dst.size;
             if self.job.delete.mode == DeleteMode::Delete {
-                it.frees = freed_by(dst);
+                it.releases(dst);
             }
         }
         if makes_way_for.is_some() {
@@ -1113,9 +1345,17 @@ impl<'j> Planner<'j> {
 
     /// Returns whether the parent directory is changed.
     fn update(&self, d: &DiffItem<'_>, reasons: DiffReasons, steps: &mut Steps) -> bool {
-        let (Some(src), Some(dst)) = (d.src, d.dst) else {
-            return false;
-        };
+        if d.src.is_some_and(|s| s.kind.is_dir()) {
+            // Everything else is done in `finish_dir`.
+            return self.rename(d, reasons, steps);
+        }
+        // Permissions and owner belong to the file, not to the name: they would change for
+        // all other names, too, wherever they are.
+        let only_name = d.dst.is_some_and(|e| e.kind != Kind::File || e.nlink <= 1);
+        self.update_file(d, reasons, only_name, steps)
+    }
+
+    fn rename(&self, d: &DiffItem<'_>, reasons: DiffReasons, steps: &mut Steps) -> bool {
         let renamed = reasons.contains(DiffReasons::NAME_CASE);
         if renamed {
             steps.renames.push(PlanItem {
@@ -1123,18 +1363,37 @@ impl<'j> Planner<'j> {
                 ..item(d, Action::RenameCase)
             });
         }
-        if src.kind.is_dir() {
-            // Everything else is done in `finish_dir`.
-            return renamed;
+        renamed
+    }
+
+    /// The entry in the target loses its contents (or at least this name).
+    fn replaces(&self, d: &DiffItem<'_>, it: &mut PlanItem) {
+        let keeps_old =
+            self.job.delete.mode == DeleteMode::Versioned && self.job.delete.version_overwritten;
+        if !keeps_old && let Some(dst) = d.dst {
+            it.releases(dst);
         }
-        if reasons.intersects(DiffReasons::CONTENT) {
-            let keeps_old = self.job.delete.mode == DeleteMode::Versioned
-                && self.job.delete.version_overwritten;
-            let it = PlanItem {
+    }
+
+    /// `in_place`: the metadata of the existing file may be changed. Otherwise, the file is
+    /// replaced.
+    fn update_file(
+        &self,
+        d: &DiffItem<'_>,
+        reasons: DiffReasons,
+        in_place: bool,
+        steps: &mut Steps,
+    ) -> bool {
+        let Some(src) = d.src else { return false };
+        let renamed = self.rename(d, reasons, steps);
+        if reasons.intersects(DiffReasons::CONTENT)
+            || (reasons.intersects(DiffReasons::METADATA) && !in_place)
+        {
+            let mut it = PlanItem {
                 bytes: src.size,
-                frees: if keeps_old { 0 } else { freed_by(dst) },
                 ..item(d, Action::Overwrite)
             };
+            self.replaces(d, &mut it);
             if src.kind.is_symlink() {
                 steps.symlinks.push(it);
             } else {
@@ -1173,6 +1432,7 @@ fn item(d: &DiffItem<'_>, action: Action) -> PlanItem {
     PlanItem {
         rel_path: d.rel_path.clone(),
         rename_from: None,
+        link_to: None,
         kind: d
             .src
             .or(d.dst)
@@ -1183,12 +1443,20 @@ fn item(d: &DiffItem<'_>, action: Action) -> PlanItem {
         bytes: 0,
         frees: 0,
         makes_way_for: None,
+        removes: None,
     }
 }
 
-/// Removing one of several hard links does not free anything.
-fn freed_by(e: &Entry) -> u64 {
-    if e.nlink > 1 { 0 } else { e.size }
+/// Removing one of several names of a file does not free anything, except for the last one.
+fn release_shared(items: &mut [PlanItem]) {
+    let mut removed: HashMap<(u64, u64), u64> = HashMap::new();
+    for item in items {
+        if let Some(inode) = item.removes {
+            let n = removed.entry(inode.id).or_default();
+            *n += 1;
+            item.frees = if *n == inode.names { inode.size } else { 0 };
+        }
+    }
 }
 
 /// Goes through the plan in order of execution and determines the highest demand.

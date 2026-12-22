@@ -161,6 +161,18 @@ Format: Frage · Optionen · **Entscheidung** · Umsetzung
 27. **Platz reicht nur, wenn zuerst gelöscht wird:**
     **Entscheidung:** Der Lauf startet nicht; `--delete-first` löscht bewusst vor dem Kopieren.
 
+28. **Wann läuft ein `pre`-Hook?**
+    **Entscheidung:** vor dem Scan. Zwei Bestätigungen: zuerst die Befehle, dann der Plan.
+    Umsetzung: 05, „Hooks“.
+
+29. **Hooks bei `run --yes`?**
+    **Entscheidung:** nur mit zusätzlichem `--allow-hooks`; sonst werden die Befehle gezeigt und
+    nichts geändert.
+
+30. **Wann läuft ein `post`-Hook?**
+    **Entscheidung:** immer, auch nach Fehlern, nach Abbruch und wenn der Lauf nach dem
+    `pre`-Hook nicht startet. Das Ergebnis steht in `ARTSYNC_STATUS`.
+
 ## Ergänzungen
 
 <!-- Platz für eigene Fragen -->

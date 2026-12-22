@@ -19,8 +19,8 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use artsync_config::SymlinkMode;
@@ -179,7 +179,7 @@ impl ScanResult {
 #[derive(Debug, Default)]
 pub struct ScanControl {
     pub entries_seen: AtomicU64,
-    pub cancel: AtomicBool,
+    pub cancel: Arc<AtomicBool>,
 }
 
 struct Ctx<'a> {

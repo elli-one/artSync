@@ -31,6 +31,19 @@ pub fn show(path: &Path) -> String {
     out
 }
 
+/// Shows a text, e.g. a command, in one line and with nothing hidden in it.
+pub fn visible(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_deceptive(c) && c != '\t' {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Breaks the line, is invisible or changes the direction of the text around it.
 fn is_deceptive(c: char) -> bool {
     c.is_control()

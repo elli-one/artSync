@@ -15,7 +15,7 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | 0 | Workspace, job model (JSON), validation | done |
 | 1 | Filters (glob + FreeFileSync syntax), parallel sorted scanner, `artsync scan` | first version, benchmarks on real data pending |
 | 2 | Compare, plan (dry run), `artsync plan` | done |
-| 3 | Execution, safety rules, versions, history, `artsync run` | usable; modes for slow targets and pause are open |
+| 3 | Execution, safety rules, versions, history, `artsync run` | done; values for slow targets not measured yet |
 | 4 | Import of FreeFileSync jobs (`artsync import ffs`, brought forward) | done, the rest of phase 4 is open |
 | 3b+ | Fast mode, GUI | open |
 
@@ -68,6 +68,7 @@ target/release/artsync plan path/to/job.json --json
 # Ctrl-C stops cleanly; the next run does the rest.
 target/release/artsync run NAS-Backup/NAS-development
 target/release/artsync run path/to/job.json --yes      # do not ask, for scripts
+target/release/artsync run path/to/job.json --yes --allow-hooks   # job with commands
 
 # Table of all jobs (default: ~/.config/artsync/jobs): name, source, target, last run
 # with its result; a dry run does not count.
@@ -107,6 +108,61 @@ run. Files are written to a temporary file and renamed, so an interruption never
 half-written file under its final name. The history of all runs is in
 `~/.local/state/artsync/history.jsonl`.
 
+## Pausing
+
+In a terminal, `p` + Enter pauses a run and Enter continues it. If the target is full, the run
+pauses too, so that you can make room (`behaviour.on_target_full = "pause"`, the default).
+With `--yes` or without a terminal, a run never waits: a full target aborts it.
+
+## Commands of a job (hooks)
+
+`hooks.pre` and `hooks.post` are lists of shell commands. Imported FreeFileSync jobs may
+contain some. `plan` only shows them. `run` shows them and asks before the first one is
+executed; scripts need `--allow-hooks` in addition to `--yes`. `--no-hooks` runs the job
+without them.
+
+- `pre` runs before source and target are scanned, so it can mount a drive or write a dump.
+  All safety checks come afterwards. If a command fails, the run does not start.
+- `post` runs at the end in any case, even if the run failed, was cancelled or did not start
+  after `pre`. A failed command there makes the result at least "warnings".
+- The commands are run by `/bin/sh` in `/`, without a terminal and input. A command is stopped
+  after `hooks.timeout_s` seconds (default 3600, 0 = no limit) or with Ctrl+C.
+- `{date}` is replaced by the start time (`2026-12-22_153000`). Variables: `ARTSYNC_JOB`,
+  `ARTSYNC_JOB_FILE`, `ARTSYNC_SOURCE`, `ARTSYNC_TARGET`, `ARTSYNC_HOOK` (`pre` or `post`) and,
+  for `post`, `ARTSYNC_STATUS` (`success`, `warnings`, `failed`, `aborted`, `not_started`).
+
+Output and result are in the log.
+
+## Hard links
+
+With `behaviour.hardlinks = true`, files that are hard links of each other in the source become
+hard links in the target. If the target does not support them (FAT, exFAT, some network
+shares), they are copied separately. Whatever the setting, overwriting a file never changes
+other files in the target that are linked to it.
+
+## Slow targets
+
+USB hard disks, above all those with shingled recording (SMR), cannot keep up with the cache of
+the system. `behaviour.slow_target` limits how much is waiting to be written:
+
+| Value | Behaviour |
+|---|---|
+| `off` | normal writing (default) |
+| `bounded` | waits for the disk after each block (`slow_block_mib`, 16); one file at a time |
+| `smr` | also pauses when the disk collapses (`slow_pause_s`, 30); new files before changed ones |
+| `auto` | known SMR disk: `smr`; other USB hard disk: `bounded`, and `smr` if it collapses; else `off` |
+
+**The thresholds for a collapse are cautious guesses and have not been measured on a real disk.**
+Known SMR disks are listed in `crates/artsync-core/src/smr-models.txt`.
+
+Independent of artsync, Linux 6.2 and newer can limit the cache of one device (as root, until
+it is unplugged; `MAJ:MIN` as shown by `lsblk`):
+
+```sh
+echo 1 > /sys/class/bdi/MAJ:MIN/strict_limit
+echo 268435456 > /sys/class/bdi/MAJ:MIN/max_bytes
+```
+
 ## Threads
 
 Without `--threads`, the storage decides how many threads scan it, separately for source and
@@ -124,7 +180,8 @@ back to the disks; a single hard disk among them is enough to count as one. If s
 are on the same hard disk, they are scanned one after the other. Some USB adapters report an SSD
 as a hard disk; if the SSD does not reveal itself otherwise, use `--threads`.
 
-Copying uses `behaviour.parallel_copies` of the job (default 2), whatever the storage.
+Copying uses `behaviour.parallel_copies` of the job (default 2), whatever the storage, but one
+at a time for slow targets.
 
 ## Logs
 

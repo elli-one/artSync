@@ -23,7 +23,7 @@ th,td{text-align:left;vertical-align:top;padding:.15rem 1rem .15rem 0}th{font-we
 .dim{color:#666}summary{cursor:pointer;font-weight:600;margin-top:1rem}\
 .status{padding:.1rem .6rem;border-radius:.3rem;color:#fff}\
 .success{background:#287233}.warnings{background:#9a6200}\
-.failed,.aborted,.interrupted{background:#b3261e}\
+.failed,.aborted,.interrupted,.not_started{background:#b3261e}\
 @media(prefers-color-scheme:dark){body{color:#ddd;background:#1b1b1b}.dim{color:#999}}";
 
 struct Section {
@@ -35,7 +35,7 @@ struct Section {
     rows: Vec<String>,
 }
 
-const SECTIONS: [(&str, bool, bool); 13] = [
+const SECTIONS: [(&str, bool, bool); 16] = [
     ("Errors", true, true),
     ("Conflicts (not processed)", true, true),
     ("Warnings", true, true),
@@ -49,6 +49,9 @@ const SECTIONS: [(&str, bool, bool); 13] = [
     ("Directory times set", false, false),
     ("Skipped", false, false),
     ("Cleaned up", false, false),
+    ("Hard links created", false, false),
+    ("Pauses and notes", false, true),
+    ("Commands", true, true),
 ];
 
 fn section_of(v: &Value) -> Option<usize> {
@@ -56,6 +59,8 @@ fn section_of(v: &Value) -> Option<usize> {
         ("failed", _) => 0,
         ("conflict", _) => 1,
         ("warning", _) => 2,
+        ("paused" | "resumed" | "note", _) => 14,
+        ("hook", _) => 15,
         ("postponed", _) => 5,
         ("skipped", _) => 11,
         ("temp_removed" | "versions_expired", _) => 12,
@@ -63,6 +68,15 @@ fn section_of(v: &Value) -> Option<usize> {
             "delete_file" | "delete_dir" => 3,
             "overwrite" => 4,
             "copy_new" => 6,
+            // Another name of the new contents.
+            "hard_link"
+                if v["reasons"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|r| r == "size" || r == "mtime")) =>
+            {
+                4
+            }
+            "hard_link" => 13,
             "rename_case" => 7,
             "create_dir" => 8,
             "update_meta" => 9,
@@ -98,6 +112,14 @@ pub(crate) fn render(jsonl: &Path) -> io::Result<PathBuf> {
         last_time = time(&v["time"]).or(last_time);
         match v["event"].as_str() {
             Some("start") => start = v,
+            // Older logs have everything in the first line.
+            Some("plan") => {
+                if let (Some(s), Value::Object(p)) = (start.as_object_mut(), v) {
+                    for (k, v) in p {
+                        s.entry(k).or_insert(v);
+                    }
+                }
+            }
             Some("end") => end = v,
             Some("versions_in") => versions = shown_path(&v, "path"),
             _ => {
@@ -189,6 +211,9 @@ fn head(
     if let Some(s) = start["scan_text"].as_str() {
         line("Scan", s.to_owned())?;
     }
+    if let Some(s) = start["write_mode"].as_str() {
+        line("Writing", s.to_owned())?;
+    }
     let started = time(&start["started"]);
     if let Some(t) = started {
         line("Start", local(t))?;
@@ -199,13 +224,22 @@ fn head(
         None => {}
     }
     if let Some(ms) = end["duration_ms"].as_u64() {
+        let paused = end["paused_ms"].as_u64().unwrap_or(0);
         let secs = ms as f64 / 1000.0;
         let bytes = |key: &str| end["done"][key]["bytes"].as_u64().unwrap_or(0);
-        let rate = (bytes("copy_new") + bytes("overwrite")) as f64 / secs.max(0.001);
+        let rate = (bytes("copy_new") + bytes("overwrite")) as f64
+            / (ms.saturating_sub(paused) as f64 / 1000.0).max(0.001);
         line(
             "Duration",
             format!("{secs:.1} s, {}/s", human_bytes(rate as u64)),
         )?;
+        if paused > 0 {
+            line("Paused", format!("{:.1} s", paused as f64 / 1000.0))?;
+        }
+        let waited = end["waited_ms"].as_u64().unwrap_or(0);
+        if waited > 0 {
+            line("Target busy", format!("{:.1} s", waited as f64 / 1000.0))?;
+        }
     }
     if let Some(v) = versions {
         line("Versions", v.to_owned())?;
@@ -225,6 +259,7 @@ fn head(
     for (label, key, sized) in [
         ("Copied", "copy_new", true),
         ("Overwritten", "overwrite", true),
+        ("Hard links created", "hard_link", false),
         ("Files deleted", "delete_file", true),
         ("Directories deleted", "delete_dir", false),
         ("Renamed", "rename_case", false),
@@ -272,9 +307,15 @@ fn section(out: &mut impl Write, s: &Section, jsonl: &Path) -> io::Result<()> {
 }
 
 fn row(v: &Value) -> String {
+    if v["event"] == "hook" {
+        return hook_row(v);
+    }
     let mut path = shown_path(v, "path").unwrap_or_default();
     if let Some(from) = shown_path(v, "rename_from") {
         path = format!("{from} → {path}");
+    }
+    if let Some(to) = shown_path(v, "link_to") {
+        path = format!("{path} = {to}");
     }
     if v["kind"] == "dir" {
         path.push('/');
@@ -292,8 +333,15 @@ fn row(v: &Value) -> String {
         if let Some(e) = v["errno"].as_i64() {
             info.push(format!("errno {e}"));
         }
+    } else if v["event"] == "resumed" {
+        info.push("continued".into());
     } else if v["kind"] == "file" {
         info.push(human_bytes(v["bytes"].as_u64().unwrap_or(0)));
+    }
+    if matches!(v["event"].as_str(), Some("paused" | "resumed" | "note"))
+        && let Some(t) = time(&v["time"])
+    {
+        info.insert(0, local(t));
     }
     let reasons = v["reasons"].as_array().into_iter().flatten();
     let reasons: Vec<_> = reasons.filter_map(Value::as_str).collect();
@@ -306,6 +354,21 @@ fn row(v: &Value) -> String {
     } else {
         format!("<tr><td class=p>{}<td class=dim>{info}</tr>", escape(&path))
     }
+}
+
+fn hook_row(v: &Value) -> String {
+    let text = |key: &str| escape(v[key].as_str().unwrap_or_default());
+    let mut output = text("output");
+    if v["shortened"] == true {
+        output = format!("… (only the end)\n{output}");
+    }
+    format!(
+        "<tr><td class=p>{}<td class=dim>{}: {}, {:.1} s<div class=p>{output}</div></tr>",
+        text("command"),
+        text("phase"),
+        text("message"),
+        v["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0
+    )
 }
 
 fn time(v: &Value) -> Option<Timestamp> {

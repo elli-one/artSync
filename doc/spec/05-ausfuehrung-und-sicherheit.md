@@ -26,6 +26,10 @@ Dokument noch fehlt, steht in 07. Festlegungen, die über die Abschnitte unten h
 - **Versionsordner:** `<version_dir>/<JJJJ-MM-TT_hhmmss>-<Nanosekunden>/<rel_path>`, bei einem
   absoluten Pfad mit dem Namen des Jobs davor. `keep_days = 0` hebt alles auf.
 - **Abbruch:** Strg+C verwirft die laufende Datei, das zweite Strg+C beendet sofort.
+- **Pause:** `p` + Enter hält den Lauf im Terminal an, Enter setzt ihn fort. Nach einer Pause
+  wird vor dem Löschen erneut geprüft, ob die Quelle noch da ist.
+- **Hardlinks:** werden wie Dateien unter einem temporären Namen angelegt und umbenannt. Lehnt das
+  Ziel den Link ab, wird stattdessen kopiert (eine Warnung pro Lauf).
 - **Historie:** Läufe, die nicht gestartet sind, werden nicht eingetragen.
 
 ## Kopieren
@@ -96,12 +100,14 @@ verschwindet, Platzmangel (siehe nächster Abschnitt).
 Tritt beim Schreiben `ENOSPC` (oder `EDQUOT`) auf:
 
 1. Die betroffene Temp-Datei wird verworfen, das Ziel bleibt konsistent.
-2. **Mit GUI** (`on_target_full = pause`): Der Job geht in den Zustand **Paused (target full)**.
+2. **Im Terminal** (`on_target_full = pause`): Der Lauf pausiert und nennt freien und benötigten
+   Platz. Enter versucht es erneut, Strg+C bricht ab (Status `aborted`).
+   **Mit GUI:** Der Job geht in den Zustand **Paused (target full)**.
    Die GUI zeigt freien und benötigten Platz und bietet:
    - **Continue**: erneut versuchen (nachdem der Benutzer Platz geschaffen hat),
    - **Abort**: Lauf abbrechen (Status `aborted`).
    Andere Jobs laufen weiter, sofern sie nicht auf denselben Datenträger schreiben.
-3. **Ohne GUI** (CLI, Zeitplan): kein Warten auf Benutzer. Lauf wird sauber abgebrochen,
+3. **Unbeaufsichtigt** (`--yes`, kein Terminal, Zeitplan): kein Warten auf Benutzer. Lauf wird sauber abgebrochen,
    Status `aborted`, Grund im Log. Mit Daemon: Desktop-Benachrichtigung, und der Job kann
    aus der GUI heraus fortgesetzt werden, solange er pausiert gehalten wird.
 
@@ -149,6 +155,31 @@ Beim Spiegeln ist das der wichtigste Teil. Im schlimmsten Fall löscht ein Spieg
 | Quelle und Ziel überlappen → Abbruch | Ziel liegt in Quelle oder umgekehrt |
 | Marker-Datei im Ziel (`.artsync-target`) | optional: Ziel muss explizit als artsync-Ziel markiert sein |
 | Dry-Run ist Standard in der CLI | `run` erfordert `--yes` oder Bestätigung |
+
+## Hooks
+
+Entschieden in 08/28–30.
+
+1. `run` zeigt alle Befehle (Steuerzeichen maskiert) und fragt, ob sie ausgeführt werden sollen.
+   `--yes` reicht nicht, zusätzlich ist `--allow-hooks` nötig. `--no-hooks` führt den Job ohne sie
+   aus. `plan` zeigt sie nur.
+2. `pre` läuft **vor dem Scan**. Scan, Plan, alle Sicherheitsprüfungen und die Bestätigung des
+   Plans folgen danach, sehen also ein- oder ausgehängte Laufwerke im neuen Zustand. Scheitert ein
+   Befehl, entfallen die übrigen und der Lauf startet nicht.
+3. `post` läuft **immer**, sobald `pre` an der Reihe war: auch nach Fehlern, Abbruch oder wenn der
+   Lauf nicht startet. Alle Befehle werden ausgeführt; scheitert einer, endet der Lauf mindestens
+   mit `warnings`.
+
+- **Ausführung:** `/bin/sh -c`, eigene Sitzung ohne Terminal, Eingabe leer, Verzeichnis `/` (damit
+  das Ziel nicht belegt ist). Prozesse im Hintergrund halten den Lauf nicht auf.
+- **Angaben:** `{date}` wird durch `JJJJ-MM-TT_hhmmss` ersetzt. Alles andere steht in Variablen,
+  nicht im Befehl, damit Pfade nicht als Shell-Code gelten: `ARTSYNC_JOB`, `ARTSYNC_JOB_FILE`,
+  `ARTSYNC_SOURCE`, `ARTSYNC_TARGET`, `ARTSYNC_HOOK`, bei `post` auch `ARTSYNC_STATUS` (Status des
+  Laufs oder `not_started`).
+- **Zeitlimit und Abbruch:** `hooks.timeout_s` je Befehl (Standard 3600). Danach oder bei Strg+C
+  bekommen der Befehl und alles, was er gestartet hat, SIGTERM und nach 5 s SIGKILL.
+- **Log:** Befehl, Dauer, Ergebnis und die letzten 64 KiB der Ausgabe. Startet der Lauf nach `pre`
+  nicht, bleibt das Log mit dem Status `not_started` erhalten; in die Historie kommt er nicht.
 
 ## Fortschritt und Abbruch
 
@@ -233,7 +264,7 @@ Konfiguration (Job, `behaviour.slow_target`):
 | `off` | normales Schreiben (Page-Cache, `fsync` gemäß `behaviour.fsync`) |
 | `bounded` | Dirty-Daten begrenzen (1), sequenziell (3) |
 | `smr` | wie `bounded`, zusätzlich Einbruch-Erkennung mit Pausen (2) und Reihenfolge (4) |
-| `auto` | später: Erkennung aus Gerät und Verhalten (siehe unten) |
+| `auto` | Erkennung aus Gerät und Verhalten (siehe unten) |
 
 Erkennung für `auto` (Entscheidung 08/21):
 - **Gerät:** Über `/sys/dev/block/<maj:min>` bzw. udev (`ID_BUS=usb`, `ID_MODEL`) feststellen,
@@ -246,6 +277,19 @@ Erkennung für `auto` (Entscheidung 08/21):
   (Latenz steigt nach einigen GiB stark und bleibt hoch), schaltet er für den Rest des
   Laufs auf `smr` und schlägt vor, den Job dauerhaft auf `smr` zu stellen.
 - Ergebnis der Erkennung steht im Log, damit nachvollziehbar ist, warum ein Lauf gedrosselt war.
+
+Festlegungen bei der Umsetzung:
+
+- **`fdatasync` statt `sync_file_range`:** Letzteres ist ohne `unsafe` nicht verfügbar. `fdatasync`
+  leert zusätzlich den Cache der Platte und kostet etwas mehr. `fsync = per_file` gilt weiterhin.
+- **Kleine Dateien** (und Reste) werden gesammelt und je Blockgröße mit einem `syncfs`
+  geschrieben. Ihre Rate wird nicht gemessen, ein Einbruch fällt also nur bei großen Dateien auf.
+- **Einbruch:** Der Mittelwert der letzten 8 Blöcke liegt unter einem Viertel der besten Rate und
+  unter 30 MiB/s, und mindestens zwei Blöcke waren so langsam. Nach 5 erfolglosen Pausen in Folge
+  läuft es ohne weiter, bis die Rate sich erholt.
+- **`auto`** wechselt von `bounded` zu `smr` nach mindestens 2 GiB und zwei Einbrüchen in Folge.
+- **Diese Werte sind nicht gemessen**, sondern vorsichtig gewählt; die Messung steht in 07 aus.
+- Die Modelle stehen in `crates/artsync-core/src/smr-models.txt` (Anfang von `ID_MODEL`).
 
 Systemseitig (ohne artsync, ab Kernel 6.2) lässt sich der Dirty-Speicher pro Gerät begrenzen:
 `/sys/class/bdi/<maj:min>/strict_limit = 1` und `max_bytes` (z. B. 256 MiB), dauerhaft per

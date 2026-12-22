@@ -166,6 +166,7 @@ fn lines(plan: &Plan) -> Vec<String> {
                 Action::CreateDir => "mkdir",
                 Action::CopyNew => "copy",
                 Action::Overwrite => "overwrite",
+                Action::HardLink => "hardlink",
                 Action::UpdateMeta => "meta",
                 Action::SetDirTimes => "times",
                 Action::RenameCase => "rename",
@@ -932,4 +933,189 @@ fn casefold_target_inner() {
         lines(&f.plan()),
         ["delete other", "conflict Foto", "conflict foto"]
     );
+}
+
+// ------------------------------------------------------------ hard links
+
+fn ino(path: &Path) -> u64 {
+    fs::symlink_metadata(path).unwrap().ino()
+}
+
+#[test]
+fn hard_links_are_preserved() {
+    let mut f = Fixture::new();
+    f.job.behaviour.hardlinks = true;
+    let big = "x".repeat(100_000);
+    f.src_file("a/1", &big);
+    fs::create_dir(f.src("b")).unwrap();
+    fs::hard_link(f.src("a/1"), f.src("b/2")).unwrap();
+    fs::hard_link(f.src("a/1"), f.src("c")).unwrap();
+    f.src_file("single", "y");
+    let plan = f.plan();
+    assert_eq!(
+        lines(&plan),
+        [
+            "mkdir a",
+            "mkdir b",
+            "copy a/1",
+            "copy single",
+            "hardlink b/2",
+            "hardlink c"
+        ]
+    );
+    // The contents are needed only once.
+    assert_eq!(plan.summary.copy_new.bytes, 100_001);
+    assert!(plan.space.needed < 150_000, "{:?}", plan.space);
+    f.apply_and_verify(&plan);
+    assert_eq!(ino(&f.dst("a/1")), ino(&f.dst("b/2")));
+    assert_eq!(ino(&f.dst("a/1")), ino(&f.dst("c")));
+
+    // Changed contents reach all names, a new name is only linked.
+    write(&f.src("a/1"), "new", T0 + 100);
+    fs::hard_link(f.src("a/1"), f.src("d")).unwrap();
+    let plan = f.plan();
+    assert_eq!(
+        lines(&plan),
+        ["overwrite a/1", "hardlink b/2", "hardlink c", "hardlink d"]
+    );
+    assert!(plan.items[1].overwrites() && !plan.items[3].overwrites());
+    f.apply_and_verify(&plan);
+    assert_eq!(fs::read_to_string(f.dst("c")).unwrap(), "new");
+
+    // Metadata is changed once and without copying.
+    fs::set_permissions(f.src("c"), Permissions::from_mode(0o600)).unwrap();
+    let plan = f.plan();
+    assert_eq!(lines(&plan), ["meta a/1"]);
+    f.apply_and_verify(&plan);
+
+    // The first name is gone; the others stay as they are.
+    fs::remove_file(f.src("a/1")).unwrap();
+    let plan = f.plan();
+    assert_eq!(lines(&plan), ["delete a/1"]);
+    f.apply_and_verify(&plan);
+    assert_eq!(ino(&f.dst("b/2")), ino(&f.dst("d")));
+}
+
+#[test]
+fn separate_copies_become_links() {
+    let mut f = Fixture::new();
+    f.src_file("a", "same");
+    fs::hard_link(f.src("a"), f.src("b")).unwrap();
+    // Without the option, and on targets that cannot do it, there are separate files.
+    let plan = f.plan();
+    assert_eq!(lines(&plan), ["copy a", "copy b"]);
+    f.apply_and_verify(&plan);
+    f.job.behaviour.hardlinks = true;
+    let fat = TargetInfo {
+        hard_links: false,
+        ..TargetInfo::default()
+    };
+    let plan = plan_with(&f, &fat);
+    assert!(plan.items.is_empty());
+    assert!(matches!(
+        plan.warnings[..],
+        [SafetyWarning::HardLinksNotSupported { .. }]
+    ));
+    assert!(plan.is_clean());
+
+    let plan = f.plan();
+    assert_eq!(lines(&plan), ["hardlink b"]);
+    assert_eq!(
+        plan.items[0].diff,
+        DiffKind::Differs(DiffReasons::HARD_LINK)
+    );
+    f.apply_and_verify(&plan);
+    assert_eq!(ino(&f.dst("a")), ino(&f.dst("b")));
+}
+
+#[test]
+fn other_names_of_a_target_file_never_change() {
+    for hardlinks in [false, true] {
+        let mut f = Fixture::new();
+        f.job.behaviour.hardlinks = hardlinks;
+        // One name each outside of the job, and one in the target.
+        let outside = f.job.target.parent().unwrap().join("outside");
+        for name in ["content", "mode", "linked"] {
+            f.both(name, "old");
+            fs::hard_link(f.dst(name), outside.with_extension(name)).unwrap();
+        }
+        fs::hard_link(f.src("linked"), f.src("linked2")).unwrap();
+        f.dst_file("linked2", "old");
+        write(&f.src("content"), "changed", T0 + 100);
+        for name in ["mode", "linked"] {
+            fs::set_permissions(f.src(name), Permissions::from_mode(0o600)).unwrap();
+        }
+        let before = ["content", "mode", "linked"].map(|n| {
+            let p = outside.with_extension(n);
+            let m = fs::metadata(&p).unwrap();
+            (fs::read(&p).unwrap(), m.mode(), m.mtime())
+        });
+        f.apply_and_verify(&f.plan());
+        let after = ["content", "mode", "linked"].map(|n| {
+            let p = outside.with_extension(n);
+            let m = fs::metadata(&p).unwrap();
+            (fs::read(&p).unwrap(), m.mode(), m.mtime())
+        });
+        assert_eq!(before, after);
+        assert_eq!(ino(&f.dst("linked")) == ino(&f.dst("linked2")), hardlinks);
+    }
+}
+
+#[test]
+fn shared_space_is_released_with_the_last_name() {
+    let f = Fixture::new();
+    f.src_file("keep", "x");
+    let big = "x".repeat(1 << 20);
+    f.dst_file("a", &big);
+    fs::hard_link(f.dst("a"), f.dst("b")).unwrap();
+    f.dst_file("c", &big);
+    fs::hard_link(f.dst("c"), f.dst("../elsewhere")).unwrap();
+    let plan = f.plan();
+    let frees: Vec<_> = plan.items.iter().filter(|i| i.frees > 0).collect();
+    assert_eq!(frees.len(), 1, "{frees:?}");
+    assert_eq!(frees[0].rel_path, Path::new("b"));
+}
+
+#[test]
+fn random_trees_with_hard_links() {
+    let files = |root: &Path| {
+        let all = ScanOptions::default();
+        let scan = scan(root, &Filter::all(), &all).unwrap();
+        let mut v: Vec<_> = scan
+            .entries
+            .into_iter()
+            .filter(|e| e.kind == Kind::File)
+            .collect();
+        v.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        v
+    };
+    for seed in 1..=150 {
+        let mut f = Fixture::new();
+        f.job.behaviour.hardlinks = true;
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
+        random_tree(&f.job.source, &mut rng, 3, false);
+        random_tree(&f.job.target, &mut rng, 3, false);
+        for root in [&f.job.source, &f.job.target] {
+            for n in 0..4 {
+                let list = files(root);
+                if list.is_empty() {
+                    break;
+                }
+                let e = &list[rng.below(list.len() as u64) as usize];
+                // Some names exist on both sides.
+                let _ = fs::hard_link(root.join(&e.rel_path), root.join(format!("link{n}")));
+            }
+        }
+        f.apply_and_verify(&f.plan());
+        assert_same_tree(&f.job, seed);
+        let (s, t) = (files(&f.job.source), files(&f.job.target));
+        for (i, a) in s.iter().enumerate() {
+            for (j, b) in s.iter().enumerate().skip(i) {
+                assert!(
+                    a.ino != b.ino || t[i].ino == t[j].ino,
+                    "seed {seed}: {a:?} {b:?}"
+                );
+            }
+        }
+    }
 }
