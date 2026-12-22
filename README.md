@@ -17,14 +17,15 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | 2 | Compare, plan (dry run), `artsync plan` | done |
 | 3 | Execution, safety rules, versions, history, `artsync run` | done; values for slow targets not measured yet |
 | 4 | Import of FreeFileSync jobs (`artsync import ffs`, brought forward) | done, the rest of phase 4 is open |
-| 3b+ | Fast mode, GUI | open |
+| 3b | Fast mode | done; not measured yet on NAS and USB targets |
+| 5+ | GUI, scheduling | open |
 
 ## Crates
 
 | Crate | Contents |
 |---|---|
 | `artsync-config` | Job and settings model, loading/saving, group hierarchy |
-| `artsync-core` | `Entry`, `Filter`, `scan`, `compare`, `plan`, `exec`, safety rules, logs, history |
+| `artsync-core` | `Entry`, `Filter`, `scan`, `compare`, `plan`, `exec`, safety rules, logs, history, fast mode |
 | `artsync-import-ffs` | Import of FreeFileSync jobs |
 | `artsync-cli` | The `artsync` binary |
 
@@ -162,6 +163,26 @@ it is unplugged; `MAJ:MIN` as shown by `lsblk`):
 echo 1 > /sys/class/bdi/MAJ:MIN/strict_limit
 echo 268435456 > /sys/class/bdi/MAJ:MIN/max_bytes
 ```
+
+## Fast mode
+
+With `behaviour.fast_mode = true` (default: off), artsync remembers what the target contained
+at the end of a run, and the next run only scans the source. That helps if scanning the target
+takes long, as on a NAS or a USB hard disk.
+
+- Every 10th run (`behaviour.full_scan_every`) and every run with `--full-scan` scans the target
+  nevertheless. Entries that something else has changed since are then listed and repaired, and
+  the result is "warnings".
+- **Until then, changes that others make in the target may go unnoticed**, e.g. a damaged or
+  deleted file. Do not use fast mode if other programs or computers write to the target.
+- Before anything is changed, artsync looks at the root directory, 100 other entries and
+  everything the plan is going to change. If anything is not as remembered, it scans the target.
+- The target is also scanned after a run that failed or was interrupted, after a run of another
+  job into the same directory, if the job was changed, and if another device is mounted.
+- Not possible together with `metadata.xattr`, `metadata.acl` or `fsync = "off"`.
+
+`plan` and `run` show whether the target was scanned, and why. The state is in
+`~/.local/state/artsync/state/`; it can be deleted at any time.
 
 ## Threads
 

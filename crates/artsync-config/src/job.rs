@@ -228,6 +228,10 @@ pub struct BehaviourOptions {
     pub slow_block_mib: u32,
     /// Wait when a slow target collapses.
     pub slow_pause_s: u32,
+    /// Do not scan the target, but compare with its state after the last run.
+    pub fast_mode: bool,
+    /// In fast mode, scan the target nevertheless in every n-th run.
+    pub full_scan_every: u32,
     pub retry: u32,
     pub retry_delay_s: u32,
 }
@@ -244,6 +248,8 @@ impl Default for BehaviourOptions {
             slow_target: SlowTarget::Off,
             slow_block_mib: 16,
             slow_pause_s: 30,
+            fast_mode: false,
+            full_scan_every: 10,
             retry: 0,
             retry_delay_s: 5,
         }
@@ -364,6 +370,9 @@ impl Job {
         }
         if self.behaviour.parallel_copies == 0 {
             p.push("behaviour.parallel_copies must be at least 1".into());
+        }
+        if self.behaviour.full_scan_every == 0 {
+            p.push("behaviour.full_scan_every must be at least 1".into());
         }
         if !(1..=1024).contains(&self.behaviour.slow_block_mib) {
             p.push("behaviour.slow_block_mib must be between 1 and 1024".into());

@@ -110,12 +110,15 @@ Noch nicht enthalten:
 
 ## Phase 3b – Fast Mode (vorgezogen, Entscheidung 08/20)
 
-- [ ] Zustand des Ziels nach jedem erfolgreichen Lauf speichern (`redb` oder SQLite,
+- [x] Zustand des Ziels nach jedem erfolgreichen Lauf speichern (eigene Datei,
       pro Job unter `~/.local/state/artsync/state/`)
-- [ ] Lauf im Fast Mode: nur Quelle scannen, gegen gespeicherten Zustand vergleichen
-- [ ] Zustand verwerfen bei abgebrochenem/fehlgeschlagenem Lauf oder anderem Ziel-Datenträger (UUID)
-- [ ] Regelmäßiger voller Kontrollscan (jeder n-te Lauf, einstellbar); Abweichungen im Log
+- [x] Lauf im Fast Mode: nur Quelle scannen, gegen gespeicherten Zustand vergleichen
+- [x] Zustand verwerfen bei abgebrochenem/fehlgeschlagenem Lauf oder anderem Ziel-Datenträger (UUID)
+- [x] Regelmäßiger voller Kontrollscan (jeder n-te Lauf, einstellbar); Abweichungen im Log
 - [ ] Messung: NAS-Ziel und SMR-Platte mit/ohne Fast Mode
+
+Gemessen (2026-12-22, im Arbeitsspeicher, 200 000 Dateien): Zustand 6 MB; `plan` 0,12 s statt
+0,13 s. Im RAM bringt der Fast Mode also nichts; der Nutzen auf NAS und USB ist noch zu messen.
 
 **Meilenstein:** Wiederholte Läufe auf NAS- und USB-Ziele lesen das Ziel nicht mehr komplett.
 

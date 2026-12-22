@@ -183,7 +183,9 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
     "on_target_full": "pause",
     "slow_target": "off",
     "slow_block_mib": 16,
-    "slow_pause_s": 30
+    "slow_pause_s": 30,
+    "fast_mode": false,
+    "full_scan_every": 10
   },
 
   "safety": {
@@ -219,6 +221,8 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
 | `behaviour.fsync` | `per_file` · `end_of_run` · `off` | siehe 05 |
 | `behaviour.slow_target` | `off` · `bounded` · `smr` · `auto` | Schreibverhalten für langsame Ziele (SMR/USB), siehe 05 |
 | `behaviour.slow_block_mib` · `slow_pause_s` | 1–1024, Standard 16 · Standard 30 | Blockgröße und Pause für langsame Ziele |
+| `behaviour.fast_mode` | `false` (Standard) · `true` | Ziel nicht scannen, sondern gegen den gespeicherten Zustand vergleichen (05) |
+| `behaviour.full_scan_every` | ab 1, Standard 10 | im Fast Mode bei jedem n-ten Lauf das Ziel trotzdem scannen |
 | `behaviour.hardlinks` | `false` (Standard) · `true` | Hardlinks der Quelle im Ziel nachbilden (04, 05) |
 | `hooks.pre` · `hooks.post` | Shell-Befehle | vor dem Scan bzw. am Ende, siehe 05 |
 | `hooks.timeout_s` | Standard 3600, `0` = ohne Grenze | Zeitlimit je Befehl |

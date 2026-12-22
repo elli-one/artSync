@@ -309,6 +309,17 @@ pub fn execute(
             run.state().warnings.push(p);
         }
     }
+    if let [first, ..] = plan.deviations.as_slice() {
+        let n = plan.deviations.len();
+        run.warn(
+            Path::new(""),
+            format!(
+                "{n} entries in the target were changed by something else since the last run, \
+                 e.g. {} (listed in the .jsonl log)",
+                show(first)
+            ),
+        );
+    }
     run.all();
     let s = run.state.into_inner().expect("all threads are done");
     let paused = run.pause.into_inner().expect("all threads are done").total;

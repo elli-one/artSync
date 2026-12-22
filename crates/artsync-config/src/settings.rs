@@ -83,6 +83,11 @@ impl Paths {
         self.state_dir.join("history.jsonl")
     }
 
+    /// What the targets contained after the last run (fast mode).
+    pub fn targets_dir(&self) -> PathBuf {
+        self.state_dir.join("state")
+    }
+
     pub fn locks_dir(&self) -> PathBuf {
         self.state_dir.join("locks")
     }

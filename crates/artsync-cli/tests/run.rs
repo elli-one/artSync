@@ -406,3 +406,36 @@ fn cancelling_a_command() {
     assert_eq!(status_of(&s), "not_started\n");
     assert!(s.path("t/old").exists());
 }
+
+// ------------------------------------------------------------ fast mode
+
+#[test]
+fn fast_mode() {
+    let s = Setup::new(|j| j.behaviour.fast_mode = true);
+    let run = |args: &[&str]| {
+        let o = s.artsync(&[&["run", "NAS/my-job", "--yes"], args].concat());
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        all_output(&o)
+    };
+    assert!(run(&[]).contains("no saved state"));
+    fs::write(s.path("s/more"), "1").unwrap();
+    assert!(run(&[]).contains("target not scanned"));
+    assert!(s.path("t/more").exists());
+    assert!(run(&["--full-scan"]).contains("requested"));
+    // A dry run neither uses up nor removes the state.
+    for _ in 0..2 {
+        let o = s.artsync(&["plan", "NAS/my-job"]);
+        assert!(all_output(&o).contains("8 runs until"), "{o:?}");
+    }
+
+    // A run without fast mode, or of another job with this target, makes it worthless.
+    let file = s.path("jobs/NAS/my-job.json");
+    let mut job = artsync_config::load_job(&file).unwrap();
+    job.behaviour.fast_mode = false;
+    job.target = s.path("t/sub");
+    job.source = s.path("s/sub");
+    save_job(&s.path("jobs/other.json"), &job).unwrap();
+    let o = s.artsync(&["run", "other", "--yes"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(run(&[]).contains("no saved state"));
+}

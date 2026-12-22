@@ -211,6 +211,11 @@ fn head(
     if let Some(s) = start["scan_text"].as_str() {
         line("Scan", s.to_owned())?;
     }
+    if start["fast_mode"] == true
+        && let Some(s) = start["target_scan"].as_str()
+    {
+        line("Fast mode", s.to_owned())?;
+    }
     if let Some(s) = start["write_mode"].as_str() {
         line("Writing", s.to_owned())?;
     }

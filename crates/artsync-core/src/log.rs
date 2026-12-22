@@ -24,6 +24,7 @@ use crate::hooks::HookResult;
 use crate::log_html;
 use crate::names::{show, visible};
 use crate::plan::{Action, Plan, PlanItem};
+use crate::saved::TargetScan;
 
 /// The log of the current run.
 #[derive(Debug)]
@@ -114,6 +115,10 @@ impl RunLog {
         put(&mut m, "delete_mode", &plan.delete_mode);
         put(&mut m, "scan", &plan.scan);
         put(&mut m, "write_mode", &plan.write_mode.to_string());
+        put(&mut m, "target_scan", &plan.target_scan.to_string());
+        let deviations: Vec<_> = plan.deviations.iter().map(|p| show(p)).collect();
+        put(&mut m, "deviations", &deviations);
+        put(&mut m, "fast_mode", &(plan.target_scan != TargetScan::Full));
         let scan = plan.scan.as_ref().map(ToString::to_string);
         put(&mut m, "scan_text", &scan);
         put(&mut m, "planned", &plan.summary);

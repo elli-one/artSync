@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use artsync_config::{CompareMethod, DeleteMode, Job, OwnerMode, SlowTarget, SymlinkMode};
@@ -16,6 +17,7 @@ use crate::entry::{Entry, Kind, ser_opt_path, ser_path};
 use crate::filter::{Filter, FilterError};
 use crate::format::human_bytes;
 use crate::mounts::{Mounts, resolve};
+use crate::saved::{self, Snapshot, TargetScan};
 use crate::scan::{ScanControl, ScanError, ScanOptions, ScanResult, scan_with_control};
 use crate::storage::{ScanSetup, ScanThreads, WriteMode};
 use crate::target::TargetInfo;
@@ -445,9 +447,22 @@ pub struct Plan {
     /// How the directories were scanned.
     pub scan: Option<ScanSetup>,
     pub write_mode: WriteMode,
+    /// Was the target scanned, or is its state after the last run used (fast mode)?
+    pub target_scan: TargetScan,
+    /// Entries in the target that something else changed since the last run. Only known
+    /// after a complete scan in fast mode.
+    #[serde(serialize_with = "ser_paths")]
+    pub deviations: Vec<PathBuf>,
+    /// The contents of the target on which the plan is based; only in fast mode.
+    #[serde(skip)]
+    pub(crate) contents: Option<Arc<Snapshot>>,
     /// The directories that were scanned; the executor refuses to work on others.
     #[serde(skip)]
     pub(crate) roots: Option<Roots>,
+}
+
+fn ser_paths<S: serde::Serializer>(p: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(p.iter().map(|p| p.to_string_lossy()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,6 +518,11 @@ pub struct PlanOptions {
     /// Devices used in the last run of the job, if known.
     pub last_source_device: Option<String>,
     pub last_target_device: Option<String>,
+    /// Where the state of the target is kept for `behaviour.fast_mode` (see
+    /// [`crate::saved::file_name`]).
+    pub saved_target: Option<PathBuf>,
+    /// Scan the target even in fast mode.
+    pub full_scan: bool,
 }
 
 /// Device and inode of a directory.
@@ -600,6 +620,24 @@ pub fn plan_job(
         r
     };
     let scan_source = || scan_side(&job.source, &src_filter, &src_opts);
+    let target_info = || {
+        TargetInfo::detect(&job.target).map_err(|source| PlanError::TargetInfo {
+            path: job.target.clone(),
+            source,
+        })
+    };
+    let mut saved = match &opts.saved_target {
+        Some(file) if job.behaviour.fast_mode => {
+            let target = resolve(&job.target).map_err(target_info_error)?;
+            let device = mounts.device_id(&existing);
+            saved::load(file, job, &target, device.as_deref(), opts.full_scan)
+        }
+        _ => saved::Loaded::default(),
+    };
+    if let (Some(s), None) = (&saved.snapshot, &saved.full) {
+        saved.full = s.probe(job, &target_info()?).err();
+    }
+    let use_saved = saved.snapshot.is_some() && saved.full.is_none();
     let scan_target = || {
         if target_missing {
             Ok(ScanResult::empty(&job.target))
@@ -607,12 +645,17 @@ pub fn plan_job(
             scan_side(&job.target, &dst_filter, &dst_opts)
         }
     };
-    let (src, dst) = if setup.one_after_the_other {
-        (scan_source(), scan_target())
+    let (src, dst) = if use_saved {
+        (scan_source(), Ok(None))
+    } else if setup.one_after_the_other {
+        (scan_source(), scan_target().map(Some))
     } else {
         std::thread::scope(|s| {
             let dst = s.spawn(scan_target);
-            (scan_source(), dst.join().expect("scanning does not panic"))
+            (
+                scan_source(),
+                dst.join().expect("scanning does not panic").map(Some),
+            )
         })
     };
     let (src, dst) = match (src, dst) {
@@ -622,20 +665,43 @@ pub fn plan_job(
         (Err(e), _) => return Err(PlanError::Source(e)),
     };
 
-    let info = TargetInfo::detect(&job.target).map_err(|source| PlanError::TargetInfo {
-        path: job.target.clone(),
-        source,
-    })?;
+    let info = target_info()?;
     let write_mode = WriteMode::choose(job.behaviour.slow_target, &existing, &mounts);
-    let mut plan = build_plan_in_order(
-        job_id,
-        job,
-        &src,
-        &dst,
-        &info,
-        opts.delete_first,
-        write_mode,
-    );
+    let build = |dst: &ScanResult| {
+        let mode = write_mode.clone();
+        build_plan_in_order(job_id, job, &src, dst, &info, opts.delete_first, mode)
+    };
+    // Without a scan, the plan is based on the saved state, if that proves to be right.
+    let mut fast_plan = None;
+    if let (None, Some(s)) = (&dst, &saved.snapshot) {
+        let p = build(&s.scan);
+        match saved::verify(&p, s, job, &info, setup.target.option()) {
+            Ok(()) => fast_plan = Some(p),
+            Err(why) => saved.full = Some(why),
+        }
+    }
+    let mut plan = match (fast_plan, saved.snapshot) {
+        (Some(mut p), Some(s)) => {
+            p.target_scan = s.origin(job);
+            p.contents = Some(Arc::new(s));
+            p
+        }
+        (_, before) => {
+            let dst = match dst {
+                Some(d) => d,
+                None => scan_target().map_err(PlanError::Target)?,
+            };
+            let mut p = build(&dst);
+            if let Some(why) = saved.full {
+                p.target_scan = TargetScan::FullBecause(why);
+                if let Some(s) = before {
+                    p.deviations = s.deviations(&dst, job, &info);
+                }
+                p.contents = Some(Arc::new(Snapshot::of_scan(dst)));
+            }
+            p
+        }
+    };
     if target_missing {
         plan.warnings.insert(0, SafetyWarning::TargetMissing);
     }
@@ -859,6 +925,9 @@ fn build_plan_in_order(
         info: info.clone(),
         scan: None,
         write_mode,
+        target_scan: TargetScan::Full,
+        deviations: Vec::new(),
+        contents: None,
         roots: None,
     }
 }
@@ -904,7 +973,7 @@ fn target_filter(job: &Job) -> Result<Filter, FilterError> {
 
 /// The version directory relative to the target, if it is located there. It is never
 /// touched, even if versioning is currently switched off.
-fn version_dir_in_target(job: &Job) -> Option<PathBuf> {
+pub(crate) fn version_dir_in_target(job: &Job) -> Option<PathBuf> {
     let v = &job.delete.version_dir;
     let rel = if v.is_absolute() {
         artsync_config::normalize(v)

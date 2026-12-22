@@ -302,6 +302,27 @@ Beim nächsten Lauf wird nur die Quelle gescannt und gegen die DB verglichen. Da
 deutlich schneller bei langsamen Zielen (USB-HDD, SMR-Platten, NAS). Regelmäßig (z. B. jeder
 n-te Lauf) trotzdem einen vollständigen Ziel-Scan machen.
 
+Festlegungen bei der Umsetzung (`artsync-core`: `saved`):
+
+- **Einschalten:** pro Job mit `behaviour.fast_mode`, Standard aus. Kontrollscan bei jedem
+  `full_scan_every`-ten Lauf (Standard 10) und mit `--full-scan`.
+- **Speicherort:** `~/.local/state/artsync/state/<Job>_<Hash der Job-Datei>.state`, mit Prüfsumme,
+  atomar geschrieben. Keine DB, weil immer der ganze Zustand gebraucht wird.
+- **Wann gespeichert wird:** nach dem Lauf und vor den `post`-Hooks, bei `success` und `warnings`.
+  Alles, was der Lauf angefasst hat, wird dafür aus dem Ziel neu gelesen.
+- **Wann gelöscht wird:** vor jeder Ausführung, für alle Jobs, deren Ziel gleich ist, darin liegt
+  oder es enthält. Ein Absturz hinterlässt also nie einen veralteten Zustand. Lässt er sich nicht
+  löschen, startet der Lauf nicht.
+- **Wann er nicht gilt:** anderer Datenträger, geänderter Job (Pfade, Vergleich, Filter, Löschen,
+  Metadaten, Verhalten), beschädigte Datei.
+- **Prüfung vor der Verwendung:** Inhalt des Wurzelverzeichnisses und 100 verteilte Einträge.
+  Danach jeder Eintrag, den der Plan ändert, anlegt oder löscht. Weicht etwas ab, wird das Ziel
+  gescannt und neu geplant. Gelöscht oder überschrieben wird so nur, was wirklich wie gespeichert ist.
+- **Grenze:** Fremde Änderungen an Einträgen, die der Plan nicht betrifft, fallen erst beim
+  Kontrollscan auf. Er nennt sie, der Lauf stellt sie richtig und endet mit `warnings`.
+- **Immer mit Scan:** `xattr`/`acl` (nur im Ziel lesbar), `fsync = off`, weitere eingehängte
+  Dateisysteme im Ziel, sowie der Lauf nach einer Änderung der Groß-/Kleinschreibung von Namen.
+
 ## Ergänzungen
 
 <!-- Platz für eigene Punkte -->

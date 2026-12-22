@@ -9,6 +9,7 @@ use artsync_config::{DeleteMode, Job, Paths, SlowTarget, load_job, load_tree};
 use artsync_core::format::human_bytes;
 use artsync_core::history;
 use artsync_core::plan::Count;
+use artsync_core::saved::{self, TargetScan};
 use artsync_core::{Action, DiffKind, DiffReasons, Kind, Plan, PlanItem, PlanOptions, plan_job};
 
 #[derive(clap::Args)]
@@ -33,6 +34,9 @@ pub struct PlanArgs {
     /// Number of threads per scan (default: 1 for a hard disk, one per CPU for an SSD).
     #[arg(long)]
     threads: Option<usize>,
+    /// Scan the target even if the job uses fast mode.
+    #[arg(long)]
+    full_scan: bool,
     /// Show the first N scan errors.
     #[arg(long, default_value_t = 10)]
     show_errors: usize,
@@ -40,7 +44,7 @@ pub struct PlanArgs {
 
 pub fn cmd_plan(a: PlanArgs) -> Result<ExitCode> {
     let found = find_job(&a.job, a.dir.as_deref())?;
-    let opts = plan_options(&found, a.threads, a.delete_first);
+    let opts = plan_options(&found, a.threads, a.delete_first, a.full_scan);
     let plan = crate::with_progress(!a.json, |control| {
         plan_job(&found.id, &found.job, &opts, control)
     })?;
@@ -91,7 +95,12 @@ impl FoundJob {
 }
 
 /// The options for `plan_job`, including the devices of the last run.
-pub fn plan_options(found: &FoundJob, threads: Option<usize>, delete_first: bool) -> PlanOptions {
+pub fn plan_options(
+    found: &FoundJob,
+    threads: Option<usize>,
+    delete_first: bool,
+    full_scan: bool,
+) -> PlanOptions {
     let last = Paths::from_env()
         .and_then(|p| history::last_runs(&p.history_file()).ok())
         .and_then(|mut runs| runs.remove(&found.file));
@@ -106,7 +115,16 @@ pub fn plan_options(found: &FoundJob, threads: Option<usize>, delete_first: bool
         last_target_device: last
             .filter(|r| r.target == job.target)
             .and_then(|r| r.target_device.clone()),
+        saved_target: Paths::from_env().map(|p| saved_target(&p, found)),
+        full_scan,
     }
+}
+
+/// Where the state of the target is kept for fast mode.
+pub fn saved_target(paths: &Paths, found: &FoundJob) -> PathBuf {
+    paths
+        .targets_dir()
+        .join(saved::file_name(&found.id, &found.file))
 }
 
 /// Finds a job by path, by ID (`group/job`) or by its unique name.
@@ -190,6 +208,23 @@ pub fn print_paths(out: &mut impl Write, plan: &Plan) -> io::Result<()> {
     writeln!(out, "  target  {}", show(&plan.target))?;
     if let Some(s) = &plan.scan {
         writeln!(out, "  scan    {s}")?;
+    }
+    if plan.target_scan != TargetScan::Full {
+        writeln!(
+            out,
+            "  fast    {}",
+            printable(&plan.target_scan.to_string())
+        )?;
+    }
+    if !plan.deviations.is_empty() {
+        writeln!(
+            out,
+            "  changed by something else since the last run: {} entries in the target",
+            plan.deviations.len()
+        )?;
+        for p in plan.deviations.iter().take(5) {
+            writeln!(out, "    {}", show(p))?;
+        }
     }
     if plan.write_mode.automatic || plan.write_mode.mode != SlowTarget::Off {
         writeln!(out, "  writes  {}", plan.write_mode)?;

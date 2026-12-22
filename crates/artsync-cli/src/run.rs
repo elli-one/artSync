@@ -22,6 +22,7 @@ use artsync_core::log::{self, RunLog};
 use artsync_core::names::visible;
 use artsync_core::plan::{PlanError, SafetyWarning};
 use artsync_core::safety::blockers;
+use artsync_core::saved;
 use artsync_core::scan::{ScanControl, ScanError};
 use artsync_core::{Allow, Plan, Report, RunControl, RunError, RunStatus, execute, plan_job};
 
@@ -64,6 +65,9 @@ pub struct RunArgs {
     /// Do not execute the commands of the job.
     #[arg(long)]
     no_hooks: bool,
+    /// Scan the target even if the job uses fast mode.
+    #[arg(long)]
+    full_scan: bool,
     /// Number of threads per scan (default: 1 for a hard disk, one per CPU for an SSD).
     #[arg(long)]
     threads: Option<usize>,
@@ -91,6 +95,8 @@ macro_rules! note {
 struct Setup {
     found: FoundJob,
     logs_dir: PathBuf,
+    /// Saved states for fast mode.
+    targets_dir: PathBuf,
     color: bool,
     /// Set by Ctrl+C and similar signals.
     cancel: Arc<AtomicBool>,
@@ -118,6 +124,7 @@ pub fn cmd_run(a: RunArgs) -> Result<ExitCode> {
     let setup = Setup {
         color: io::stdout().is_terminal()
             && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
+        targets_dir: paths.targets_dir(),
         cancel: watch_signals()?,
         found,
         logs_dir,
@@ -224,7 +231,7 @@ fn attempt(
     log: &mut Option<RunLog>,
 ) -> Result<std::result::Result<(Plan, Report), NotStarted>> {
     let found = &setup.found;
-    let opts = plan_options(found, a.threads, a.delete_first);
+    let opts = plan_options(found, a.threads, a.delete_first, a.full_scan);
     let control = ScanControl {
         cancel: Arc::clone(&setup.cancel),
         ..ScanControl::default()
@@ -266,8 +273,28 @@ fn attempt(
     if let Err(e) = log.plan(&plan) {
         return Ok(Err(vec![log_error(setup, &e)]));
     }
+    // From now on, no job may rely on what the target contained so far.
+    if let Err(e) = saved::discard(&setup.targets_dir, &found.job.target) {
+        return Ok(Err(vec![format!(
+            "the saved state of the target cannot be removed from {}: {e}",
+            setup.targets_dir.display()
+        )]));
+    }
     match execute_with_progress(setup, &plan, &allow, log, attended) {
-        Ok(r) => Ok(Ok((plan, r))),
+        Ok(r) => {
+            // Before the commands at the end, which may unmount the target.
+            if found.job.behaviour.fast_mode
+                && let Some(file) = &opts.saved_target
+                && let Err(why) = saved::save(file, &plan, &found.job, &r)
+            {
+                let text = format!("the next run scans the target completely: {why}");
+                note!("note: {}", printable(&text));
+                if let Err(e) = log.event(&Event::Note(&text)) {
+                    note!("error: writing the log: {e}");
+                }
+            }
+            Ok(Ok((plan, r)))
+        }
         Err(RunError::Refused(problems)) => Ok(Err(problems)),
         Err(e) => Err(e.into()),
     }

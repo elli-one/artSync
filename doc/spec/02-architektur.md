@@ -139,7 +139,7 @@ auch über TCP erreichbar. Siehe 08, Frage 6.
 | Hash | `blake3` |
 | Config | `serde`, `serde_json` |
 | FFS-Import | `roxmltree` (nur lesend; unbekannte Elemente lassen sich melden) |
-| Zustand-DB (Fast Mode) | `redb` oder `rusqlite` |
+| Zustand (Fast Mode) | eigene Datei je Job, keine DB: sie wird immer ganz gelesen und ganz geschrieben (05) |
 | Logging | `tracing`, `tracing-subscriber` |
 | Fehler | `thiserror` (core), `anyhow` (bins) |
 | Tests | `tempfile`, `proptest`, `assert_fs` |

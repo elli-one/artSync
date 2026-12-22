@@ -474,6 +474,24 @@ fn scan_child(
     }
 }
 
+/// A single entry below `root`, as a scan with `SymlinkMode::CopyLink` returns it.
+pub(crate) fn stat_entry(root: &OwnedFd, rel: &Path) -> io::Result<Option<Entry>> {
+    use rustix::io::Errno;
+    let st = match rustix::fs::statx(root, rel, AtFlags::SYMLINK_NOFOLLOW, STATX_MASK) {
+        Err(Errno::NOENT | Errno::NOTDIR) => return Ok(None),
+        r => r?,
+    };
+    let kind = if file_type(&st) == FileType::Symlink {
+        let target = rustix::fs::readlinkat(root, rel, Vec::new())?;
+        Kind::Symlink {
+            target: OsStr::from_bytes(target.to_bytes()).into(),
+        }
+    } else {
+        kind_of(&st)
+    };
+    Ok(Some(Entry::from_statx(rel.to_owned(), kind, &st)))
+}
+
 /// Opens a directory relative to `dirfd`. Without `follow`, a symlink in place of the
 /// directory is refused (`O_NOFOLLOW`), so a directory swapped for a link during the
 /// scan cannot redirect it.
