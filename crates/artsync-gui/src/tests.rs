@@ -6,14 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use artsync_config::{Job, Paths, job_file, load_job, save_job};
+use artsync_config::{Job, OnConnect, Paths, When, job_file, load_job, load_tree, save_job};
 use artsync_core::history;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use tempfile::TempDir;
 
 use crate::app::{App, Request};
-use crate::task::Phase;
+use artsync_core::engine::Series;
+use artsync_core::task::{Origin, Phase};
+use artsync_daemon::client::ServiceState;
+use artsync_daemon::server::Service;
 
 struct Window {
     dir: TempDir,
@@ -25,6 +28,8 @@ fn paths(dir: &Path) -> Paths {
         home: Some(dir.join("home")),
         config_dir: dir.join("config"),
         state_dir: dir.join("state"),
+        data_dir: dir.join("share"),
+        runtime_dir: None,
     }
 }
 
@@ -59,8 +64,7 @@ impl Window {
     }
 
     fn request(&mut self, r: Request) {
-        let ctx = self.h.ctx.clone();
-        self.h.state_mut().handle(r, &ctx);
+        self.h.state_mut().handle(r);
         self.h.run_steps(2);
     }
 
@@ -111,6 +115,19 @@ impl Window {
             .save(Path::new(&dir).join(format!("{name}.png")))
             .unwrap();
     }
+}
+
+/// Without asking.
+fn series(files: Vec<PathBuf>, allow_hooks: bool) -> Request {
+    let fingerprint = |f: &PathBuf| (f.clone(), load_job(f).unwrap().hooks.fingerprint());
+    let approved = files.iter().filter(|_| allow_hooks).map(fingerprint);
+    Request::RunSeries(Series {
+        approved: approved.collect(),
+        files,
+        ask: false,
+        parallel: false,
+        origin: Origin::User,
+    })
 }
 
 fn screenshots() -> Option<String> {
@@ -214,7 +231,7 @@ fn an_outdated_plan_is_not_executed() {
     });
     w.request(Request::Run {
         file,
-        prepared: task.prepared(Default::default()).map(Box::new),
+        compared: Some((task.id, Default::default())),
         delete_first: false,
     });
     w.until_phase(Phase::Asking);
@@ -284,7 +301,7 @@ fn running_all_jobs_without_asking() {
         example(d, "G/e", |_| {});
     });
     w.click("Run all…");
-    assert!(w.sees("4 jobs, one after the other. 1 are disabled"));
+    assert!(w.sees("4 jobs. 1 are disabled"));
     w.click("Run without asking");
     w.shot("series");
     w.click("▶ Start");
@@ -312,11 +329,7 @@ fn stopping_and_quitting() {
         example(d, "b", |_| {});
     });
     let files = vec![w.job("a"), w.job("b")];
-    w.request(Request::RunSeries {
-        files,
-        ask: false,
-        allow_hooks: true,
-    });
+    w.request(series(files, true));
     w.until("the command is running", |a| {
         a.tasks[0].phase() == Phase::Commands
     });
@@ -450,11 +463,7 @@ fn the_history_shows_problems() {
         return;
     }
     let file = w.job("a");
-    w.request(Request::RunSeries {
-        files: vec![file],
-        ask: false,
-        allow_hooks: false,
-    });
+    w.request(series(vec![file], false));
     w.until_phase(Phase::Done);
     w.click("History");
     assert!(w.sees("✖ failed"));
@@ -492,6 +501,15 @@ fn a_large_plan_stays_responsive() {
     w.click("Tree");
     w.type_into("Search", "BEACH");
     assert!(w.sees("photos/") && w.sees("beach.jpg") && !w.sees("letter.txt"));
+    // Space and numbers are calculated again with every choice.
+    w.h.get_by_label_contains("beach.jpg").click_secondary();
+    w.h.run_steps(3);
+    let clock = Instant::now();
+    w.click("Leave out of this run");
+    let time = clock.elapsed();
+    println!("leaving out: {time:?}");
+    assert!(time < Duration::from_secs(2), "{time:?}");
+    assert!(w.sees("1 entry left out"));
 }
 
 #[test]
@@ -504,11 +522,7 @@ fn pausing_and_stopping() {
                 fs::write(d.join(format!("data/a/large-{i}")), &content).unwrap();
             }
         });
-        w.request(Request::RunSeries {
-            files: vec![w.job("a")],
-            ask: false,
-            allow_hooks: false,
-        });
+        w.request(series(vec![w.job("a")], false));
         w.request(Request::Show(w.job("a")));
         w.until_phase(Phase::Running);
         w.click("⏸ Pause");
@@ -591,11 +605,7 @@ fn quitting_during_a_run() {
                 j.hooks.post = vec![format!("touch {}", d.join("post").display())];
             });
         });
-        w.request(Request::RunSeries {
-            files: vec![w.job("a")],
-            ask: false,
-            allow_hooks: true,
-        });
+        w.request(series(vec![w.job("a")], true));
         w.until("the command is running", |a| {
             a.tasks[0].phase() == Phase::Commands
         });
@@ -679,6 +689,53 @@ fn excluding_permanently() {
 }
 
 #[test]
+fn leaving_out_folders_until_there_is_enough_space() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |_| {});
+        // Larger than any disk, but takes no space.
+        for p in ["big/x/one.bin", "big/x/two.bin", "big/three.bin"] {
+            let p = d.join("data/a").join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::File::create(p).unwrap().set_len(7 << 40).unwrap();
+        }
+    });
+    let file = w.job("a");
+    w.click("a");
+    w.click("Compare");
+    w.until_phase(Phase::Done);
+    w.shot("space-missing");
+    assert!(w.sees("Space: 21.00 TiB needed") && w.sees("too little"));
+    assert!(w.sees("about this plan"));
+    let menu = |w: &mut Window, row: &str| {
+        w.h.get_by_label_contains(row).click_secondary();
+        w.h.run_steps(3);
+    };
+    menu(&mut w, "one.bin");
+    w.click_containing("Leave out folder");
+    w.shot("folder-menu");
+    w.click("big/x");
+    assert!(w.sees("3 entries left out"));
+    assert!(w.sees("Space: 7.00 TiB needed") && w.sees("too little"));
+
+    // The rest permanently, with the folder above.
+    menu(&mut w, "one.bin");
+    w.click("Exclude permanently…");
+    w.click("Everything in the folder");
+    assert!(w.sees("Matches 3 changes of this plan"));
+    w.shot("rule-folder");
+    w.h.get_by_role(eframe::egui::accesskit::Role::ComboBox)
+        .click();
+    w.h.run_steps(3);
+    w.click("big");
+    w.click("Add rule");
+    let exclude = load_job(&file).unwrap().filter.exclude;
+    assert_eq!(exclude, ["big/**"]);
+    assert!(w.sees("✔ enough") && !w.sees("too little"));
+    assert!(!w.sees("about this plan"));
+    w.shot("space-enough");
+}
+
+#[test]
 fn a_new_rule_applies_to_the_plan_that_is_waiting() {
     let mut w = Window::new(|d| {
         example(d, "a", |j| {
@@ -705,4 +762,102 @@ fn a_new_rule_applies_to_the_plan_that_is_waiting() {
     w.until_phase(Phase::Done);
     assert!(w.path("backup/a/trash/older.txt").exists());
     assert!(!w.path("backup/a/old.txt").exists());
+}
+
+#[test]
+fn the_service_runs_the_jobs() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |_| {});
+        example(d, "b", |j| {
+            j.hooks.pre = vec!["sleep 60".into()];
+        });
+    });
+    w.until("there is no service", |a| {
+        a.service() == ServiceState::Absent
+    });
+    assert!(w.sees("service not running"));
+    let service = Service::new(paths(w.dir.path())).unwrap().unwrap();
+    service.listen().unwrap();
+    w.until("the service is there", |a| {
+        a.service() == ServiceState::Connected
+    });
+    w.request(Request::Show(w.job("a")));
+    w.until_phase(Phase::Done);
+    assert!(w.app().tasks[0].is_mirror());
+    assert!(w.sees("letter.txt"));
+    w.click("▶ Run…");
+    w.click("▶ Start");
+    w.until("the run has ended", |a| {
+        !a.tasks[0].dry_run && !a.tasks[0].is_active()
+    });
+    assert!(w.path("backup/a/letter.txt").exists());
+    assert!(!w.path("backup/a/old.txt").exists());
+    w.shot("service-run");
+
+    // Goes on without the window.
+    w.request(series(vec![w.job("b")], true));
+    w.until("the command is running", |a| {
+        a.tasks.iter().any(|t| t.phase() == Phase::Commands)
+    });
+    w.app()
+        .quit
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    w.h.run_steps(5);
+    assert!(service.engine.is_running());
+    service.shut_down();
+    assert!(!service.engine.is_running());
+}
+
+#[test]
+fn schedules() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |j| {
+            j.hooks.post = vec!["true".into()];
+            let when = When::Day {
+                at: vec!["02:30".parse().unwrap()],
+                weekdays: Vec::new(),
+            };
+            j.automation.schedule = Some(artsync_config::Schedule::new(when));
+        });
+        example(d, "G/b", |j| j.automation.on_connect = OnConnect::Nothing);
+    });
+    w.until("there is no service", |a| {
+        a.service() == ServiceState::Absent
+    });
+    assert!(w.sees("jobs do not start by themselves"));
+    assert_eq!(w.app().data.next_runs.len(), 1);
+
+    w.request(Request::Edit(w.job("a")));
+    assert!(w.sees("the job does not start by itself"));
+    w.type_into("At", ", 18:00");
+    w.click("Execute the commands of this job without asking");
+    assert!(!w.sees("the job does not start by itself"));
+    w.shot("editor-schedule");
+    w.click("Save");
+    let job = load_job(&w.job("a")).unwrap();
+    assert!(job.automation.approves(&job.hooks));
+    let schedule = job.automation.schedule.unwrap().to_string();
+    assert_eq!(schedule, "every day at 02:30, 18:00");
+    // Other commands need another approval.
+    w.type_into("After every run", " # changed");
+    assert!(w.sees("the job does not start by itself"));
+    w.click("Save");
+    let job = load_job(&w.job("a")).unwrap();
+    assert_eq!(job.automation.approved_commands, None);
+    w.request(Request::CloseTab);
+
+    w.h.get_by_label_contains("⏷ G").click_secondary();
+    w.h.run_steps(3);
+    w.click("Schedule…");
+    w.h.get_by_label("Schedule").click();
+    w.h.run_steps(3);
+    w.click("every few hours");
+    w.shot("group-schedule");
+    w.click("Save");
+    let tree = load_tree(&w.path("config/jobs"));
+    let g = &tree.groups[&vec!["G".to_owned()]];
+    assert!(g.run_sequential);
+    assert_eq!(g.schedule.as_ref().unwrap().to_string(), "every 6 hours");
+    w.until("both are shown", |a| a.data.next_runs.len() == 2);
+    w.shot("jobs-schedule");
 }

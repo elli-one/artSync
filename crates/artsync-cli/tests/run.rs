@@ -45,6 +45,7 @@ impl Setup {
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_STATE_HOME", self.path("state"))
+            .env("XDG_DATA_HOME", self.path("share"))
             .stdin(Stdio::null());
         c
     }
@@ -178,7 +179,7 @@ fn ctrl_c_stops_the_run() {
 
 /// The names in the log directory, sorted.
 fn logs(s: &Setup) -> Vec<String> {
-    let mut names: Vec<_> = fs::read_dir(s.path("state/artsync/logs"))
+    let mut names: Vec<_> = fs::read_dir(s.path("share/artsync/logs"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
@@ -198,8 +199,8 @@ fn logs_of_successful_runs() {
     let o = s.artsync(&["run", "NAS/my-job", "--yes"]);
     assert!(all_output(&o).contains("log  not kept"), "{o:?}");
     assert_eq!(logs(&s), [""; 0]);
-    let link = fs::read_link(s.path("home/artsync/logs")).unwrap();
-    assert_eq!(link, s.path("state/artsync/logs"));
+    // Nothing is created in the home directory.
+    assert!(!s.path("home/artsync").exists());
 
     set_keep(&s, r#"{"keep_successful":true}"#);
     fs::write(s.path("t/old2"), "bye").unwrap();
@@ -207,7 +208,7 @@ fn logs_of_successful_runs() {
     let names = logs(&s);
     assert_eq!(names.len(), 2, "{names:?}");
     assert!(names[0].ends_with("_NAS_my-job.html"), "{names:?}");
-    let path = s.path("state/artsync/logs").join(&names[0]);
+    let path = s.path("share/artsync/logs").join(&names[0]);
     assert!(all_output(&o).contains(&format!("log  {}\n", path.display())));
     let html = fs::read_to_string(&path).unwrap();
     assert!(html.contains("<summary>Deleted (1)") && html.contains("old2"));
@@ -218,6 +219,7 @@ fn logs_of_successful_runs() {
     assert_eq!(o.status.code(), Some(2), "{o:?}");
     fs::write(s.path("t/old3"), "bye").unwrap();
     set_keep(&s, r#"{"dir":"~/file"}"#);
+    fs::create_dir_all(s.path("home")).unwrap();
     fs::write(s.path("home/file"), "").unwrap();
     let o = s.artsync(&["run", "NAS/my-job", "--yes"]);
     assert_eq!(o.status.code(), Some(3), "{o:?}");
@@ -247,7 +249,7 @@ fn a_killed_run_leaves_a_log() {
     }
     let names = logs(&s);
     assert_eq!(names.len(), 1, "{names:?}");
-    let text = fs::read_to_string(s.path("state/artsync/logs").join(&names[0])).unwrap();
+    let text = fs::read_to_string(s.path("share/artsync/logs").join(&names[0])).unwrap();
     assert!(text.contains(r#""path":"big01""#), "{text}");
 
     // The next run completes it, although it is successful itself.
@@ -255,7 +257,7 @@ fn a_killed_run_leaves_a_log() {
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     let names = logs(&s);
     assert_eq!(names.len(), 2, "{names:?}");
-    let html = fs::read_to_string(s.path("state/artsync/logs").join(&names[0])).unwrap();
+    let html = fs::read_to_string(s.path("share/artsync/logs").join(&names[0])).unwrap();
     assert!(html.contains("interrupted") && html.contains("big01"));
 }
 
@@ -354,7 +356,7 @@ fn commands_before_and_after_the_run() {
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     assert!(s.path("last").exists());
     let names = logs(&s);
-    let html = fs::read_to_string(s.path("state/artsync/logs").join(&names[0])).unwrap();
+    let html = fs::read_to_string(s.path("share/artsync/logs").join(&names[0])).unwrap();
     for part in [
         "Commands (4)",
         "dump &lt;done&gt;",
@@ -380,7 +382,7 @@ fn a_run_that_does_not_start_cleans_up() {
         assert_eq!(s.path("second").exists(), pre.starts_with("rm"));
         assert_eq!(status_of(&s), "not_started\n");
         let names = logs(&s);
-        let html = fs::read_to_string(s.path("state/artsync/logs").join(&names[0])).unwrap();
+        let html = fs::read_to_string(s.path("share/artsync/logs").join(&names[0])).unwrap();
         assert!(
             html.contains("<span class=\"status not_started\">"),
             "{html}"
@@ -596,7 +598,7 @@ fn the_log_command() {
     });
     s.artsync(&["run", "G/a", "--yes", "--allow-hooks"]);
     // As after a power failure.
-    let dir = s.path("state/artsync/logs");
+    let dir = s.path("share/artsync/logs");
     let start = r#"{"event":"start","job_file":"/j.json","job_id":"G/crash","job_name":"C","started":"2026-01-02T03:04:05Z"}"#;
     let crashed = dir.join("2026-01-02_030405_G_crash.jsonl");
     fs::write(
@@ -627,4 +629,25 @@ fn the_log_command() {
     );
     assert!(log(&["G/crash", "--last"]).contains("warning: p: hm"));
     assert!(log(&["NAS", "--last"]).contains("not kept"));
+}
+
+/// Earlier versions stored the logs in the state directory.
+#[test]
+fn logs_of_earlier_versions_are_found() {
+    let s = Setup::new(|_| {});
+    set_keep(&s, r#"{"keep_successful":true}"#);
+    s.artsync(&["run", "NAS/my-job", "--yes"]);
+    assert_eq!(logs(&s).len(), 2);
+    let (new, old) = (s.path("share/artsync/logs"), s.path("state/artsync/logs"));
+    fs::rename(&new, &old).unwrap();
+    fs::remove_file(s.path("state/artsync/history.jsonl")).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_artsync"));
+    let c = c.arg("log").env("XDG_CONFIG_HOME", s.path("config"));
+    let c = c.env("XDG_STATE_HOME", s.path("state"));
+    let o = c.env("XDG_DATA_HOME", s.path("share")).output().unwrap();
+    assert!(all_output(&o).contains("NAS/my-job"), "{o:?}");
+    // They are kept, and new ones are stored in the new place.
+    s.artsync(&["run", "NAS/my-job", "--yes"]);
+    assert_eq!(logs(&s).len(), 2);
+    assert_eq!(fs::read_dir(old).unwrap().count(), 2);
 }

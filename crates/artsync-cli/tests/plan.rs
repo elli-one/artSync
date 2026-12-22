@@ -11,6 +11,7 @@ fn artsync(args: &[&str]) -> Output {
         .args(args)
         // Not the history of the user who runs the tests.
         .env("XDG_STATE_HOME", "/nonexistent")
+        .env("XDG_DATA_HOME", "/nonexistent")
         .output()
         .unwrap()
 }

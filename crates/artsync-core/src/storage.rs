@@ -11,11 +11,11 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use artsync_config::SlowTarget;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::mounts::{Mount, Mounts};
+use crate::mounts::{Mount, Mounts, resolve};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageKind {
     /// SSD, NVMe or memory.
@@ -63,7 +63,7 @@ fn cpus() -> usize {
 }
 
 /// How a directory is scanned.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanThreads {
     pub storage: StorageKind,
     pub threads: usize,
@@ -115,7 +115,7 @@ impl std::fmt::Display for ScanThreads {
 }
 
 /// How source and target of a job were scanned.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanSetup {
     pub source: ScanThreads,
     pub target: ScanThreads,
@@ -134,7 +134,7 @@ impl std::fmt::Display for ScanSetup {
 }
 
 /// How the target is written to (`behaviour.slow_target`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteMode {
     /// Never `Auto`.
     pub mode: SlowTarget,
@@ -157,6 +157,29 @@ impl WriteMode {
             why: "specified".into(),
         }
     }
+}
+
+/// What jobs with this target share: its physical disks, or the server. Empty if unknown.
+pub fn shared_devices(target: &Path, mounts: &Mounts) -> BTreeSet<String> {
+    let Ok(target) = resolve(target) else {
+        return BTreeSet::new();
+    };
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    let disks = System::new(Path::new("/")).storage(&target, mounts).disks;
+    if !disks.is_empty() {
+        return disks.iter().map(|d| text(d)).collect();
+    }
+    let Some(m) = mounts.containing(&target) else {
+        return BTreeSet::new();
+    };
+    // `//server/share` or `server:/directory`
+    let source = text(&m.source);
+    let name = match source.strip_prefix("//") {
+        Some(rest) => rest.split('/').next().unwrap_or(rest),
+        None if source.contains(":/") => source.split(":/").next().unwrap_or(&source),
+        None => return BTreeSet::from([format!("{} {}", m.fs_type, m.device_number)]),
+    };
+    BTreeSet::from([format!("server {}", name.to_lowercase())])
 }
 
 impl std::fmt::Display for WriteMode {

@@ -19,9 +19,9 @@ use eframe::egui::{self, RichText, Ui};
 
 use crate::app::Request;
 use crate::data::Data;
-use crate::rule_dialog::{Decision, RuleDialog, changed_hint};
-use crate::task::{Answer, Choice, Done, Level, Phase, Question, Task};
+use crate::rule_dialog::{Decision, RuleDialog, changed_hint, common_folders};
 use crate::widgets::{self, Tone, cell, colored, duration, keep_widths, status_icon, status_tone};
+use artsync_core::task::{Answer, Choice, Done, Level, Phase, Question, Task};
 
 const COLUMNS: [&str; 7] = [
     "Action",
@@ -130,7 +130,8 @@ pub struct PlanView {
     plan: Option<Arc<Plan>>,
     chosen: Vec<bool>,
     left_out: Vec<bool>,
-    summary: PlanSummary,
+    /// The plan without what is left out: numbers, space and warnings.
+    rest: Option<Arc<Plan>>,
     search: String,
     rows: Vec<Row>,
     /// Closed folders of the tree.
@@ -148,7 +149,7 @@ pub struct PlanView {
 /// The dialog before a plan is executed.
 struct Confirm {
     /// Without what is left out.
-    plan: Plan,
+    plan: Arc<Plan>,
     allow: Allow,
     typed: String,
 }
@@ -160,7 +161,7 @@ impl PlanView {
             plan: None,
             chosen: Vec::new(),
             left_out: Vec::new(),
-            summary: PlanSummary::default(),
+            rest: None,
             search: String::new(),
             rows: Vec::new(),
             closed: HashSet::new(),
@@ -197,6 +198,9 @@ impl PlanView {
             changed_hint(ui, task.phase() == Phase::Asking);
         }
         messages(ui, &task);
+        if self.is_open() {
+            self.space(ui);
+        }
         if self.plan.is_some() {
             self.warnings(ui);
             self.filters(ui, state);
@@ -220,7 +224,7 @@ impl PlanView {
         let Some(p) = now else { return };
         self.chosen = vec![false; p.items.len()];
         self.left_out = self.chosen.clone();
-        self.summary = p.summary.clone();
+        self.rest = Some(Arc::clone(&p));
         self.selected.clear();
         self.anchor = None;
         self.rows_for = None;
@@ -297,12 +301,10 @@ impl PlanView {
                 if run
                     .on_disabled_hover_text("The job is disabled; enable it in the editor")
                     .clicked()
-                    && let Some(p) = &self.plan
+                    && let Some(p) = &self.rest
                 {
-                    let mut plan = (**p).clone();
-                    plan.leave_out(&self.chosen);
                     self.confirm = Some(Confirm {
-                        plan,
+                        plan: Arc::clone(p),
                         allow: Allow::default(),
                         typed: String::new(),
                     });
@@ -331,7 +333,7 @@ impl PlanView {
     }
 
     fn can_delete_first(&self) -> bool {
-        self.plan.as_ref().is_some_and(|p| {
+        self.rest.as_ref().is_some_and(|p| {
             !p.deletions_postponed()
                 && p.warnings.iter().any(|w| {
                     matches!(
@@ -419,18 +421,11 @@ impl PlanView {
             None => {}
             Some(Done::Compared) => {
                 let n = self.plan.as_ref().is_some_and(|p| p.summary.has_changes());
-                let mut text = if n {
+                let text = if n {
                     "Compared. Nothing has been changed yet.".to_owned()
                 } else {
                     "Source and target are the same; there is nothing to do.".to_owned()
                 };
-                if let Some(p) = self.plan.as_ref().filter(|_| n) {
-                    text += &format!(
-                        "  Space: {} needed, {} available.",
-                        human_bytes(p.space.needed),
-                        human_bytes(p.space.available)
-                    );
-                }
                 ui.label(text);
             }
             Some(Done::NotStarted(why)) => {
@@ -490,8 +485,41 @@ impl PlanView {
         }
     }
 
+    /// Follows what is left out, so that it is visible when the rest fits.
+    fn space(&self, ui: &mut Ui) {
+        let Some(p) = self.rest.as_ref().filter(|p| p.summary.has_changes()) else {
+            return;
+        };
+        let s = &p.space;
+        let mut text = format!(
+            "Space: {} needed, {} available",
+            human_bytes(s.needed),
+            human_bytes(s.available)
+        );
+        let tone = if s.sufficient {
+            text += "  ·  ✔ enough";
+            Tone::Good
+        } else {
+            let missing = (s.needed + s.reserve).saturating_sub(s.available);
+            text += &format!("  ·  ✖ {} too little", human_bytes(missing));
+            if s.reserve > 0 {
+                text += &format!(" ({} should stay free)", human_bytes(s.reserve));
+            }
+            Tone::Bad
+        };
+        let is_left_out = |i: &&PlanItem| i.action == Action::Skip(SkipReason::LeftOut);
+        let out = p.items.iter().filter(is_left_out).count();
+        ui.horizontal(|ui| {
+            ui.label(colored(ui, tone, text));
+            if out > 0 {
+                let n = widgets::count_of(out, "entry", "entries");
+                ui.label(colored(ui, Tone::Weak, format!("{n} left out")));
+            }
+        });
+    }
+
     fn warnings(&self, ui: &mut Ui) {
-        let Some(p) = &self.plan else { return };
+        let Some(p) = &self.rest else { return };
         let n = p.warnings.len() + p.errors.len();
         if n == 0 {
             return;
@@ -530,9 +558,13 @@ impl PlanView {
 
     fn filters(&mut self, ui: &mut Ui, state: &mut UiState) {
         let id = self.task.job.id.clone();
+        let summary = self
+            .rest
+            .as_ref()
+            .map_or_else(PlanSummary::default, |p| p.summary.clone());
         ui.horizontal_wrapped(|ui| {
             for c in Category::ALL {
-                let n = c.count(&self.summary);
+                let n = c.count(&summary);
                 let hidden = state.hidden.get(&id).is_some_and(|h| h.contains(c.name()));
                 let mut text = format!("{} {}", c.name(), n.count);
                 if n.bytes > 0 {
@@ -557,7 +589,7 @@ impl PlanView {
             ui.label(colored(
                 ui,
                 Tone::Weak,
-                format!("Unchanged {}", self.summary.equal),
+                format!("Unchanged {}", summary.equal),
             ));
             ui.separator();
             ui.selectable_value(&mut state.tree, false, "List");
@@ -624,6 +656,7 @@ impl PlanView {
         let mut widths = Vec::new();
         let mut toggle = None;
         let mut leave_out = None;
+        let mut folder = None;
         let mut exclude = None;
         let mut click = None;
         widgets::table(ui, state, "plan", &WIDTHS)
@@ -664,6 +697,26 @@ impl PlanView {
                             if ui.button("Include again").clicked() {
                                 leave_out = Some((path.clone(), row, false));
                             }
+                            // Of all selected entries, if this is one of them.
+                            let folders = if row.is_item {
+                                let selected = self.selected.iter();
+                                common_folders(selected.map(|i| p.items[*i].rel_path.as_path()))
+                            } else {
+                                common_folders([path.as_path()].into_iter())
+                            };
+                            if !folders.is_empty() {
+                                for (label, out) in
+                                    [("Leave out folder", true), ("Include folder again", false)]
+                                {
+                                    ui.menu_button(label, |ui| {
+                                        for f in &folders {
+                                            if ui.button(show(f)).clicked() {
+                                                folder = Some((f.clone(), out));
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                         }
                         if ui.button("Exclude permanently…").clicked() {
                             exclude = Some((path.clone(), row));
@@ -693,6 +746,9 @@ impl PlanView {
         }
         if let Some((path, row, out)) = leave_out {
             self.choose(&p, &path, row, out);
+        }
+        if let Some((f, out)) = folder {
+            self.choose_folder(&p, &f, out);
         }
         if let Some((path, row)) = exclude {
             let items: Vec<&PlanItem> = self.selected.iter().map(|i| &p.items[*i]).collect();
@@ -742,8 +798,27 @@ impl PlanView {
         if !out {
             self.include_needed(p, path);
         }
+        self.update_rest(p);
+    }
+
+    /// Leaves out everything in a folder, or includes it again.
+    fn choose_folder(&mut self, p: &Plan, folder: &Path, out: bool) {
+        for (item, chosen) in p.items.iter().zip(&mut self.chosen) {
+            if item.rel_path.starts_with(folder) {
+                *chosen = out;
+            }
+        }
+        if !out {
+            self.include_needed(p, folder);
+        }
+        self.update_rest(p);
+    }
+
+    fn update_rest(&mut self, p: &Plan) {
         self.left_out = p.dependents(&self.chosen);
-        self.summary = p.summary_without(&self.left_out);
+        let mut rest = p.clone();
+        rest.leave_out(&self.chosen);
+        self.rest = Some(Arc::new(rest));
     }
 
     /// What was included again is only processed if what it depends on is: the folders above
@@ -848,8 +923,7 @@ impl PlanView {
             for i in matches {
                 self.chosen[i] = true;
             }
-            self.left_out = p.dependents(&self.chosen);
-            self.summary = p.summary_without(&self.left_out);
+            self.update_rest(&p);
         }
     }
 
@@ -862,10 +936,9 @@ impl PlanView {
             self.task.answer(Answer::Plan(choice));
             return;
         }
-        let prepared = self.task.prepared(choice).map(Box::new);
         requests.push(Request::Run {
             file: self.task.job.file.clone(),
-            prepared,
+            compared: Some((self.task.id, choice)),
             delete_first: self.task.delete_first,
         });
     }

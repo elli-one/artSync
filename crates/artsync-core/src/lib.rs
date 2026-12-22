@@ -4,6 +4,7 @@
 //! which refuses plans that violate a safety rule (`safety`).
 
 pub mod compare;
+pub mod engine;
 pub mod entry;
 pub mod exec;
 pub mod filter;
@@ -16,14 +17,17 @@ mod log_html;
 pub mod mounts;
 pub mod names;
 pub mod plan;
+pub mod queue;
 pub mod runs;
 pub mod safety;
 pub mod saved;
 pub mod scan;
+pub mod schedule;
 pub mod session;
 pub mod storage;
 pub mod target;
 mod target_fs;
+pub mod task;
 mod throttle;
 mod versions;
 mod xattr;

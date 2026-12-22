@@ -143,18 +143,20 @@ Gemessen (2026-12-22, im Arbeitsspeicher, 200 000 Dateien): Zustand 6 MB; `plan`
 - [x] Job-Editor
 - [x] Persistenter UI-Zustand
 
-Offen geblieben (siehe 06, „Stand der Umsetzung“): zentrale Strings, Gesamtrate in der
-Statusleiste. Die Spalte *Next run* kommt mit den Zeitplänen.
+Offen geblieben (siehe 06, „Stand der Umsetzung“): zentrale Strings.
 
 **Meilenstein:** FreeFileSync wird nicht mehr gebraucht.
 
 ## Phase 6 – Parallelität und Automatisierung
 
-- [ ] Job-Queue mit Limits pro Ziel-Datenträger
-- [ ] Daemon (systemd-User-Service), GUI als Client
-- [ ] Zeitpläne
-- [ ] Start beim Einstecken eines bestimmten Laufwerks (udev/UDisks2)
-- [ ] Benachrichtigungen, Tray
+- [x] Job-Queue mit Limits pro Ziel-Datenträger
+- [x] Daemon (systemd-User-Service), GUI als Client
+- [x] Zeitpläne
+- [x] Start beim Einstecken eines bestimmten Laufwerks (über die Mount-Tabelle)
+- [x] Benachrichtigungen, Tray
+
+Noch nicht erprobt: echtes Einstecken eines Laufwerks, Standby, Betrieb als systemd-Unit über mehrere
+Tage, das Tray-Symbol in Cinnamon.
 
 ## Phase 7 – Extras
 

@@ -77,9 +77,10 @@ pub enum Event<'a> {
 }
 
 /// Something that went wrong with an entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
     /// Relative to source and target; empty if the run as a whole is concerned.
+    #[serde(serialize_with = "crate::entry::ser_path")]
     pub rel_path: PathBuf,
     pub message: String,
     /// What was to be done, if the whole action failed.
@@ -109,7 +110,7 @@ impl std::fmt::Display for Problem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PauseReason {
     User,
     /// Sizes in bytes; `needed` is the entry that did not fit.
@@ -133,7 +134,7 @@ impl std::fmt::Display for PauseReason {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AbortReason {
     Cancelled,
     TargetFull,
@@ -174,7 +175,7 @@ impl std::fmt::Display for RunStatus {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub started: jiff::Timestamp,
     pub duration: Duration,

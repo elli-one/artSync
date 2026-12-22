@@ -30,8 +30,7 @@ Format: Frage · Optionen · **Entscheidung** · Umsetzung
 
 6. **IPC GUI ↔ Daemon**
    **Entscheidung:** kein D-Bus. Unix-Socket mit JSON.
-   Vorschlag: REST über den Unix-Socket, Fortschritt per Server-Sent Events (02).
-   **Offen:** REST bestätigen oder schlankeres JSON-Lines-Protokoll?
+   Umgesetzt als JSON-Zeilen statt REST (Begründung in 02).
 
 ## Verhalten
 
@@ -113,6 +112,8 @@ Format: Frage · Optionen · **Entscheidung** · Umsetzung
     oder sollen die Logs sichtbarer liegen, z. B. `~/artsync/logs/`?
     **Entscheidung:**
     `~/artsync/logs/` ist link nach ~/.local/state/artsync/logs/
+    **Geändert (2026-12-22):** Logs unter `~/.local/share/artsync/logs/`, kein Link. artsync legt
+    nie einen Ordner direkt unter `~` an.
     
 
 ## Neu aus den Messungen (07, Phase 1)

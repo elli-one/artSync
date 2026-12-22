@@ -49,7 +49,7 @@ impl HistoryView {
         let before = self.selected.zip(self.runs.as_ref().ok());
         let before = before.and_then(|(i, r)| r.get(i)).map(key);
         let file = self.env.paths.history_file();
-        self.runs = runs::all(&file, &self.env.logs_dir)
+        self.runs = runs::all(&file, &self.env.paths.all_logs_dirs(&self.env.settings))
             .map(|mut r| {
                 r.reverse();
                 r

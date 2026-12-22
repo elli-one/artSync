@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use artsync_config::{JobEntry, Paths, UiState, load_ui_state, save_ui_state};
+use artsync_core::engine::{Engine, Series, Start, Started};
 use artsync_core::format::human_bytes;
 use artsync_core::names::visible;
-use artsync_core::session::JobRef;
+use artsync_core::task::{Choice, Notify, Phase, Task};
+use artsync_daemon::client::{Client, ServiceState};
 use eframe::egui::{self, RichText, Ui};
 
 use crate::data::{Data, Watcher};
@@ -18,7 +20,6 @@ use crate::history_view::HistoryView;
 use crate::import_view::ImportView;
 use crate::job_list::JobList;
 use crate::plan_view::PlanView;
-use crate::task::{Options, Phase, Prepared, Task, start};
 use crate::widgets::{Tone, colored};
 
 pub enum Tab {
@@ -36,15 +37,11 @@ pub enum Request {
     },
     Run {
         file: PathBuf,
-        prepared: Option<Box<Prepared>>,
+        /// The task with the plan that the user has seen, and what they decided.
+        compared: Option<(u64, Choice)>,
         delete_first: bool,
     },
-    /// Several jobs, one after the other.
-    RunSeries {
-        files: Vec<PathBuf>,
-        ask: bool,
-        allow_hooks: bool,
-    },
+    RunSeries(Series),
     /// Shows the plan or run of a job.
     Show(PathBuf),
     Edit(PathBuf),
@@ -69,6 +66,10 @@ pub struct App {
     pub active: usize,
     /// The latest task of each job, the oldest first.
     pub tasks: Vec<Arc<Task>>,
+    /// For the jobs that run in this window, because there is no service.
+    engine: Engine,
+    /// The service, if it is running. It does everything that is started from then on.
+    client: Client,
     error: Option<String>,
     /// Set by a signal.
     pub quit: Arc<AtomicBool>,
@@ -89,7 +90,11 @@ impl App {
             s.interaction.selectable_labels = false;
         });
         let ui_state = load_ui_state(&paths.ui_state_file());
+        let c = ctx.clone();
+        let notify: Notify = Arc::new(move || c.request_repaint());
         Self {
+            engine: Engine::new(paths.clone(), Arc::clone(&notify)),
+            client: Client::start(paths.clone(), notify),
             data: Data::load(&paths),
             watcher: Watcher::start(paths.clone(), ctx.clone()),
             paths,
@@ -130,39 +135,53 @@ impl App {
         self.tasks.iter().filter(|t| t.is_active())
     }
 
-    /// Creates a task that replaces the one of an earlier run.
-    fn add_task(
-        &mut self,
-        file: &Path,
-        dry_run: bool,
-        delete_first: bool,
-        ctx: &egui::Context,
-    ) -> Result<Arc<Task>, String> {
-        let Some(e) = self.entry(file) else {
-            return Err(format!("the job {} no longer exists", file.display()));
-        };
-        let job = JobRef::new(e.id(), e.job.clone(), &e.path);
-        if let Some(t) = self.tasks.iter().find(|t| t.job.file == job.file)
-            && t.is_active()
-        {
-            // The result of a comparison is not needed any more.
-            if !t.dry_run {
-                return Err(format!("{} is already in progress", visible(&job.id)));
+    pub fn service(&self) -> ServiceState {
+        self.client.state()
+    }
+
+    fn start(&mut self, what: Start) -> Result<Started, String> {
+        let started = if self.client.is_connected() {
+            let files: &[PathBuf] = match &what {
+                Start::Compare { .. } => &[],
+                Start::Run { file, .. } => std::slice::from_ref(file),
+                Start::Series(s) => &s.files,
+            };
+            // Started before there was a service.
+            let here = |f: &PathBuf| Self::task(&self.engine.tasks(), f);
+            let mut here = files.iter().filter_map(here);
+            if let Some(t) = here.find(|t| t.is_active() && !t.dry_run) {
+                return Err(format!("{} is already in progress", visible(&t.job.id)));
             }
-            t.stop();
+            self.client.start_jobs(what)?
+        } else {
+            self.engine.start(what)?
+        };
+        if !started.errors.is_empty() {
+            self.error = Some(started.errors.join("\n"));
         }
-        self.tasks.retain(|t| t.job.file != job.file);
-        let t = Task::new(job, dry_run, delete_first, ctx);
-        self.tasks.push(Arc::clone(&t));
-        // The tab of the job shows the new task.
+        self.collect_tasks();
+        Ok(started)
+    }
+
+    /// Takes over the tasks of the service and of this window.
+    fn collect_tasks(&mut self) {
+        let mut all = self.engine.tasks();
+        all.extend(self.client.tasks());
+        // The IDs grow with time.
+        all.sort_by_key(|t| std::cmp::Reverse(t.id));
+        let mut seen = BTreeSet::new();
+        all.retain(|t| seen.insert(t.job.file.clone()));
+        all.reverse();
+        self.tasks = all;
+        // The tab of a job shows its latest task.
         for tab in &mut self.tabs {
             if let Tab::Plan(v) = tab
-                && v.task.job.file == t.job.file
+                && let Some(t) = self.tasks.iter().find(|t| t.job.file == v.task.job.file)
+                && t.id > v.task.id
             {
-                v.replace_task(Arc::clone(&t));
+                v.replace_task(Arc::clone(t));
             }
         }
-        Ok(t)
     }
 
     /// Opens the tab of a job, or creates it.
@@ -181,67 +200,39 @@ impl App {
         self.active = self.tabs.len();
     }
 
-    pub fn handle(&mut self, r: Request, ctx: &egui::Context) {
-        if let Err(e) = self.try_handle(r, ctx) {
+    pub fn handle(&mut self, r: Request) {
+        if let Err(e) = self.try_handle(r) {
             self.error = Some(e);
         }
     }
 
-    fn try_handle(&mut self, r: Request, ctx: &egui::Context) -> Result<(), String> {
-        let env = || {
-            self.data.env.clone().ok_or_else(|| {
-                let why = self.data.error.clone().unwrap_or_default();
-                format!("the settings cannot be used: {why}")
-            })
-        };
+    fn try_handle(&mut self, r: Request) -> Result<(), String> {
         match r {
             Request::Compare { file, delete_first } => {
-                let env = env()?;
-                let t = self.add_task(&file, true, delete_first, ctx)?;
-                self.show_task(&t);
-                start(vec![t], env, || Options::Ask(None));
+                let s = self.start(Start::Compare { file, delete_first })?;
+                s.tasks.iter().for_each(|t| self.show_task(t));
             }
             Request::Run {
                 file,
-                prepared,
+                compared,
                 delete_first,
             } => {
-                let env = env()?;
-                let t = self.add_task(&file, false, delete_first, ctx)?;
-                self.show_task(&t);
-                let mut prepared = prepared;
-                start(vec![t], env, move || Options::Ask(prepared.take()));
+                let s = self.start(Start::Run {
+                    file,
+                    delete_first,
+                    compared,
+                })?;
+                s.tasks.iter().for_each(|t| self.show_task(t));
             }
-            Request::RunSeries {
-                files,
-                ask,
-                allow_hooks,
-            } => {
-                let env = env()?;
-                let mut tasks = Vec::new();
-                for f in &files {
-                    match self.add_task(f, false, false, ctx) {
-                        Ok(t) => tasks.push(t),
-                        Err(e) => self.error = Some(e),
-                    }
-                }
-                start(tasks, env, move || {
-                    if ask {
-                        Options::Ask(None)
-                    } else {
-                        Options::Unattended { allow_hooks }
-                    }
-                });
+            Request::RunSeries(s) => {
+                self.start(Start::Series(s))?;
             }
             Request::Show(file) => match Self::task(&self.tasks, &file) {
                 Some(t) => self.show_task(&t),
-                None => self.try_handle(
-                    Request::Compare {
-                        file,
-                        delete_first: false,
-                    },
-                    ctx,
-                )?,
+                None => self.try_handle(Request::Compare {
+                    file,
+                    delete_first: false,
+                })?,
             },
             Request::Edit(file) => {
                 let open = |t: &Tab| matches!(t, Tab::Edit(e) if e.file() == Some(&file));
@@ -268,8 +259,12 @@ impl App {
             }
             Request::History(job) => {
                 self.tabs.retain(|t| !matches!(t, Tab::History(_)));
-                let env = env()?;
-                self.open_tab(Tab::History(Box::new(HistoryView::new(&env, job))));
+                let env = self.data.env.as_ref().ok_or_else(|| {
+                    let why = self.data.error.clone().unwrap_or_default();
+                    format!("the settings cannot be used: {why}")
+                })?;
+                let view = HistoryView::new(env, job);
+                self.open_tab(Tab::History(Box::new(view)));
             }
             Request::Refresh => self.watcher.refresh(),
             Request::Error(e) => return Err(e),
@@ -366,6 +361,17 @@ impl App {
                     ui.label(colored(ui, Tone::Warn, format!("{asking} waiting for you")));
                 }
             }
+            let (tone, text) = match self.service() {
+                ServiceState::Connected => (Tone::Weak, "service running".into()),
+                ServiceState::Connecting => (Tone::Weak, String::new()),
+                ServiceState::Unusable(why) => (Tone::Bad, why),
+                ServiceState::Absent if self.data.needs_service() => (
+                    Tone::Warn,
+                    "service not running: jobs do not start by themselves".into(),
+                ),
+                ServiceState::Absent => (Tone::Weak, "service not running".into()),
+            };
+            ui.label(colored(ui, tone, visible(&text)));
             if let Some(e) = &self.data.error {
                 ui.label(colored(ui, Tone::Bad, visible(e)));
             }
@@ -387,7 +393,7 @@ impl App {
             }
         }
         if self.ask_quit {
-            let n = self.active_tasks().filter(|t| !t.dry_run).count();
+            let n = self.active_tasks().filter(|t| ends_with_window(t)).count();
             let unsaved = self.has_unsaved();
             let (mut stop, mut back) = (false, false);
             let r = egui::Modal::new(egui::Id::unique("quit")).show(ctx, |ui| {
@@ -424,7 +430,7 @@ impl App {
             self.quitting = true;
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            if self.active_tasks().any(|t| !t.dry_run) || self.has_unsaved() {
+            if self.active_tasks().any(|t| ends_with_window(t)) || self.has_unsaved() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.ask_quit = true;
             } else {
@@ -435,10 +441,12 @@ impl App {
             return;
         }
         for t in self.active_tasks().filter(|t| !t.is_stopping()) {
-            t.stop();
+            if t.dry_run || ends_with_window(t) {
+                t.stop();
+            }
         }
         // A comparison changes nothing, there is no need to wait for it.
-        if self.active_tasks().any(|t| !t.dry_run) {
+        if self.active_tasks().any(|t| ends_with_window(t)) {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
@@ -483,6 +491,7 @@ impl App {
 
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.collect_tasks();
         if let Some(d) = self.watcher.take() {
             let is_new_run = d.last_runs != self.data.last_runs;
             self.data = d;
@@ -498,6 +507,7 @@ impl App {
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let mut requests = Vec::new();
+        let has_service = self.client.is_connected();
         egui::CentralPanel::default().show(ui, |ui| {
             if self.quitting {
                 ui.centered_and_justified(|ui| ui.heading("Stopping …"));
@@ -519,22 +529,28 @@ impl App {
                 }
                 match &mut self.tabs[self.active - 1] {
                     Tab::Plan(v) => v.show(ui, &mut self.ui_state, &self.data, &mut requests),
-                    Tab::Edit(e) => e.show(ui, &self.paths, &mut requests),
+                    Tab::Edit(e) => e.show(ui, &self.paths, has_service, &mut requests),
                     Tab::History(h) => h.show(ui, &mut self.ui_state, &mut requests),
                     Tab::Import(i) => i.show(ui, &self.paths, &mut requests),
                 }
             });
         });
         for r in requests {
-            self.handle(r, &ctx);
+            self.handle(r);
         }
         self.dialogs(&ctx);
         self.keep_state(&ctx);
     }
 }
 
+/// Runs of the service go on without the window, unless they wait for an answer.
+fn ends_with_window(t: &Task) -> bool {
+    !t.dry_run && (!t.is_mirror() || t.phase() == Phase::Asking)
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.collect_tasks();
         self.closing(ctx);
     }
 

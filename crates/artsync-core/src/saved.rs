@@ -36,7 +36,7 @@ const EXTENSION: &str = "state";
 const SAMPLES: usize = 100;
 
 /// Where the contents of the target are known from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetScan {
     /// Fast mode is off.

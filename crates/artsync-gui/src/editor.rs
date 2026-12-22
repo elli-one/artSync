@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use artsync_config::{
-    CompareMethod, DeleteMode, FilterSyntax, FsyncMode, Job, JobEntry, OnTargetFull, OwnerMode,
-    Paths, SlowTarget, SymlinkMode, TargetDevice, create_job, load_job, save_job,
+    CompareMethod, DeleteMode, FilterSyntax, FsyncMode, Job, JobEntry, OnConnect, OnTargetFull,
+    OwnerMode, Paths, SlowTarget, SymlinkMode, TargetDevice, create_job, load_job, save_job,
 };
 use artsync_core::Filter;
 use artsync_core::mounts::Mounts;
@@ -18,6 +18,7 @@ use eframe::egui::{self, Ui};
 
 use crate::app::Request;
 use crate::job_list::{name_and_group, target_file};
+use crate::schedule_form::ScheduleForm;
 use crate::widgets::{FolderDialog, Tone, colored};
 
 pub struct Editor {
@@ -56,6 +57,7 @@ struct Texts {
     post_success: String,
     post_error: String,
     post: String,
+    schedule: ScheduleForm,
 }
 
 impl Texts {
@@ -79,6 +81,7 @@ impl Texts {
             post_success: j.hooks.post_success.join("\n"),
             post_error: j.hooks.post_error.join("\n"),
             post: j.hooks.post.join("\n"),
+            schedule: ScheduleForm::of(j.automation.schedule.as_ref()),
         }
     }
 
@@ -135,6 +138,16 @@ impl Texts {
                     Err(_) => problems.push(format!("the {name} size must be a number of bytes")),
                 },
             }
+        }
+        if self.schedule != before.schedule {
+            match self.schedule.result() {
+                Ok(s) => j.automation.schedule = s,
+                Err(e) => problems.push(e),
+            }
+        }
+        // It was only given for the commands at that time.
+        if !j.automation.approves(&j.hooks) {
+            j.automation.approved_commands = None;
         }
         let parts = self.time_shifts.split([',', ' ']).filter(|p| !p.is_empty());
         match parts.map(str::parse).collect::<Result<Vec<u32>, _>>() {
@@ -227,7 +240,13 @@ impl Editor {
         (job, problems)
     }
 
-    pub fn show(&mut self, ui: &mut Ui, paths: &Paths, requests: &mut Vec<Request>) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        paths: &Paths,
+        has_service: bool,
+        requests: &mut Vec<Request>,
+    ) {
         if let Some(p) = self.browse_source.take() {
             self.text.source = p.to_string_lossy().into_owned();
         }
@@ -260,7 +279,7 @@ impl Editor {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                self.form(ui, &job);
+                self.form(ui, &job, has_service);
             });
         self.dialogs(ui.ctx(), &job, paths, requests);
     }
@@ -347,7 +366,7 @@ impl Editor {
         }
     }
 
-    fn form(&mut self, ui: &mut Ui, result: &Job) {
+    fn form(&mut self, ui: &mut Ui, result: &Job, has_service: bool) {
         let is_new = self.original.is_none();
         section(ui, "Job", true, |ui| {
             if is_new {
@@ -371,6 +390,10 @@ impl Editor {
                 ));
             }
         });
+        let is_open = !self.opened.0.automation.is_default();
+        section(ui, "Automatic start", is_open, |ui| {
+            self.automation(ui, result, has_service);
+        });
         section(ui, "Filter", true, |ui| self.filter(ui, result));
         self.comparison(ui);
         self.behaviour(ui);
@@ -392,6 +415,62 @@ impl Editor {
                     "0 = no limit",
                 );
             });
+        });
+    }
+
+    fn automation(&mut self, ui: &mut Ui, result: &Job, has_service: bool) {
+        ui.label(
+            "The job then runs without asking. If it violates a safety rule, e.g. too many \
+             deletions or a missing disk, it is not executed, and you are notified.",
+        );
+        if !has_service {
+            ui.label(colored(
+                ui,
+                Tone::Warn,
+                "This needs the background service, which is not running. \
+                 \"artsync-daemon install\" sets it up.",
+            ));
+        }
+        grid(ui, "automation", |ui| {
+            self.text.schedule.show(ui);
+            choice(
+                ui,
+                "When the target device is connected",
+                &mut self.job.automation.on_connect,
+                &[
+                    (OnConnect::Nothing, "do nothing"),
+                    (OnConnect::Ask, "ask whether to run"),
+                    (OnConnect::Run, "run without asking"),
+                ],
+            );
+            if !result.hooks.is_empty() {
+                let mut approved = self.job.automation.approves(&result.hooks);
+                ui.label("");
+                let r = ui.checkbox(
+                    &mut approved,
+                    "Execute the commands of this job without asking",
+                );
+                if r.changed() {
+                    self.job.automation.approved_commands =
+                        approved.then(|| result.hooks.fingerprint());
+                }
+                r.on_hover_text(
+                    "Applies to the commands as they are now. If they are changed, they have \
+                     to be approved again.",
+                );
+                ui.end_row();
+                let is_automatic = result.automation.schedule.is_some()
+                    || result.automation.on_connect != OnConnect::Nothing;
+                if is_automatic && !approved {
+                    ui.label("");
+                    ui.label(colored(
+                        ui,
+                        Tone::Warn,
+                        "Without this, the job does not start by itself.",
+                    ));
+                    ui.end_row();
+                }
+            }
         });
     }
 

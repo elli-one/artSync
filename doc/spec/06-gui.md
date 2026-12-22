@@ -27,7 +27,7 @@ auf einen Blick sieht, was wann zuletzt gelaufen ist und ob es geklappt hat.
 | Target | ✓ / ✗ (Datenträger erkannt) |
 | Last run | Datum/Uhrzeit, Dauer |
 | Result | success · warnings · failed · aborted (farbig) |
-| Next run | geplanter nächster Lauf (sobald Zeitpläne existieren) |
+| Next run | nächster Termin des Jobs oder seiner Gruppe, oder „when connected“ |
 | Status | idle · scanning · running (Fortschrittsbalken) · paused · error |
 
 - Werkzeugleiste: **Compare**, **Run**, **Stop**, **Edit**, **Log**, **New**, **Import…**
@@ -106,19 +106,25 @@ jederzeit über *Import…* erreichbar.
 - **Duplicate** legt die Kopie deaktiviert an.
 - **Beenden:** Laufende Jobs werden nach Rückfrage sauber gestoppt; auch bei Abmeldung.
 - **Exclude permanently…** (Kontextmenü, auch Mehrfachauswahl): legt Ausschlussregeln in der
-  Syntax des Jobs an, für genau den Eintrag, den Namen oder die Endung; der Text ist vor dem
+  Syntax des Jobs an, für genau den Eintrag, den Namen, die Endung oder einen ganzen Ordner
+  darüber; der Text ist vor dem
   Speichern änderbar, die Zahl der Treffer im Plan wird gezeigt. Mit
   `delete_excluded_in_target` warnt der Dialog, dass der nächste Lauf die Kopien löscht. Wartet
   ein Lauf auf die Bestätigung, werden die Treffer aus ihm ausgenommen. In FFS-Syntax werden
   Sonderzeichen in Namen zu `?`, weil es dort keine Maskierung gibt.
-- Noch offen: zentrale Strings, Gesamtrate in der
-  Statusleiste, *Next run*, parallele Queue je Datenträger (Phase 6).
-
-## Später
-
-- Tray-Icon (laufende Jobs, Schnellstart)
-- Desktop-Benachrichtigungen bei Ende/Fehler
-- GUI als Client des Daemons (Jobs laufen weiter, wenn die GUI geschlossen wird)
+- **Ganze Ordner auslassen:** Kontextmenü *Leave out folder* / *Include folder again* mit allen
+  Ordnern über dem Eintrag, auch in der Liste.
+- **Platzbedarf:** eigene Zeile mit Bedarf, verfügbarem Platz und was fehlt. Zahlen und Warnungen
+  gelten immer für den Plan ohne das Ausgelassene, auch nach *Exclude permanently…*.
+- **Dienst:** Die Statusleiste zeigt, ob er läuft, und warnt, wenn Jobs von selbst starten sollen und
+  er fehlt. Läuft er, bleiben seine Läufe beim Schließen des Fensters bestehen.
+- **Automatic start** (Editor): Zeitplan, Verhalten beim Einstecken, Freigabe der Befehle. Die
+  Freigabe verschwindet, sobald ein Befehl geändert wird. Kontextmenü einer Gruppe: *Schedule…*.
+- **Mehrere Jobs:** wahlweise gleichzeitig, wenn die Ziel-Datenträger verschieden sind
+  (Vorgabe aus `run_sequential` der Gruppe).
+- **Tray** (vom Dienst): öffnen, laufende Jobs mit Stopp, *Run now* für aktivierte Jobs. *Run now*
+  läuft ohne Rückfragen mit den Regeln von `--yes`.
+- Noch offen: zentrale Strings.
 
 ## Ergänzungen
 

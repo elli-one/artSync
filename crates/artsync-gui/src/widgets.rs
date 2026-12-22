@@ -153,5 +153,9 @@ impl FolderDialog {
 
 /// "1 job", "2 jobs".
 pub fn count(n: usize, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+    count_of(n, what, &format!("{what}s"))
+}
+
+pub fn count_of(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }

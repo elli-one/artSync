@@ -5,21 +5,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use artsync_config::{
-    JobEntry, Paths, UiState, create_job, is_valid_name, job_file, move_job, remove_job,
+    JobEntry, OnConnect, Paths, UiState, change_group, create_job, is_valid_name, job_file,
+    move_job, remove_job,
 };
+use artsync_core::engine::Series;
 use artsync_core::format::human_bytes;
 use artsync_core::names::{show, visible};
+use artsync_core::task::{Done, Origin, Phase, Task};
 use eframe::egui::{self, RichText, Ui};
 
 use crate::app::{App, Request};
 use crate::data::{Data, TargetState};
-use crate::task::{Done, Phase, Task};
+use crate::schedule_form::ScheduleForm;
 use crate::widgets::{
     self, Tone, cell, colored, duration, keep_widths, status_icon, status_tone, when,
 };
 
-const COLUMNS: [&str; 6] = ["Name", "Source", "Target", "Last run", "Result", "Status"];
-const WIDTHS: [f32; 6] = [260.0, 260.0, 260.0, 190.0, 100.0, 180.0];
+const COLUMNS: [&str; 7] = [
+    "Name", "Source", "Target", "Last run", "Result", "Next run", "Status",
+];
+const WIDTHS: [f32; 7] = [220.0, 215.0, 215.0, 185.0, 90.0, 125.0, 150.0];
 
 #[derive(Default)]
 pub struct JobList {
@@ -36,8 +41,19 @@ enum Dialog {
         disabled: usize,
         /// Job and command.
         commands: Vec<(String, String)>,
+        /// Fingerprints of the commands by file.
+        fingerprints: BTreeMap<PathBuf, String>,
         ask: bool,
         allow_hooks: bool,
+        parallel: bool,
+    },
+    Schedule {
+        group: Vec<String>,
+        form: ScheduleForm,
+        sequential: bool,
+        /// Jobs with commands that were not approved.
+        not_approved: Vec<String>,
+        error: Option<String>,
     },
     Move {
         file: PathBuf,
@@ -154,7 +170,7 @@ impl JobList {
             ui.separator();
             if button(ui, !data.tree.jobs.is_empty(), "Run all…") {
                 let all: Vec<_> = data.tree.jobs.iter().collect();
-                self.series(&all, "Run all jobs");
+                self.series(&all, "Run all jobs", false);
             }
         });
     }
@@ -163,15 +179,15 @@ impl JobList {
         if let [e] = jobs {
             requests.push(Request::Run {
                 file: e.path.clone(),
-                prepared: None,
+                compared: None,
                 delete_first: false,
             });
         } else {
-            self.series(jobs, title);
+            self.series(jobs, title, false);
         }
     }
 
-    fn series(&mut self, jobs: &[&JobEntry], title: &str) {
+    fn series(&mut self, jobs: &[&JobEntry], title: &str, parallel: bool) {
         let enabled = || jobs.iter().filter(|e| e.job.enabled);
         self.dialog = Some(Dialog::Series {
             title: title.to_owned(),
@@ -184,8 +200,13 @@ impl JobList {
                     commands.map(|c| (e.id(), c)).collect::<Vec<_>>()
                 })
                 .collect(),
+            fingerprints: enabled()
+                .filter(|e| !e.job.hooks.is_empty())
+                .map(|e| (e.path.clone(), e.job.hooks.fingerprint()))
+                .collect(),
             ask: true,
             allow_hooks: false,
+            parallel,
         });
     }
 
@@ -276,7 +297,15 @@ impl JobList {
                                 .filter(|e| e.group.starts_with(path))
                                 .collect();
                             if ui.button("Run group…").clicked() {
-                                self.series(&members, &format!("Run the group {id}"));
+                                let parallel = data
+                                    .tree
+                                    .groups
+                                    .get(path)
+                                    .is_some_and(|g| !g.run_sequential);
+                                self.series(&members, &format!("Run the group {id}"), parallel);
+                            }
+                            if ui.button("Schedule…").clicked() {
+                                self.dialog = Some(schedule_of(path, &members, data));
                             }
                             if ui.button("Select all jobs").clicked() {
                                 self.selected = members.iter().map(|e| e.path.clone()).collect();
@@ -346,7 +375,7 @@ impl JobList {
             let jobs = data.tree.jobs.iter();
             let selected: Vec<_> = jobs.filter(|e| self.selected.contains(&e.path)).collect();
             if ui.button("Run the selected jobs…").clicked() {
-                self.series(&selected, "Run the selected jobs");
+                self.series(&selected, "Run the selected jobs", false);
             }
             if ui.button("Delete the selected jobs…").clicked() {
                 self.dialog = Some(Dialog::Delete(self.selected.iter().cloned().collect()));
@@ -418,6 +447,7 @@ impl JobList {
             close = match &mut dialog {
                 Dialog::Series { .. } => series_dialog(ui, &mut dialog, requests),
                 Dialog::Move { .. } => move_dialog(ui, &mut dialog, data, paths, requests),
+                Dialog::Schedule { .. } => schedule_dialog(ui, &mut dialog, paths, requests),
                 Dialog::Delete(files) => delete_dialog(ui, files, data, requests),
             };
         });
@@ -468,6 +498,11 @@ fn rows<'a>(data: &'a Data, shown: &BTreeMap<&Path, Shown>, state: &UiState) -> 
             "Result" => {
                 let last = shown[e.path.as_path()].last.as_ref();
                 last.map_or(String::new(), |l| l.2.clone())
+            }
+            "Next run" => {
+                // Those without one come last.
+                let next = data.next_runs.get(&e.path);
+                next.map_or("~".into(), |n| format!("{:020}", n.at.as_millisecond()))
             }
             _ => e.job.name.to_lowercase(),
         };
@@ -544,6 +579,25 @@ fn job_row(row: &mut egui_extras::TableRow<'_, '_>, e: &JobEntry, s: &Shown, dat
         }
     });
     row.col(|ui| {
+        if let Some(n) = data.next_runs.get(&e.path) {
+            let mut why = n.schedule.clone();
+            if let Some(g) = &n.group {
+                why += &format!(" (group {})", visible(g));
+            }
+            cell(ui, when(n.at)).on_hover_text(why);
+        } else if e.job.enabled {
+            match e.job.automation.on_connect {
+                OnConnect::Nothing => {}
+                OnConnect::Ask => {
+                    cell(ui, "asks when connected");
+                }
+                OnConnect::Run => {
+                    cell(ui, "when connected");
+                }
+            }
+        }
+    });
+    row.col(|ui| {
         if let Some(t) = &s.task {
             task_state(ui, t);
         }
@@ -615,22 +669,25 @@ fn series_dialog(ui: &mut Ui, d: &mut Dialog, requests: &mut Vec<Request>) -> bo
         files,
         disabled,
         commands,
+        fingerprints,
         ask,
         allow_hooks,
+        parallel,
     } = d
     else {
         return true;
     };
     ui.heading(visible(title));
-    let mut text = format!(
-        "{}, one after the other.",
-        widgets::count(files.len(), "job")
-    );
+    let mut text = format!("{}.", widgets::count(files.len(), "job"));
     if *disabled > 0 {
         text += &format!(" {disabled} are disabled and skipped.");
     }
     ui.label(text);
     ui.label("A job that fails or cannot start does not stop the others.");
+    ui.checkbox(
+        parallel,
+        "Run jobs with different target devices at the same time",
+    );
     ui.add_space(6.0);
     ui.radio_value(ask, true, "Show me every plan before it is executed");
     ui.radio_value(ask, false, "Run without asking");
@@ -665,12 +722,102 @@ fn series_dialog(ui: &mut Ui, d: &mut Dialog, requests: &mut Vec<Request>) -> bo
     ui.horizontal(|ui| {
         let start = ui.add_enabled(!files.is_empty(), egui::Button::new("▶ Start"));
         if start.clicked() {
-            requests.push(Request::RunSeries {
+            requests.push(Request::RunSeries(Series {
                 files: files.clone(),
                 ask: *ask,
-                allow_hooks: *allow_hooks,
-            });
+                approved: if *allow_hooks {
+                    fingerprints.clone()
+                } else {
+                    BTreeMap::new()
+                },
+                parallel: *parallel,
+                origin: Origin::User,
+            }));
             return true;
+        }
+        ui.button("Cancel").clicked()
+    })
+    .inner
+}
+
+fn schedule_of(group: &[String], members: &[&JobEntry], data: &Data) -> Dialog {
+    let options = data.tree.groups.get(group);
+    let not_approved = members.iter().filter(|e| {
+        e.job.enabled && !e.job.hooks.is_empty() && !e.job.automation.approves(&e.job.hooks)
+    });
+    Dialog::Schedule {
+        group: group.to_vec(),
+        form: ScheduleForm::of(options.and_then(|o| o.schedule.as_ref())),
+        sequential: options.is_none_or(|o| o.run_sequential),
+        not_approved: not_approved.map(|e| visible(&e.job.name)).collect(),
+        error: None,
+    }
+}
+
+fn schedule_dialog(
+    ui: &mut Ui,
+    d: &mut Dialog,
+    paths: &Paths,
+    requests: &mut Vec<Request>,
+) -> bool {
+    let Dialog::Schedule {
+        group,
+        form,
+        sequential,
+        not_approved,
+        error,
+    } = d
+    else {
+        return true;
+    };
+    ui.heading(format!(
+        "Schedule of the group {}",
+        visible(&group.join("/"))
+    ));
+    ui.label(
+        "All enabled jobs of the group run without asking. A job that violates a safety rule \
+         is not executed.",
+    );
+    ui.add_space(6.0);
+    egui::Grid::new("group-schedule")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| form.show(ui));
+    let mut parallel = !*sequential;
+    ui.checkbox(
+        &mut parallel,
+        "Run jobs with different target devices at the same time",
+    );
+    *sequential = !parallel;
+    if !not_approved.is_empty() {
+        let text = format!(
+            "These jobs contain commands that are not approved, and do not start: {}. \
+             Approve them in the editor of the job.",
+            not_approved.join(", ")
+        );
+        ui.label(colored(ui, Tone::Warn, text));
+    }
+    let schedule = form.result();
+    if let Some(e) = error.as_ref().or(schedule.as_ref().err()) {
+        ui.label(colored(ui, Tone::Bad, visible(e)));
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let save = ui.add_enabled(schedule.is_ok(), egui::Button::new("Save"));
+        if save.clicked()
+            && let Ok(schedule) = schedule
+        {
+            let saved = change_group(&paths.jobs_dir(), group, |g| {
+                g.schedule = schedule;
+                g.run_sequential = *sequential;
+            });
+            match saved {
+                Ok(()) => {
+                    requests.push(Request::Refresh);
+                    return true;
+                }
+                Err(e) => *error = Some(e.to_string()),
+            }
         }
         ui.button("Cancel").clicked()
     })
@@ -721,6 +868,8 @@ fn move_dialog(
                     job.name = format!("{} (copy)", job.name);
                     // With the same target, both would undo what the other one did.
                     job.enabled = false;
+                    // The approval was for the other job.
+                    job.automation.approved_commands = None;
                     create_job(&to, &job).map_err(|e| e.to_string())
                 } else if to == *file {
                     Ok(())

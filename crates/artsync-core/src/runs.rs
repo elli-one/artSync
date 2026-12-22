@@ -34,7 +34,7 @@ impl Run {
 }
 
 /// Oldest first.
-pub fn all(history_file: &Path, logs_dir: &Path) -> io::Result<Vec<Run>> {
+pub fn all(history_file: &Path, logs_dirs: &[PathBuf]) -> io::Result<Vec<Run>> {
     let mut runs: Vec<Run> = history::all_runs(history_file)?
         .into_iter()
         .map(|r| Run {
@@ -52,7 +52,10 @@ pub fn all(history_file: &Path, logs_dir: &Path) -> io::Result<Vec<Run>> {
         .filter_map(|r| Some(r.log.as_ref()?.with_extension("")))
         .collect();
     // Runs that crashed or did not start after the commands of the job.
-    let logs = log::list(logs_dir)?;
+    let mut logs = Vec::new();
+    for dir in logs_dirs {
+        logs.extend(log::list(dir)?);
+    }
     runs.extend(
         logs.into_iter()
             .filter(|l| !known.contains(&l.file.with_extension("")))

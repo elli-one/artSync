@@ -5,6 +5,7 @@ members = [
     "crates/artsync-core",
     "crates/artsync-import-ffs",
     "crates/artsync-cli",
+    "crates/artsync-daemon",
     "crates/artsync-gui",
 ]
 
@@ -19,6 +20,7 @@ repository = ""
 [workspace.dependencies]
 artsync-config = { path = "crates/artsync-config" }
 artsync-core = { path = "crates/artsync-core" }
+artsync-daemon = { path = "crates/artsync-daemon", default-features = false }
 artsync-import-ffs = { path = "crates/artsync-import-ffs" }
 
 serde = { version = "1", features = ["derive"] }

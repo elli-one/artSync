@@ -42,7 +42,7 @@ artsync/
 │   ├── artsync-import-ffs/ # Import von FreeFileSync-XML (.ffs_batch/.ffs_gui), siehe 09
 │   ├── artsync-cli/        # Binary `artsync`
 │   ├── artsync-gui/        # Binary `artsync-gui` (egui)
-│   └── artsync-daemon/     # später: Queue, Zeitpläne, IPC
+│   └── artsync-daemon/     # Binary `artsync-daemon`: Zeitpläne, Geräte, Socket, Tray
 ├── doc/spec/               # diese Dokumente
 └── tests/                  # Integrationstests mit temporären Verzeichnisbäumen
 ```
@@ -57,6 +57,7 @@ artsync list jobs                         # Tabelle: Name, Quelle, Ziel, letzter
 artsync jobs                              # listet Job-IDs (Gruppe/Job)
 artsync log        [<job|gruppe>] [--last | --open] [--problems] [-n N]   # Historie
 artsync import ffs <ordner> [--dry-run] [--overwrite]   # FreeFileSync-Jobs übernehmen (09)
+artsync-daemon     run | install | uninstall | status   # Hintergrunddienst (05)
 ```
 
 `<job>` ist entweder ein Jobname (`Gruppe/Job`) oder ein Pfad zu einer Job-Datei.
@@ -121,10 +122,23 @@ walkrs nicht als Abhängigkeit nutzen, sondern als **Vorlage**:
 
 **Entschieden:** kein D-Bus. Unix-Socket mit JSON.
 
-Vorschlag: HTTP/REST über den Unix-Socket (`$XDG_RUNTIME_DIR/artsync.sock`), z. B. mit
-`axum` + `hyperlocal`. Fortschritt als Server-Sent Events oder WebSocket.
-Vorteile: mit `curl --unix-socket` testbar, klar dokumentierbare API, später bei Bedarf
-auch über TCP erreichbar. Siehe 08, Frage 6.
+Umgesetzt als **JSON-Zeilen** auf `$XDG_RUNTIME_DIR/artsync.sock`: eine Anfrage je Zeile, eine
+Antwort je Anfrage (`artsync-daemon`: `protocol`). Gegenüber HTTP/REST (`axum`, `hyperlocal`,
+`tokio`) entfällt ein ganzer Stapel an Abhängigkeiten, und es gibt keine Clients außer den eigenen.
+
+- **Eine Engine für beide:** `artsync-core` enthält `task` (ein Job, der verglichen wird oder
+  läuft, mit Zustand und Fragen), `queue` und `engine` (startet Aufgaben, hält je Job die
+  letzte). Der Dienst hat eine Engine, die GUI eine eigene. Läuft der Dienst, startet die GUI
+  alles dort, sonst bei sich.
+- **Spiegel:** Für jede Aufgabe des Dienstes hat die GUI eine Aufgabe gleichen Typs, deren Zustand
+  nachgeführt wird. Die Ansichten unterscheiden nicht, wo etwas läuft.
+- **Anfragen:** `Hello` (Protokollversion, PID, Verzeichnisse), `Sync` (wartet auf Änderungen, ein
+  Long Poll), `Plan` (nur wenn es einen neuen gibt), `Start`, `Command` (Stopp, Pause, Antwort).
+- **Bestätigter Plan:** Die GUI schickt nur die Nummer des Vergleichs und die Entscheidung des
+  Benutzers. Kennt der Dienst den Vergleich nicht (mehr), vergleicht er neu und fragt noch einmal.
+- **Schutz:** Socket mit Rechten 0600, Prüfung der UID auf beiden Seiten, ein Dienst je
+  Einstellungsverzeichnis (Sperrdatei). Bei anderer Protokollversion oder anderen Verzeichnissen
+  benutzt die GUI den Dienst nicht und sagt warum.
 
 ## Kandidaten für Crates
 
@@ -143,8 +157,9 @@ auch über TCP erreichbar. Siehe 08, Frage 6.
 | Logging | `tracing`, `tracing-subscriber` |
 | Fehler | `thiserror` (core), `anyhow` (bins) |
 | Tests | `tempfile`, `proptest`, `assert_fs` |
-| IPC (später) | `axum` + `hyperlocal` (HTTP über Unix-Socket) |
+| IPC | JSON-Zeilen über Unix-Socket (`serde_json`, `std`) |
 | Benachrichtigung | `notify-rust` |
+| Tray | `ksni` (StatusNotifierItem) |
 
 ## Ergänzungen
 

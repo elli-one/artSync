@@ -1,0 +1,37 @@
+[package]
+name = "artsync-daemon"
+description = "Background service of artsync, and the connection to it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+# Required by zbus.
+rust-version = "1.87"
+
+[features]
+default = ["service"]
+# The service itself; without it, only the client is built.
+service = ["dep:clap", "dep:ksni", "dep:notify-rust", "dep:signal-hook"]
+
+[[bin]]
+name = "artsync-daemon"
+path = "src/main.rs"
+required-features = ["service"]
+
+[dependencies]
+artsync-config.workspace = true
+artsync-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jiff = "1.1.1"
+rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
+clap = { workspace = true, optional = true }
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"], optional = true }
+notify-rust = { version = "4.17", optional = true }
+signal-hook = { version = "0.4.6", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

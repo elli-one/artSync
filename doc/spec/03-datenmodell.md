@@ -119,7 +119,9 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
 - Unterordner sind verschachtelte Gruppen (z. B. `NAS/Fotos/`).
 - Die Reihenfolge in einer Gruppe steht optional in `jobs/<Gruppe>/group.json`
   (`order`: Jobs und Untergruppen; was fehlt, folgt alphabetisch, Jobs vor Untergruppen).
-  `run_sequential` und ein Zeitplan der Gruppe kommen mit Phase 6.
+  Dazu `run_sequential` (Standard `true`; sonst laufen Jobs mit verschiedenen Ziel-Datenträgern
+  gleichzeitig) und `schedule`, der Zeitplan für alle aktivierten Jobs der Gruppe samt
+  Untergruppen.
 - Hat ein Job dieselbe ID wie eine Gruppe, meint `Gruppe/` die Gruppe.
 - Jede Job-Datei trägt `format_version`, damit spätere Formatänderungen migriert werden können.
 
@@ -129,12 +131,36 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
 {
   "format_version": 1,
   "logs": {
-    "dir": "~/.local/state/artsync/logs",
+    "dir": "~/.local/share/artsync/logs",
     "keep_successful": false,
     "keep_days": 90
-  }
+  },
+  "queue": { "max_parallel": 4, "per_device": 1 },
+  "notifications": "problems"
 }
 ```
+
+`notifications`: `never`, `problems` (Standard) oder `all`.
+
+## Automatischer Start (`automation` im Job)
+
+```json
+"automation": {
+  "schedule": {
+    "when": { "every": "day", "at": ["02:30", "18:00"], "weekdays": ["mon", "fri"] },
+    "catch_up": true
+  },
+  "on_connect": "ask",
+  "approved_commands": "9f2c51d07be3a844"
+}
+```
+
+- `when`: `day` (Uhrzeiten, optional Wochentage), `month` (`day`, `at`; in kürzeren Monaten der
+  letzte Tag) oder `hours` (`hours`: Abstand zum letzten Mal). Ortszeit.
+- `on_connect`: `nothing` (Standard), `ask`, `run`. Verlangt `target_device`.
+- `approved_commands`: Prüfsumme der Befehle, die ohne Aufsicht ausgeführt werden dürfen. Passt sie
+  nicht zu den Befehlen, startet der Job nicht von selbst.
+- Der Abschnitt fehlt in der Datei, wenn nichts davon benutzt wird.
 
 ## Job (Konfiguration)
 

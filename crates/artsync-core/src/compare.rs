@@ -18,7 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use artsync_config::{CompareMethod, SymlinkMode};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::entry::{Entry, Kind, Timestamp};
 use crate::scan::{ExcludeReason, ScanError, ScanResult};
@@ -65,7 +65,17 @@ impl Serialize for DiffReasons {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+impl<'de> Deserialize<'de> for DiffReasons {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let names: Vec<String> = Vec::deserialize(d)?;
+        let flags = names
+            .iter()
+            .filter_map(|n| Self::from_name(&n.to_ascii_uppercase()));
+        Ok(flags.collect())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffKind {
     OnlySource,
@@ -76,7 +86,7 @@ pub enum DiffKind {
 }
 
 /// Why nothing is done for an entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     /// FIFO, socket or device file in the source.

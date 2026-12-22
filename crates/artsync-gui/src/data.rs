@@ -8,9 +8,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use artsync_config::{Job, JobTree, Paths, load_settings, load_tree, normalize};
+use artsync_config::{
+    JobTree, OnConnect, Paths, Schedule, config_signature, load_settings, load_tree,
+};
 use artsync_core::history::{self, Record};
-use artsync_core::mounts::Mounts;
+use artsync_core::mounts::{Mounts, target_problem};
+use artsync_core::schedule::{Handled, group_key};
 use artsync_core::session::Env;
 use eframe::egui;
 
@@ -20,6 +23,14 @@ pub enum TargetState {
     Missing(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct NextRun {
+    pub at: jiff::Timestamp,
+    pub schedule: String,
+    /// The group whose schedule it is.
+    pub group: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Data {
     pub tree: JobTree,
@@ -27,6 +38,8 @@ pub struct Data {
     pub last_runs: HashMap<PathBuf, Record>,
     /// By path of the job file as in `tree`.
     pub targets: HashMap<PathBuf, TargetState>,
+    /// By path of the job file as in `tree`.
+    pub next_runs: HashMap<PathBuf, NextRun>,
     pub env: Option<Env>,
     pub error: Option<String>,
 }
@@ -38,7 +51,11 @@ impl Data {
         let targets = tree
             .jobs
             .iter()
-            .map(|e| (e.path.clone(), target_state(&e.job, &mounts)))
+            .map(|e| {
+                let state = target_problem(&e.job, &mounts)
+                    .map_or(TargetState::Connected, TargetState::Missing);
+                (e.path.clone(), state)
+            })
             .collect();
         let env = load_settings(&paths.settings_file())
             .map_err(|e| e.to_string())
@@ -52,12 +69,23 @@ impl Data {
             Err(e) => (None, Some(e)),
         };
         Self {
+            next_runs: next_runs(paths, &tree),
             tree,
             last_runs,
             targets,
             env,
             error,
         }
+    }
+
+    /// Is there anything that only the service does?
+    pub fn needs_service(&self) -> bool {
+        !self.next_runs.is_empty()
+            || self
+                .tree
+                .jobs
+                .iter()
+                .any(|e| e.job.enabled && e.job.automation.on_connect != OnConnect::Nothing)
     }
 
     pub fn last_run(&self, file: &Path) -> Option<&Record> {
@@ -67,23 +95,36 @@ impl Data {
     }
 }
 
-/// Only looks at the list of mounts: this neither wakes up a disk nor waits for a server.
-fn target_state(job: &Job, mounts: &Mounts) -> TargetState {
-    let target = normalize(&job.target);
-    if let Some(p) = mounts.missing_mount(&target) {
-        return TargetState::Missing(format!("nothing is mounted at {}", p.display()));
-    }
-    let wrong = job.target_device.as_ref().is_some_and(|d| {
-        let expected = format!("uuid:{}", d.fs_uuid.trim());
-        mounts
-            .device_id(&target)
-            .is_none_or(|id| !id.eq_ignore_ascii_case(&expected))
-    });
-    if wrong {
-        TargetState::Missing("the target is on another device than the one given in the job".into())
-    } else {
-        TargetState::Connected
-    }
+/// The next time each job is due, by its own schedule or that of a group.
+fn next_runs(paths: &Paths, tree: &JobTree) -> HashMap<PathBuf, NextRun> {
+    let handled = Handled::load(&paths.schedule_file());
+    let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
+    let next = |key: &str, s: &Schedule, group: Option<String>| {
+        let at = handled.next(key, s, &now)?.timestamp();
+        Some(NextRun {
+            at,
+            schedule: s.to_string(),
+            group,
+        })
+    };
+    let groups: Vec<_> = tree
+        .groups
+        .iter()
+        .filter_map(|(path, o)| {
+            let s = o.schedule.as_ref().filter(|s| s.validate().is_empty())?;
+            let key = group_key(&paths.jobs_dir(), path);
+            Some((path, next(&key, s, Some(path.join("/")))?))
+        })
+        .collect();
+    let jobs = tree.jobs.iter().filter(|e| e.job.enabled);
+    jobs.filter_map(|e| {
+        let own = e.job.automation.schedule.as_ref();
+        let own = own.and_then(|s| next(&e.path.to_string_lossy(), s, None));
+        let of_groups = groups.iter().filter(|(g, _)| e.group.starts_with(g));
+        let all = of_groups.map(|(_, n)| n.clone()).chain(own);
+        Some((e.path.clone(), all.min_by_key(|n| n.at)?))
+    })
+    .collect()
 }
 
 /// Reads the data in the background.
@@ -133,27 +174,14 @@ fn watch(paths: &Paths, ctx: &egui::Context, slot: &Mutex<Option<Data>>, woken: 
 
 fn signature(paths: &Paths) -> u64 {
     let mut h = DefaultHasher::new();
-    let mut dirs = vec![paths.jobs_dir()];
-    let stat = |p: &Path, h: &mut DefaultHasher| {
+    config_signature(paths).hash(&mut h);
+    for p in [paths.history_file(), paths.schedule_file()] {
         if let Ok(m) = p.metadata() {
-            (m.len(), m.modified().ok()).hash(h);
-        }
-    };
-    while let Some(d) = dirs.pop() {
-        let entries = std::fs::read_dir(&d).into_iter().flatten().flatten();
-        let mut names: Vec<_> = entries.map(|e| e.path()).collect();
-        names.sort();
-        for p in names {
-            p.hash(&mut h);
-            if p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                dirs.push(p);
-            } else {
-                stat(&p, &mut h);
-            }
+            (m.len(), m.modified().ok()).hash(&mut h);
         }
     }
-    stat(&paths.settings_file(), &mut h);
-    stat(&paths.history_file(), &mut h);
     std::fs::read("/proc/self/mountinfo").ok().hash(&mut h);
+    // The next runs also change with time.
+    (jiff::Timestamp::now().as_second() / 60).hash(&mut h);
     h.finish()
 }

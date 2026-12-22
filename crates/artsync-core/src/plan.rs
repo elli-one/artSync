@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use artsync_config::{CompareMethod, DeleteMode, Job, OwnerMode, SlowTarget, SymlinkMode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::compare::{
     CompareOptions, Comparison, DiffItem, DiffKind, DiffReasons, Hold, SkipReason, XattrSelection,
@@ -22,7 +22,7 @@ use crate::scan::{ScanControl, ScanError, ScanOptions, ScanResult, scan_with_con
 use crate::storage::{ScanSetup, ScanThreads, WriteMode};
 use crate::target::TargetInfo;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     CreateDir,
@@ -46,7 +46,7 @@ pub enum Action {
     Conflict(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanItem {
     /// Path on the target at the time the item is executed: renames come first, so
     /// parent directories already have the spelling of the source.
@@ -87,7 +87,7 @@ pub struct PlanItem {
 }
 
 /// A file in the target with several names. Its space is only released with the last one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Inode {
     id: (u64, u64),
     names: u64,
@@ -128,7 +128,7 @@ impl PlanItem {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Count {
     pub count: u64,
     pub bytes: u64,
@@ -142,7 +142,7 @@ impl Count {
 }
 
 /// Number of items and bytes per action.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanSummary {
     pub create_dir: Count,
     pub copy_new: Count,
@@ -200,7 +200,7 @@ impl PlanSummary {
 }
 
 /// Things the user should know before running the plan.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyWarning {
     /// The source contains nothing, or nothing but directories although files would be
@@ -247,7 +247,7 @@ pub enum SafetyWarning {
     /// The job has commands, which only a run executes.
     HooksNotExecuted {
         /// When, and which.
-        commands: Vec<(&'static str, Vec<String>)>,
+        commands: Vec<(String, Vec<String>)>,
     },
     /// More than `safety.max_delete_percent` of the target would be deleted.
     ManyDeletions {
@@ -273,7 +273,7 @@ pub enum SafetyWarning {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     Source,
@@ -398,7 +398,7 @@ impl std::fmt::Display for SafetyWarning {
 
 /// Space on the target. An estimate: metadata, compression and other writers are not
 /// taken into account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceCheck {
     /// Highest additional demand during the run. Usually more than `change`, because
     /// files are deleted only after copying.
@@ -411,7 +411,7 @@ pub struct SpaceCheck {
     pub sufficient: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
     pub job_id: String,
     pub job_name: String,
@@ -471,7 +471,62 @@ pub(crate) struct Roots {
     pub target_dev: u64,
 }
 
+/// A plan for another process, which shows it: with what the JSON of `artsync plan` does not
+/// contain, but without what is needed to execute it. Names that are not valid UTF-8 are
+/// changed.
+#[derive(Serialize)]
+struct SentPlan<'a> {
+    plan: &'a Plan,
+    items: Vec<SentItem>,
+    block_size: u64,
+    available: u64,
+    total: u64,
+}
+
+#[derive(Deserialize)]
+struct ReceivedPlan {
+    plan: Plan,
+    items: Vec<SentItem>,
+    block_size: u64,
+    available: u64,
+    total: u64,
+}
+
+type SentItem = ([Option<(u64, Timestamp)>; 2], Option<Inode>);
+
 impl Plan {
+    /// For [`Self::receive`].
+    pub fn send(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&SentPlan {
+            plan: self,
+            items: self
+                .items
+                .iter()
+                .map(|i| (i.before_after, i.removes))
+                .collect(),
+            block_size: self.info.block_size,
+            available: self.info.available,
+            total: self.info.total,
+        })
+    }
+
+    pub fn receive(json: &str) -> serde_json::Result<Self> {
+        let r: ReceivedPlan = serde_json::from_str(json)?;
+        let mut plan = r.plan;
+        for (item, (before_after, removes)) in plan.items.iter_mut().zip(r.items) {
+            item.before_after = before_after;
+            item.removes = removes;
+        }
+        plan.info = TargetInfo {
+            // Divided by.
+            block_size: r.block_size.max(1),
+            available: r.available,
+            total: r.total,
+            ..TargetInfo::default()
+        };
+        Ok(plan)
+    }
+
     /// Surplus entries are kept in this run, because something in the source cannot be
     /// copied (see [`SafetyWarning::DeletionsPostponed`]).
     pub fn deletions_postponed(&self) -> bool {
@@ -553,24 +608,6 @@ impl Plan {
                 out[n] = true;
             }
         }
-    }
-
-    /// The numbers without some of the items, see [`Self::dependents`].
-    pub fn summary_without(&self, left_out: &[bool]) -> PlanSummary {
-        let mut summary = PlanSummary {
-            equal: self.summary.equal,
-            ..PlanSummary::default()
-        };
-        for (item, out) in self.items.iter().zip(left_out) {
-            if *out {
-                if item.action != Action::SetDirTimes {
-                    summary.skip.add(0);
-                }
-            } else {
-                summary.add(item);
-            }
-        }
-        summary
     }
 
     /// Leaves out the chosen items and everything that depends on them, for this run only.
@@ -1036,7 +1073,7 @@ fn build_plan_in_order(
                 .all()
                 .iter()
                 .filter(|(_, c)| !c.is_empty())
-                .map(|(when, c)| (*when, c.to_vec()))
+                .map(|(when, c)| ((*when).to_owned(), c.to_vec()))
                 .collect(),
         });
     }

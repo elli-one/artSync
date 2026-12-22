@@ -2,7 +2,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::FORMAT_VERSION;
+use crate::{Automation, FORMAT_VERSION, OnConnect};
 
 /// A mirror job: source → target with all its settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,6 +28,9 @@ pub struct Job {
     pub safety: SafetyOptions,
     #[serde(default)]
     pub hooks: Hooks,
+    /// Not written without need, so that older versions can still read the file.
+    #[serde(default, skip_serializing_if = "Automation::is_default")]
+    pub automation: Automation,
     #[serde(default)]
     pub logs: JobLogOptions,
     #[serde(default)]
@@ -352,6 +355,7 @@ impl Job {
             behaviour: BehaviourOptions::default(),
             safety: SafetyOptions::default(),
             hooks: Hooks::default(),
+            automation: Automation::default(),
             logs: JobLogOptions::default(),
             notes: String::new(),
             enabled: true,
@@ -426,6 +430,12 @@ impl Job {
             && dev.fs_uuid.trim().is_empty()
         {
             p.push("target_device.fs_uuid must not be empty".into());
+        }
+        if self.automation.on_connect != OnConnect::Nothing && self.target_device.is_none() {
+            p.push("automation.on_connect needs target_device, to recognize the device".into());
+        }
+        if let Some(s) = &self.automation.schedule {
+            p.extend(s.validate());
         }
         p
     }

@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 artsync-config.workspace = true
 artsync-core.workspace = true
+artsync-daemon.workspace = true
 artsync-import-ffs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,6 +28,7 @@ rfd = "0.18"
 signal-hook = "0.4.6"
 
 [dev-dependencies]
+artsync-daemon = { workspace = true, features = ["service"] }
 tempfile.workspace = true
 egui_kittest = { version = "0.38.1", features = ["eframe", "wgpu", "snapshot"] }
 

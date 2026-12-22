@@ -1,10 +1,12 @@
 //! Rules that prevent a plan from being executed (see
 //! `doc/spec/05-ausfuehrung-und-sicherheit.md`).
 
+use serde::{Deserialize, Serialize};
+
 use crate::plan::{Plan, SafetyWarning, Side};
 
 /// What the user explicitly allowed for this run.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Allow {
     /// Create the target directory if it does not exist.
     pub create_target: bool,

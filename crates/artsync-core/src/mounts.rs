@@ -7,6 +7,8 @@ use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+use artsync_config::{Job, normalize};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
     /// `major:minor` of the filesystem.
@@ -139,6 +141,20 @@ impl Mounts {
         uuid.or_else(|| uuid_of(&device))
             .map(|u| format!("uuid:{u}"))
     }
+}
+
+/// Why the target of a job is not connected, `None` if it is. Only looks at the list of
+/// mounts: this neither wakes up a disk nor waits for a server.
+pub fn target_problem(job: &Job, mounts: &Mounts) -> Option<String> {
+    let target = normalize(&job.target);
+    if let Some(p) = mounts.missing_mount(&target) {
+        return Some(format!("nothing is mounted at {}", p.display()));
+    }
+    let expected = job.target_device.as_ref()?;
+    let expected = format!("uuid:{}", expected.fs_uuid.trim());
+    let found = mounts.device_id(&target);
+    let is_right = found.is_some_and(|id| id.eq_ignore_ascii_case(&expected));
+    (!is_right).then(|| "the target is on another device than the one given in the job".into())
 }
 
 fn uuid_of(device: &Path) -> Option<String> {

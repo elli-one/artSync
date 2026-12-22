@@ -19,7 +19,8 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | 4 | Groups, hooks, logs, `artsync log`, import of FreeFileSync jobs | done |
 | 3b | Fast mode | done; not measured yet on NAS and USB targets |
 | 5 | Graphical interface, `artsync-gui` | done; first version |
-| 6+ | Parallel queue, scheduling | open |
+| 6 | Queue per target device, background service, schedules, start when a device is connected, notifications, tray | done; not used for longer yet |
+| 7+ | Verification by hash, packages | open |
 
 ## Crates
 
@@ -29,6 +30,7 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | `artsync-core` | `Entry`, `Filter`, `scan`, `compare`, `plan`, `exec`, safety rules, logs, history, fast mode |
 | `artsync-import-ffs` | Import of FreeFileSync jobs |
 | `artsync-cli` | The `artsync` binary |
+| `artsync-daemon` | The `artsync-daemon` binary (background service) and the connection to it, needs Rust 1.87 |
 | `artsync-gui` | The `artsync-gui` binary (egui), needs Rust 1.95 |
 
 ## Build and test
@@ -47,15 +49,56 @@ command line.
 - **Jobs**: all jobs in their groups, with the last run and whether the target is connected.
   A double click compares; nothing is changed before a plan was shown and confirmed.
 - **Compare**: every planned action, filtered, searched, as a list or a tree. The context menu
-  leaves entries out of this run, together with everything that depends on them, or adds a
-  permanent exclude rule (this entry, this name, this extension, or edited by hand).
+  leaves entries or whole folders out of this run, together with everything that depends on
+  them, or adds a permanent exclude rule (this entry, this name, this extension, a folder above
+  it, or edited by hand). Space, numbers and warnings follow immediately.
 - **Run**: progress, pause, stop. If the target is full, the run waits until there is space.
-  Several jobs or groups run one after the other, optionally without questions; a job that
-  violates a safety rule is then not executed.
+  Several jobs or groups run one after the other, or at the same time if their target devices
+  are different, optionally without questions; a job that violates a safety rule is then not executed.
 - **Edit**, **History** and **Import** (from FreeFileSync, with a preview).
 
-Closing the window ends runs properly after asking. The layout is stored in
+Without the background service, closing the window ends runs properly after asking. With it, they
+go on. The layout is stored in
 `~/.config/artsync/ui-state.json`.
+
+## Background service
+
+`artsync-daemon` runs jobs without a window. It is a systemd service of the user:
+
+```sh
+target/release/artsync-daemon install     # now and with every login; remembers this path
+target/release/artsync-daemon status
+target/release/artsync-daemon uninstall
+journalctl --user -u artsync              # what it reports
+```
+
+While it is running, it does everything that is started in the GUI; without it, the GUI works on
+its own. The command line is independent of it. After an update, run `install` again.
+
+- **Schedule** (editor of the job, or context menu of a group): at certain times, optionally only
+  on some days, once a month, or every few hours. If the computer was off or asleep, the job runs
+  once, about 3 minutes after it is on again (`catch_up`).
+- **When the target device is connected**: offer to run the job, or run it. This needs
+  `target_device`, and the device has to be mounted automatically at the path of the target.
+- Jobs then run without asking, like with `--yes`: what violates a safety rule is not executed. A
+  job with commands only starts if they were approved in its editor; if a command is changed, it
+  has to be approved again.
+- **Notifications** appear if something was not successful. `settings.json`:
+  `"notifications": "never" | "problems" | "all"`.
+- **Queue**: one run per target disk or server, four altogether
+  (`"queue": { "max_parallel": 4, "per_device": 1 }`).
+- The symbol in the panel shows and stops runs, and starts jobs without asking.
+
+```json
+"automation": {
+  "schedule": { "when": { "every": "day", "at": ["18:00"], "weekdays": ["mon", "fri"] } },
+  "on_connect": "ask"
+}
+```
+
+`every` can also be `month` (`"day": 1, "at": "18:00"`) or `hours` (`"hours": 6`). A schedule in
+the `group.json` of a group applies to all of its enabled jobs. The service only works while you
+are logged in, unless you enable lingering (`loginctl enable-linger`).
 
 ## Usage (so far)
 
@@ -138,6 +181,9 @@ The order is alphabetical, first the jobs, then the subgroups. To change it, cre
 ```json
 { "order": ["photos", "music", "Subgroup"] }
 ```
+
+`"run_sequential": false` lets the GUI and the service run jobs with different target devices at
+the same time, and `"schedule"` starts the group by itself (see "Background service").
 
 ## Safety rules of `run`
 
@@ -259,7 +305,7 @@ at a time for slow targets.
 
 ## Logs
 
-`run` writes a log to `~/.local/state/artsync/logs/` (also reachable as `~/artsync/logs`) and
+`run` writes a log to `~/.local/share/artsync/logs/` and
 prints its path at the end:
 
 - `<date>_<time>_<group>_<job>.html`: result, summary, errors, warnings and every single

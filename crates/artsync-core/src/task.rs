@@ -1,5 +1,6 @@
-//! Compares and runs jobs in the background. Every job has a [`Task`], whose state the
-//! views show; questions are answered with [`Task::answer`].
+//! A job that is compared or run in the background. Its state can be shown at any time;
+//! questions are answered with [`Task::answer`]. A task may also be the mirror of one in
+//! another process, see [`Snapshot`].
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -9,24 +10,29 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use artsync_config::Hooks;
-use artsync_core::exec::{Event, PauseReason, Report};
-use artsync_core::hooks::HookPhase;
-use artsync_core::names::{show, visible};
-use artsync_core::plan::{PlanError, plan_job};
-use artsync_core::safety::blockers;
-use artsync_core::scan::{ScanControl, ScanError};
-use artsync_core::session::{
+use serde::{Deserialize, Serialize};
+
+use crate::exec::{Event, PauseReason, Report, RunControl, RunError};
+use crate::history;
+use crate::hooks::HookPhase;
+use crate::names::{show, visible};
+use crate::plan::{Plan, PlanError, plan_job};
+use crate::queue::Place;
+use crate::safety::{Allow, blockers};
+use crate::scan::{ScanControl, ScanError};
+use crate::session::{
     self, AnyError, Env, ExecuteFn, Frontend, JobRef, NotStarted, Note, Outcome, ScanFn,
 };
-use artsync_core::{Allow, Plan, RunControl, RunError, history};
-use eframe::egui;
+
+/// Called whenever something changed that could be shown.
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// A plan that is older is not executed: too much may have changed in the target since.
 const PLAN_VALID: Duration = Duration::from_secs(10 * 60);
 /// More messages are only counted; the log contains them.
 const MAX_MESSAGES: usize = 5000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     Queued,
     /// Commands of the job.
@@ -38,19 +44,20 @@ pub enum Phase {
     Done,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
     Info,
     Warning,
     Error,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub level: Level,
     pub text: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Question {
     /// Execute these commands?
     Hooks(Hooks),
@@ -58,6 +65,7 @@ pub enum Question {
     Plan,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Answer {
     Cancel,
     /// Execute the commands?
@@ -66,13 +74,14 @@ pub enum Answer {
 }
 
 /// What the user decided about a plan.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Choice {
     /// Entries that are left out, one element per item of the plan.
     pub left_out: Vec<bool>,
     pub allow: Allow,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Done {
     Compared,
     NotStarted(Vec<String>),
@@ -88,9 +97,13 @@ pub struct State {
     pub scan: Option<Arc<ScanControl>>,
     pub run: Option<Arc<RunControl>>,
     pub plan: Option<Arc<Plan>>,
+    /// Changes with every new plan; 0 without a plan.
+    pub plan_version: u64,
     /// When the scan for the plan began.
     planned: Option<jiff::Timestamp>,
     pub question: Option<Question>,
+    /// How many there were.
+    questions: u64,
     answer: Option<Answer>,
     pub messages: Vec<Message>,
     /// Further messages that were not kept.
@@ -125,17 +138,43 @@ impl Rate {
     }
 }
 
+/// What can be done with a task from outside.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Command {
+    Stop,
+    Pause(bool),
+    Answer(Answer),
+}
+
+/// Passes a command on to the original of a mirrored task.
+pub type Forward = Box<dyn Fn(Command) + Send + Sync>;
+
+/// Who wanted a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Origin {
+    User,
+    Schedule,
+    /// The target device was connected.
+    Connected,
+}
+
 pub struct Task {
+    /// Unique also among processes; later tasks have higher ones.
+    pub id: u64,
     pub job: JobRef,
     /// Only compares source and target.
     pub dry_run: bool,
     pub delete_first: bool,
+    pub origin: Origin,
+    /// Nobody is asked anything.
+    pub unattended: bool,
     cancel: Arc<AtomicBool>,
     /// In contrast to `cancel`, this is not reset for the commands at the end.
     stopped: AtomicBool,
     state: Mutex<State>,
     answered: Condvar,
-    ctx: egui::Context,
+    notify: Notify,
+    remote: Option<Forward>,
 }
 
 /// Progress of a run.
@@ -169,11 +208,21 @@ impl Progress {
 }
 
 impl Task {
-    pub fn new(job: JobRef, dry_run: bool, delete_first: bool, ctx: &egui::Context) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(
+        job: JobRef,
+        dry_run: bool,
+        delete_first: bool,
+        origin: Origin,
+        unattended: bool,
+        notify: Notify,
+    ) -> Self {
+        Self {
+            id: next_id(),
             job,
             dry_run,
             delete_first,
+            origin,
+            unattended,
             cancel: Arc::default(),
             stopped: AtomicBool::new(false),
             state: Mutex::new(State {
@@ -181,8 +230,10 @@ impl Task {
                 scan: None,
                 run: None,
                 plan: None,
+                plan_version: 0,
                 planned: None,
                 question: None,
+                questions: 0,
                 answer: None,
                 messages: Vec::new(),
                 more_messages: 0,
@@ -191,8 +242,9 @@ impl Task {
                 done: None,
             }),
             answered: Condvar::new(),
-            ctx: ctx.clone(),
-        })
+            notify,
+            remote: None,
+        }
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -216,6 +268,9 @@ impl Task {
     /// one of them is running, it is cancelled.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        if let Some(send) = &self.remote {
+            return send(Command::Stop);
+        }
         self.cancel.store(true, Ordering::Relaxed);
         self.answered.notify_all();
     }
@@ -223,16 +278,30 @@ impl Task {
     pub fn answer(&self, a: Answer) {
         let mut s = self.state();
         if s.question.is_some() {
-            s.answer = Some(a);
             s.question = None;
+            if let Some(send) = &self.remote {
+                return send(Command::Answer(a));
+            }
+            s.answer = Some(a);
         }
         drop(s);
         self.answered.notify_all();
     }
 
     pub fn pause(&self, pause: bool) {
+        if let Some(send) = &self.remote {
+            return send(Command::Pause(pause));
+        }
         if let Some(c) = &self.state().run {
             c.pause.store(pause, Ordering::Relaxed);
+        }
+    }
+
+    pub fn command(&self, c: Command) {
+        match c {
+            Command::Stop => self.stop(),
+            Command::Pause(p) => self.pause(p),
+            Command::Answer(a) => self.answer(a),
         }
     }
 
@@ -257,10 +326,17 @@ impl Task {
 
     fn set(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.state());
-        self.ctx.request_repaint();
+        (self.notify)();
     }
 
-    fn message(&self, level: Level, text: String) {
+    fn set_plan(&self, plan: Plan) {
+        self.set(|s| {
+            s.plan = Some(Arc::new(plan));
+            s.plan_version += 1;
+        });
+    }
+
+    pub(crate) fn message(&self, level: Level, text: String) {
         self.set(|s| {
             if s.messages.len() < MAX_MESSAGES {
                 s.messages.push(Message { level, text });
@@ -275,6 +351,7 @@ impl Task {
             s.phase = Phase::Asking;
             s.answer = None;
             s.question = Some(q);
+            s.questions += 1;
         });
         let mut s = self.state();
         loop {
@@ -317,10 +394,8 @@ impl Task {
         opts.delete_first = self.delete_first;
         match plan_job(&self.job.id, &self.job.job, &opts, &control) {
             Ok(p) => {
-                self.set(|s| {
-                    s.plan = Some(Arc::new(p));
-                    s.planned = Some(started);
-                });
+                self.set_plan(p);
+                self.set(|s| s.planned = Some(started));
                 Done::Compared
             }
             Err(
@@ -330,13 +405,17 @@ impl Task {
         }
     }
 
-    fn run(&self, env: &Env, options: &Options) -> Done {
+    fn run(&self, env: &Env, options: &Options, place: &Place) -> Done {
+        if !place.wait(|| self.is_stopping()) {
+            return Done::NotStarted(Vec::new());
+        }
         let mut opts = self.job.plan_options(&env.paths);
         opts.delete_first = self.delete_first;
         let front = Front {
             task: self,
             env,
             options,
+            place,
         };
         let allow = Allow::default();
         match session::run(env, &self.job, &opts, allow, &self.cancel, &front) {
@@ -386,13 +465,17 @@ pub enum Options {
     /// Ask before executing the plan, unless the user has already seen it.
     Ask(Option<Box<Prepared>>),
     /// Never ask. Whatever violates a safety rule is not executed.
-    Unattended { allow_hooks: bool },
+    Unattended {
+        /// [`Hooks::fingerprint`] of the commands that may be executed.
+        approved: Option<String>,
+    },
 }
 
 struct Front<'a> {
     task: &'a Task,
     env: &'a Env,
     options: &'a Options,
+    place: &'a Place,
 }
 
 impl Front<'_> {
@@ -401,6 +484,19 @@ impl Front<'_> {
             Options::Ask(p) => p.as_deref(),
             Options::Unattended { .. } => None,
         }
+    }
+
+    /// Lets other jobs run until there is an answer. `None` if the task was stopped.
+    fn ask(&self, q: Question) -> Option<Answer> {
+        self.place.step_aside();
+        let answer = self.task.ask(q);
+        if matches!(answer, Answer::Cancel) {
+            return Some(answer);
+        }
+        self.task.set(|s| s.phase = Phase::Queued);
+        self.place
+            .wait(|| self.task.is_stopping())
+            .then_some(answer)
     }
 }
 
@@ -430,18 +526,21 @@ impl Frontend for Front<'_> {
     }
 
     fn confirm_hooks(&self, hooks: &Hooks) -> Result<Result<bool, NotStarted>, AnyError> {
-        if let Options::Unattended { allow_hooks } = self.options {
-            return Ok(if *allow_hooks {
+        if let Options::Unattended { approved } = self.options {
+            return Ok(if approved.as_ref() == Some(&hooks.fingerprint()) {
                 Ok(true)
             } else {
                 Err(vec![
-                    "the job contains commands, which were not allowed".into(),
+                    "the job contains commands that were not allowed, or that were changed \
+                     since then"
+                        .into(),
                 ])
             });
         }
-        Ok(match self.task.ask(Question::Hooks(hooks.clone())) {
-            Answer::Hooks(execute) => Ok(execute),
-            _ => Err(vec!["the commands were declined".into()]),
+        Ok(match self.ask(Question::Hooks(hooks.clone())) {
+            Some(Answer::Hooks(execute)) => Ok(execute),
+            Some(_) => Err(vec!["the commands were declined".into()]),
+            None => Err(Vec::new()),
         })
     }
 
@@ -475,7 +574,7 @@ impl Frontend for Front<'_> {
         let choice = match self.options {
             Options::Ask(Some(p)) if !compared_again => p.choice.clone(),
             _ => {
-                t.set(|s| s.plan = Some(Arc::new(plan.clone())));
+                t.set_plan(plan.clone());
                 let problems = blockers(plan, allow);
                 if let Options::Unattended { .. } = self.options {
                     return Ok(if problems.is_empty() {
@@ -487,8 +586,8 @@ impl Frontend for Front<'_> {
                 if problems.is_empty() && !plan.summary.has_changes() {
                     return Ok(Ok(()));
                 }
-                match t.ask(Question::Plan) {
-                    Answer::Plan(c) => c,
+                match self.ask(Question::Plan) {
+                    Some(Answer::Plan(c)) => c,
                     _ => return Ok(Err(Vec::new())),
                 }
             }
@@ -518,8 +617,8 @@ impl Frontend for Front<'_> {
     ) -> Result<Report, RunError> {
         let t = self.task;
         let control = Arc::new(control);
+        t.set_plan(plan.clone());
         t.set(|s| {
-            s.plan = Some(Arc::new(plan.clone()));
             s.run = Some(Arc::clone(&control));
             s.phase = Phase::Running;
         });
@@ -539,37 +638,204 @@ impl Frontend for Front<'_> {
     }
 }
 
-/// Starts a thread that processes the tasks one after the other. `options` is called with
-/// the index of each task.
-pub fn start(
-    tasks: Vec<Arc<Task>>,
-    env: Env,
-    mut options: impl FnMut() -> Options + Send + 'static,
-) {
-    std::thread::spawn(move || {
-        for t in &tasks {
-            let done = if t.is_stopping() {
-                Done::NotStarted(Vec::new())
-            } else {
-                let work = || {
-                    if t.dry_run {
-                        t.compare(&env)
-                    } else {
-                        t.run(&env, &options())
-                    }
-                };
-                catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
-                    Done::Failed(
-                        "internal error; the target is consistent, please report this".into(),
-                    )
-                })
-            };
-            t.set(|s| {
-                s.phase = Phase::Done;
-                s.question = None;
-                s.paused = None;
-                s.done = Some(done);
-            });
+impl Task {
+    /// Compares or runs the job and waits until that is done.
+    pub(crate) fn process(&self, env: &Env, options: &Options, place: Option<&Place>) {
+        let work = || match place {
+            _ if self.is_stopping() => Done::NotStarted(Vec::new()),
+            Some(p) => self.run(env, options, p),
+            None => self.compare(env),
+        };
+        let done = catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
+            Done::Failed("internal error; the target is consistent, please report this".into())
+        });
+        self.finish(done);
+    }
+
+    pub(crate) fn finish(&self, done: Done) {
+        self.set(|s| {
+            s.phase = Phase::Done;
+            s.question = None;
+            s.paused = None;
+            s.done = Some(done);
+        });
+    }
+}
+
+/// Time-based, so that the tasks of the GUI and those of the service can be told apart.
+fn next_id() -> u64 {
+    static LAST: Mutex<u64> = Mutex::new(0);
+    let now = u64::try_from(jiff::Timestamp::now().as_microsecond()).unwrap_or(0);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = now.max(*last + 1);
+    *last
+}
+
+/// What a mirror of the task already has.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Known {
+    pub messages: usize,
+    pub done: bool,
+}
+
+/// The state of a task for another process. The plan, which may be large, is transferred
+/// separately.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub id: u64,
+    job: JobRef,
+    dry_run: bool,
+    delete_first: bool,
+    origin: Origin,
+    unattended: bool,
+    stopping: bool,
+    phase: Phase,
+    entries_seen: Option<u64>,
+    run: Option<RunSnapshot>,
+    pub plan_version: u64,
+    question: Option<Question>,
+    questions: u64,
+    /// Those from the index `first_message` on.
+    messages: Vec<Message>,
+    first_message: usize,
+    more_messages: usize,
+    paused: Option<PauseReason>,
+    done: Option<Done>,
+}
+
+impl Snapshot {
+    pub fn job_id(&self) -> &str {
+        &self.job.id
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RunSnapshot {
+    pause: bool,
+    target_busy: bool,
+    items_done: u64,
+    bytes_done: u64,
+    current: String,
+}
+
+impl Task {
+    pub fn snapshot(&self, known: Known) -> Snapshot {
+        let s = self.state();
+        let first = known.messages.min(s.messages.len());
+        Snapshot {
+            id: self.id,
+            job: self.job.clone(),
+            dry_run: self.dry_run,
+            delete_first: self.delete_first,
+            origin: self.origin,
+            unattended: self.unattended,
+            stopping: self.is_stopping(),
+            phase: s.phase,
+            entries_seen: s
+                .scan
+                .as_ref()
+                .map(|c| c.entries_seen.load(Ordering::Relaxed)),
+            run: s.run.as_ref().map(|c| RunSnapshot {
+                pause: c.pause.load(Ordering::Relaxed),
+                target_busy: c.target_busy.load(Ordering::Relaxed),
+                items_done: c.items_done.load(Ordering::Relaxed),
+                bytes_done: c.bytes_done.load(Ordering::Relaxed),
+                current: c
+                    .current
+                    .lock()
+                    .map_or(String::new(), |c| c.to_string_lossy().into_owned()),
+            }),
+            plan_version: s.plan_version,
+            question: s.question.clone(),
+            questions: s.questions,
+            messages: s.messages[first..].to_vec(),
+            first_message: first,
+            more_messages: s.more_messages,
+            paused: s.paused.clone(),
+            done: if known.done { None } else { s.done.clone() },
         }
-    });
+    }
+
+    /// Creates a task that shows the state of another one. [`Self::apply`] has to follow.
+    pub fn mirror(s: &Snapshot, notify: Notify, send: Forward) -> Self {
+        Self {
+            id: s.id,
+            remote: Some(send),
+            ..Self::new(
+                s.job.clone(),
+                s.dry_run,
+                s.delete_first,
+                s.origin,
+                s.unattended,
+                notify,
+            )
+        }
+    }
+
+    pub fn is_mirror(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// What [`Self::snapshot`] of the original may leave out.
+    pub fn known(&self) -> Known {
+        let s = self.state();
+        Known {
+            messages: s.messages.len(),
+            done: s.done.is_some(),
+        }
+    }
+
+    /// Takes over the state of the original. `plan` is the one with the version of the
+    /// snapshot, if this task does not have it yet.
+    pub fn apply(&self, new: Snapshot, plan: Option<Arc<Plan>>) {
+        if new.stopping {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        self.set(|s| {
+            if let Some(p) = plan {
+                s.plan = Some(p);
+                s.plan_version = new.plan_version;
+            }
+            if let Some(n) = new.entries_seen {
+                let c = s.scan.get_or_insert_default();
+                c.entries_seen.store(n, Ordering::Relaxed);
+            }
+            if let Some(r) = new.run {
+                let c = s.run.get_or_insert_default();
+                c.pause.store(r.pause, Ordering::Relaxed);
+                c.target_busy.store(r.target_busy, Ordering::Relaxed);
+                c.items_done.store(r.items_done, Ordering::Relaxed);
+                c.bytes_done.store(r.bytes_done, Ordering::Relaxed);
+                if let Ok(mut current) = c.current.lock() {
+                    *current = r.current.into();
+                }
+            }
+            // An answer that was already sent may not have arrived yet.
+            if new.question.is_none() || new.questions != s.questions {
+                s.question = new.question;
+                s.questions = new.questions;
+            }
+            s.phase = new.phase;
+            s.messages.truncate(new.first_message);
+            s.messages.extend(new.messages);
+            s.more_messages = new.more_messages;
+            s.paused = new.paused;
+            s.done = new.done.or(s.done.take());
+        });
+    }
+
+    /// The connection to the original was lost.
+    pub fn lost(&self) {
+        self.message(
+            Level::Error,
+            "the connection to the service was lost".into(),
+        );
+        self.finish(Done::Failed(
+            "the connection to the service was lost; the history shows how the run ended".into(),
+        ));
+    }
 }

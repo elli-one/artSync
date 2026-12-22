@@ -108,8 +108,8 @@ Tritt beim Schreiben `ENOSPC` (oder `EDQUOT`) auf:
    - **Abort**: Lauf abbrechen (Status `aborted`).
    Andere Jobs laufen weiter, sofern sie nicht auf denselben Datenträger schreiben.
 3. **Unbeaufsichtigt** (`--yes`, kein Terminal, Zeitplan): kein Warten auf Benutzer. Lauf wird sauber abgebrochen,
-   Status `aborted`, Grund im Log. Mit Daemon: Desktop-Benachrichtigung, und der Job kann
-   aus der GUI heraus fortgesetzt werden, solange er pausiert gehalten wird.
+   Status `aborted`, Grund im Log. Mit Dienst: Desktop-Benachrichtigung. Der nächste Lauf erledigt
+   den Rest.
 
 Damit ist Pause/Fortsetzen ein Kernbestandteil des Executors (nicht erst „später“).
 
@@ -209,7 +209,7 @@ Entschieden in 08/28–30.
 Entschieden in 08/19, angelehnt an SyncBack.
 
 - **HTML-Log pro Lauf**, global abgelegt:
-  `~/.local/state/artsync/logs/<JJJJ-MM-TT_hhmmss>_<Gruppe>_<Job>.html`
+  `~/.local/share/artsync/logs/<JJJJ-MM-TT_hhmmss>_<Gruppe>_<Job>.html`
   - Kopf: Job, Quelle → Ziel, Start/Ende, Dauer, Status, Summen je Aktion, Bytes, Rate
   - Abschnitte: Fehler (zuerst), Warnungen, ausgeführte Aktionen (einklappbar, `<details>`)
   - eigenständige Datei (CSS inline), im Browser lesbar, auch ohne artsync
@@ -242,8 +242,9 @@ Festlegungen bei der Umsetzung:
 - **Aufräumen:** nur Logs desselben Jobs, erkannt an der Job-Datei in der ersten Zeile der JSONL,
   nicht am Dateinamen. `keep_days = 0` hebt alles auf.
 - **Rechte:** nur für den Benutzer lesbar (0600).
-- **`~/artsync/logs`** wird als Link angelegt, sofern dort noch nichts liegt und `logs.dir` nicht
-  gesetzt ist (08/19). `~` am Anfang von `logs.dir` wird aufgelöst.
+- **Ort:** `$XDG_DATA_HOME/artsync/logs`. Direkt im Home-Verzeichnis legt artsync nie etwas an
+  (08/19). Logs älterer Versionen unter `~/.local/state/artsync/logs` bleiben dort, erscheinen in
+  der Historie und werden mit aufgeräumt. `~` am Anfang von `logs.dir` wird aufgelöst.
 
 ## Langsame Ziele (SMR-Platten, USB)
 
@@ -337,6 +338,36 @@ Festlegungen bei der Umsetzung (`artsync-core`: `saved`):
   Kontrollscan auf. Er nennt sie, der Lauf stellt sie richtig und endet mit `warnings`.
 - **Immer mit Scan:** `xattr`/`acl` (nur im Ziel lesbar), `fsync = off`, weitere eingehängte
   Dateisysteme im Ziel, sowie der Lauf nach einer Änderung der Groß-/Kleinschreibung von Namen.
+
+## Dienst, Queue und Zeitpläne
+
+Entscheidungen des Benutzers (2026-12-22): Läuft der Dienst, führt er alles aus, sonst arbeitet die
+GUI allein. Verpasste Läufe werden nachgeholt, je Zeitplan abschaltbar. Beim Einstecken wird je Job
+gefragt oder gestartet. Befehle laufen ohne Aufsicht nur mit Freigabe je Job.
+
+- **Ohne Aufsicht** heißt: Regeln wie bei `--yes`. Was eine Sicherheitsregel verletzt, wird nicht
+  ausgeführt, sondern gemeldet.
+- **Queue** (`queue`): höchstens `max_parallel` Läufe, je physischem Ziel-Datenträger bzw. Server
+  höchstens `per_device`. Reihenfolge wie gestartet; auf demselben Datenträger überholt niemand.
+  Während eine Frage offen ist, gibt der Lauf seinen Platz ab. Vergleiche warten nicht. Die Queue gilt
+  je Prozess; `artsync run` kennt sie nicht. Zwei Läufe ins selbe Ziel verhindert wie bisher die Sperre.
+- **Zeitpläne** (`schedule`): Ein neuer oder geänderter Zeitplan zählt ab jetzt, ein erneut
+  aktivierter Job auch. Was erledigt ist, steht in `~/.local/state/artsync/schedule.json` und wird
+  *vor* dem Start gespeichert. Bei der Zeitumstellung läuft eine übersprungene Uhrzeit danach, eine
+  doppelte einmal.
+- **Verpasst** ist ein Termin, der mehr als 2 Minuten vor Start des Dienstes bzw. Ende des Standby lag.
+  Er wird einmal nachgeholt, frühestens 3 Minuten danach, egal wie viele Termine es waren.
+- **Einstecken:** Der Dienst liest alle 2 s die Mount-Tabelle. Ist der Datenträger aus
+  `target_device` zweimal hintereinander am Zielpfad, gilt er als neu verbunden. Beim Start des
+  Dienstes schon verbundene zählen nicht. udev/UDisks2 ist dafür nicht nötig; Laufwerke, die nicht
+  automatisch eingehängt werden, werden nicht bemerkt. Mehrere Jobs desselben Datenträgers ergeben
+  eine Frage.
+- **Fragen ohne Fenster:** Wird die GUI geschlossen, während ein Lauf auf eine Antwort wartet, wird er
+  nach einer Minute aufgegeben. Laufende Jobs gehen weiter.
+- **Ende des Dienstes** (SIGTERM, Abmelden): Läufe werden sauber beendet wie mit Strg+C, dafür
+  hat er in der systemd-Unit 5 Minuten. Der nächste Lauf erledigt den Rest.
+- **Benachrichtigungen:** Läufe ohne Aufsicht immer, andere nur ohne offenes Fenster. Standard: nur
+  was nicht `success` war.
 
 ## Ergänzungen
 

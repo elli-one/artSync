@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ConfigError, Job, Settings};
+use crate::{ConfigError, Job, Paths, Schedule, Settings};
 
 /// A loaded job together with its position in the group hierarchy.
 #[derive(Debug, Clone)]
@@ -31,6 +32,8 @@ impl JobEntry {
 #[derive(Debug, Default)]
 pub struct JobTree {
     pub jobs: Vec<JobEntry>,
+    /// The groups that have a `group.json`.
+    pub groups: BTreeMap<Vec<String>, GroupOptions>,
     pub errors: Vec<ConfigError>,
 }
 
@@ -224,22 +227,98 @@ pub fn load_settings(path: &Path) -> Result<Settings, ConfigError> {
 }
 
 /// Optional settings of a group, `group.json` in its folder.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct GroupOptions {
     /// Jobs (file names without `.json`) and subgroups in the order in which they are run.
     /// Everything else follows: first the jobs, then the subgroups, by name.
     pub order: Vec<String>,
+    /// Run the jobs one after the other. Otherwise, those with different target devices run
+    /// at the same time.
+    #[serde(skip_serializing_if = "is_true")]
+    pub run_sequential: bool,
+    /// When all jobs of the group run, including those in subgroups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Schedule>,
 }
 
-/// Reads the order of a group. Problems are reported, but do not hide the jobs.
-fn group_order(dir: &Path, names: &[String], errors: &mut Vec<ConfigError>) -> Vec<String> {
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+impl Default for GroupOptions {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            run_sequential: true,
+            schedule: None,
+        }
+    }
+}
+
+/// Changes the settings of a group in its file as it is now.
+pub fn change_group(
+    root: &Path,
+    group: &[String],
+    change: impl FnOnce(&mut GroupOptions),
+) -> Result<(), ConfigError> {
+    let mut path = root.to_owned();
+    path.extend(group);
+    path.push("group.json");
+    let io = |source| ConfigError::Io {
+        path: path.clone(),
+        source,
+    };
+    let json = |source| ConfigError::Json {
+        path: path.clone(),
+        source,
+    };
+    let mut options = match fs::read_to_string(&path) {
+        Ok(t) => serde_json::from_str(&t).map_err(json)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => GroupOptions::default(),
+        Err(e) => return Err(io(e)),
+    };
+    change(&mut options);
+    let text = serde_json::to_string_pretty(&options).map_err(json)?;
+    write_atomically(&path, &text).map_err(io)
+}
+
+/// Changes as soon as a job, a group or the settings change. Only looks at the metadata.
+pub fn config_signature(paths: &Paths) -> u64 {
+    let mut h = DefaultHasher::new();
+    let mut dirs = vec![paths.jobs_dir()];
+    let stat = |p: &Path, h: &mut DefaultHasher| {
+        if let Ok(m) = p.metadata() {
+            (m.len(), m.modified().ok()).hash(h);
+        }
+    };
+    while let Some(d) = dirs.pop() {
+        let entries = fs::read_dir(&d).into_iter().flatten().flatten();
+        let mut names: Vec<_> = entries.map(|e| e.path()).collect();
+        names.sort();
+        for p in names {
+            p.hash(&mut h);
+            if p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                dirs.push(p);
+            } else {
+                stat(&p, &mut h);
+            }
+        }
+    }
+    stat(&paths.settings_file(), &mut h);
+    h.finish()
+}
+
+/// Reads the settings of a group. Problems are reported, but do not hide the jobs.
+fn group_options(dir: &Path, names: &[String], tree: &mut JobTree) -> Option<GroupOptions> {
+    let errors = &mut tree.errors;
     let path = dir.join("group.json");
     let text = match fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(source) => {
             errors.push(ConfigError::Io { path, source });
-            return Vec::new();
+            return None;
         }
         Ok(t) => t,
     };
@@ -247,17 +326,18 @@ fn group_order(dir: &Path, names: &[String], errors: &mut Vec<ConfigError>) -> V
         Ok(o) => o,
         Err(source) => {
             errors.push(ConfigError::Json { path, source });
-            return Vec::new();
+            return None;
         }
     };
     let unknown = options.order.iter().filter(|o| !names.contains(o));
     let problems: Vec<_> = unknown
         .map(|o| format!("order: there is no job or group {o:?} here"))
+        .chain(options.schedule.iter().flat_map(Schedule::validate))
         .collect();
     if !problems.is_empty() {
         errors.push(ConfigError::Invalid { path, problems });
     }
-    options.order
+    Some(options)
 }
 
 /// Reads all jobs below `root`; folders become groups. The jobs are in the order in which
@@ -291,7 +371,11 @@ fn walk(dir: &Path, group: &mut Vec<String>, tree: &mut JobTree) {
         }
     };
     let names: Vec<_> = entries.iter().map(name_of).collect();
-    let order = group_order(dir, &names, &mut tree.errors);
+    let options = group_options(dir, &names, tree);
+    let order = options.as_ref().map_or(Vec::new(), |o| o.order.clone());
+    if let Some(o) = options {
+        tree.groups.insert(group.clone(), o);
+    }
     entries.sort_by_cached_key(|e| {
         let name = name_of(e);
         let rank = order.iter().position(|o| *o == name);
@@ -369,6 +453,16 @@ mod tests {
         write("sub/group.json", r#"{"schedule": 1}"#);
         let tree = load_tree(root);
         assert_eq!((tree.jobs.len(), tree.errors.len()), (6, 2));
+        // The rest of the file is kept.
+        write("sub/group.json", r#"{"order": ["y"]}"#);
+        change_group(root, &["sub".to_owned()], |g| {
+            g.schedule = Some(Schedule::new(crate::When::Hours { hours: 5 }));
+        })
+        .unwrap();
+        let tree = load_tree(root);
+        let sub = &tree.groups[&vec!["sub".to_owned()]];
+        assert_eq!(sub.order, ["y"]);
+        assert!(sub.run_sequential && sub.schedule.is_some());
     }
 
     #[test]

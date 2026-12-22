@@ -9,7 +9,7 @@ mod import_view;
 mod job_list;
 mod plan_view;
 mod rule_dialog;
-mod task;
+mod schedule_form;
 #[cfg(test)]
 mod tests;
 mod widgets;

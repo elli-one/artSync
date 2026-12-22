@@ -10,6 +10,7 @@ fn artsync(home: &Path, args: &[&str]) -> Output {
         .env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_DATA_HOME")
         .output()
         .unwrap()
 }

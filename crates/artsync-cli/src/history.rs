@@ -65,9 +65,14 @@ pub fn cmd_log(a: LogArgs) -> Result<ExitCode> {
 }
 
 fn past_runs(paths: &Paths) -> Result<Vec<Run>> {
-    let dir = paths.logs_dir(&load_settings(&paths.settings_file())?);
-    runs::all(&paths.history_file(), &dir)
-        .with_context(|| format!("reading {} and {}", show(&paths.history_file()), show(&dir)))
+    let dirs = paths.all_logs_dirs(&load_settings(&paths.settings_file())?);
+    runs::all(&paths.history_file(), &dirs).with_context(|| {
+        format!(
+            "reading {} and {}",
+            show(&paths.history_file()),
+            show(&dirs[0])
+        )
+    })
 }
 
 fn when(t: jiff::Timestamp) -> String {

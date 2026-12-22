@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use artsync_config::{Hooks, Job, Paths, Settings};
+use artsync_config::{Hooks, Job, Paths, Settings, load_job};
+use serde::{Deserialize, Serialize};
 
 use crate::exec::{Event, Problem, Report, RunControl, RunError, execute};
 use crate::history::{self, Record};
@@ -52,7 +53,7 @@ impl Env {
 }
 
 /// A job and where it comes from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRef {
     pub id: String,
     pub job: Job,
@@ -64,6 +65,20 @@ impl JobRef {
     pub fn new(id: String, job: Job, file: &Path) -> Self {
         let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_owned());
         Self { id, job, file }
+    }
+
+    /// Reads a job file in the job directory.
+    pub fn load(paths: &Paths, file: &Path) -> Result<Self, String> {
+        let job = load_job(file).map_err(|e| e.to_string())?;
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        let dir = paths.jobs_dir();
+        let rel = file
+            .strip_prefix(&dir)
+            .map(Path::to_owned)
+            .or_else(|_| real(file).strip_prefix(real(&dir)).map(Path::to_owned))
+            .map_err(|_| format!("{} is not in {}", file.display(), dir.display()))?;
+        let id = rel.with_extension("").to_string_lossy().into_owned();
+        Ok(Self::new(id, job, file))
     }
 
     /// The options for `plan_job`, including the devices of the last run.
@@ -363,7 +378,6 @@ impl Session<'_> {
     /// Completes the log and adds the run to the history.
     fn finish(&self, plan: &Plan, report: &mut Report, log: Option<RunLog>) -> Option<PathBuf> {
         let settings = &self.env.settings.logs;
-        let logs_dir = &self.env.logs_dir;
         let warn = |text: &str| self.front.note(Note::Warning(text));
         let keep = self.job.job.logs.keep_successful;
         let known = report.warnings.len();
@@ -378,13 +392,13 @@ impl Session<'_> {
             let text = format!("writing {}: {e}", file.display());
             self.front.note(Note::Error(&text));
         }
-        if let Err(e) = log::tidy(logs_dir, &self.job.file, settings.keep_days) {
-            warn(&format!("tidying up {}: {e}", logs_dir.display()));
-        }
-        if settings.dir.is_none()
-            && let Err(text) = link_logs(&self.env.paths, logs_dir)
-        {
-            warn(&text);
+        for dir in self.env.paths.all_logs_dirs(&self.env.settings) {
+            match log::tidy(&dir, &self.job.file, settings.keep_days) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    warn(&format!("tidying up {}: {e}", dir.display()));
+                }
+                _ => {}
+            }
         }
         log
     }
@@ -470,19 +484,4 @@ impl Commands<'_> {
         }
         r
     }
-}
-
-/// Makes the logs easy to find: `~/artsync/logs` (spec 08, no. 19). Whatever is already
-/// there stays.
-fn link_logs(paths: &Paths, logs_dir: &Path) -> Result<(), String> {
-    let Some(home) = &paths.home else {
-        return Ok(());
-    };
-    let link = home.join("artsync/logs");
-    if link.symlink_metadata().is_ok() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(home.join("artsync"))
-        .and_then(|()| std::os::unix::fs::symlink(logs_dir, &link))
-        .map_err(|e| format!("creating the link {}: {e}", link.display()))
 }

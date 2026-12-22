@@ -18,13 +18,37 @@ pub struct RuleDialog {
     /// Paths, and whether they are directories.
     entries: Vec<(PathBuf, bool)>,
     options: FilterOptions,
+    /// The folders above all of the entries, the closest one first.
+    folders: Vec<PathBuf>,
+    /// The one that is excluded with `Choice::Folder`.
+    folder: PathBuf,
     /// The last choice; the text can be changed afterwards.
-    rule: Rule,
+    choice: Choice,
     text: String,
     /// The text for which `matches` was determined.
     checked: Option<String>,
     matches: Result<Vec<usize>, String>,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Rule(Rule),
+    /// Everything in a folder above the entries.
+    Folder,
+}
+
+/// The folders that contain all of these paths, the closest one first, without the root.
+pub fn common_folders<'a>(mut paths: impl Iterator<Item = &'a Path>) -> Vec<PathBuf> {
+    let above = |p: &Path| -> Vec<PathBuf> {
+        let all = p.ancestors().skip(1).map(Path::to_owned);
+        all.filter(|a| !a.as_os_str().is_empty()).collect()
+    };
+    let mut folders = paths.next().map_or(Vec::new(), above);
+    for p in paths {
+        folders.retain(|f| p != f && p.starts_with(f));
+    }
+    folders
 }
 
 pub enum Decision {
@@ -51,22 +75,32 @@ impl RuleDialog {
         }
         entries.extend(folder.map(|f| (f.to_owned(), true)));
         let job = load_job(file).map_err(|e| e.to_string())?;
+        let folders = common_folders(entries.keys().map(PathBuf::as_path));
         let mut d = Self {
             file: file.to_owned(),
             entries: entries.into_iter().collect(),
             options: job.filter,
-            rule: Rule::Entry,
+            folder: folders.first().cloned().unwrap_or_default(),
+            folders,
+            choice: Choice::Rule(Rule::Entry),
             text: String::new(),
             checked: None,
             matches: Ok(Vec::new()),
             error: None,
         };
-        d.text = d.patterns(Rule::Entry).unwrap_or_default();
+        d.text = d.patterns(d.choice).unwrap_or_default();
         Ok(d)
     }
 
     /// One pattern per line, or `None` if there is none of this kind for all entries.
-    fn patterns(&self, rule: Rule) -> Option<String> {
+    fn patterns(&self, choice: Choice) -> Option<String> {
+        let rule = match choice {
+            Choice::Rule(r) => r,
+            Choice::Folder => {
+                let folder = self.folder.to_string_lossy();
+                return exclude_pattern(self.options.syntax, &folder, true, Rule::Entry);
+            }
+        };
         let mut out: Vec<String> = Vec::new();
         for (path, is_dir) in &self.entries {
             if *is_dir && rule == Rule::Extension {
@@ -145,7 +179,7 @@ impl RuleDialog {
             (Rule::Name, name),
             (Rule::Extension, "Everything with this extension".to_owned()),
         ] {
-            let patterns = self.patterns(rule);
+            let patterns = self.patterns(Choice::Rule(rule));
             if rule == Rule::Extension && patterns.is_none() {
                 continue;
             }
@@ -155,15 +189,16 @@ impl RuleDialog {
                 }
                 _ => label,
             };
-            let button = egui::RadioButton::new(self.rule == rule, label);
+            let button = egui::RadioButton::new(self.choice == Choice::Rule(rule), label);
             let r = ui.add_enabled(patterns.is_some(), button);
             if r.on_disabled_hover_text(format!("These are more than {MOST} rules"))
                 .clicked()
             {
-                self.rule = rule;
+                self.choice = Choice::Rule(rule);
                 self.text = patterns.unwrap_or_default();
             }
         }
+        self.folder_choice(ui);
         ui.add_space(4.0);
         let syntax = match self.options.syntax {
             FilterSyntax::Glob => "globs",
@@ -233,6 +268,33 @@ impl RuleDialog {
         }
     }
 
+    fn folder_choice(&mut self, ui: &mut Ui) {
+        if self.folders.is_empty() {
+            return;
+        }
+        let before = (self.choice, self.folder.clone());
+        ui.horizontal(|ui| {
+            let label = "Everything in the folder";
+            ui.radio_value(&mut self.choice, Choice::Folder, label);
+            let list = egui::ComboBox::from_id_salt("folder")
+                .selected_text(show(&self.folder))
+                .width(330.0)
+                .truncate();
+            list.show_ui(ui, |ui| {
+                for f in &self.folders {
+                    let r = ui.selectable_label(self.folder == *f, show(f));
+                    if r.clicked() {
+                        self.folder.clone_from(f);
+                        self.choice = Choice::Folder;
+                    }
+                }
+            });
+        });
+        if self.choice == Choice::Folder && before != (self.choice, self.folder.clone()) {
+            self.text = self.patterns(self.choice).unwrap_or_default();
+        }
+    }
+
     /// Only adds to the file as it is now; it may have been changed since the comparison.
     fn save(&mut self) -> Result<(), String> {
         let mut job = load_job(&self.file).map_err(|e| e.to_string())?;
@@ -241,7 +303,7 @@ impl RuleDialog {
         if !is_same {
             self.options = job.filter;
             self.checked = None;
-            self.text = self.patterns(self.rule).unwrap_or_default();
+            self.text = self.patterns(self.choice).unwrap_or_default();
             return Err("The filter of the job was changed meanwhile, please check again.".into());
         }
         for rule in self.lines() {
