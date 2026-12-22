@@ -5,6 +5,7 @@ members = [
     "crates/artsync-core",
     "crates/artsync-import-ffs",
     "crates/artsync-cli",
+    "crates/artsync-gui",
 ]
 
 [workspace.package]

@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use artsync_config::{DeleteMode, Job, Paths, SlowTarget, load_job, load_tree};
+use artsync_config::{DeleteMode, Paths, SlowTarget, load_job, load_tree};
 use artsync_core::format::human_bytes;
-use artsync_core::history;
 use artsync_core::plan::Count;
-use artsync_core::saved::{self, TargetScan};
+use artsync_core::saved::TargetScan;
+pub use artsync_core::session::JobRef as FoundJob;
 use artsync_core::{Action, DiffKind, DiffReasons, Kind, Plan, PlanItem, PlanOptions, plan_job};
 use unicode_width::UnicodeWidthStr;
 
@@ -105,51 +105,19 @@ fn plan_one(a: &PlanArgs, found: &FoundJob) -> Result<u8> {
     Ok(u8::from(!plan.is_clean()))
 }
 
-pub struct FoundJob {
-    pub id: String,
-    pub job: Job,
-    /// Absolute path of the job file; identifies the job in the history.
-    pub file: PathBuf,
-}
-
-impl FoundJob {
-    fn new(id: String, job: Job, file: &Path) -> Self {
-        let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_owned());
-        Self { id, job, file }
-    }
-}
-
-/// The options for `plan_job`, including the devices of the last run.
+/// The options for `plan_job` as given on the command line.
 pub fn plan_options(
     found: &FoundJob,
     threads: Option<usize>,
     delete_first: bool,
     full_scan: bool,
 ) -> PlanOptions {
-    let last = Paths::from_env()
-        .and_then(|p| history::last_runs(&p.history_file()).ok())
-        .and_then(|mut runs| runs.remove(&found.file));
-    let (job, last) = (&found.job, last.as_ref());
     PlanOptions {
         threads,
         delete_first,
-        // Only comparable as long as the paths are the same.
-        last_source_device: last
-            .filter(|r| r.source == job.source)
-            .and_then(|r| r.source_device.clone()),
-        last_target_device: last
-            .filter(|r| r.target == job.target)
-            .and_then(|r| r.target_device.clone()),
-        saved_target: Paths::from_env().map(|p| saved_target(&p, found)),
         full_scan,
+        ..Paths::from_env().map_or_else(PlanOptions::default, |p| found.plan_options(&p))
     }
-}
-
-/// Where the state of the target is kept for fast mode.
-pub fn saved_target(paths: &Paths, found: &FoundJob) -> PathBuf {
-    paths
-        .targets_dir()
-        .join(saved::file_name(&found.id, &found.file))
 }
 
 /// The jobs a command was called for.

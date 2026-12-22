@@ -1,0 +1,67 @@
+//! `artsync-gui`: the graphical interface. It contains no logic of its own about what is
+//! copied or deleted; everything goes through `artsync_core::session`.
+
+mod app;
+mod data;
+mod editor;
+mod history_view;
+mod import_view;
+mod job_list;
+mod plan_view;
+mod rule_dialog;
+mod task;
+#[cfg(test)]
+mod tests;
+mod widgets;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use artsync_config::{Paths, load_ui_state};
+use eframe::egui;
+
+use app::App;
+
+fn main() -> eframe::Result {
+    let Some(paths) = Paths::from_env() else {
+        eprintln!("error: HOME is not set");
+        std::process::exit(2);
+    };
+    let [w, h] = load_ui_state(&paths.ui_state_file())
+        .window
+        .unwrap_or([1280.0, 760.0]);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("artsync")
+            .with_app_id("artsync")
+            .with_inner_size([w.max(400.0), h.max(300.0)])
+            .with_min_inner_size([640.0, 400.0]),
+        ..eframe::NativeOptions::default()
+    };
+    eframe::run_native(
+        "artsync",
+        options,
+        Box::new(move |cc| {
+            let quit = Arc::new(AtomicBool::new(false));
+            watch_signals(&quit, &cc.egui_ctx)?;
+            Ok(Box::new(App::new(paths, &cc.egui_ctx, quit)))
+        }),
+    )
+}
+
+/// Runs in progress are ended properly when the session ends.
+fn watch_signals(quit: &Arc<AtomicBool>, ctx: &egui::Context) -> std::io::Result<()> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+    let (quit, ctx) = (Arc::clone(quit), ctx.clone());
+    std::thread::spawn(move || {
+        for _ in signals.forever() {
+            if quit.swap(true, Ordering::Relaxed) {
+                // The second one: the device may not respond.
+                std::process::exit(130);
+            }
+            ctx.request_repaint();
+        }
+    });
+    Ok(())
+}

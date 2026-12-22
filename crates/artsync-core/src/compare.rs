@@ -99,6 +99,8 @@ pub enum SkipReason {
     NotEmpty,
     /// A part of a conflict.
     PartOfConflict,
+    /// Left out of this run by the user, see [`crate::Plan::leave_out`].
+    LeftOut,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -114,6 +116,7 @@ impl std::fmt::Display for SkipReason {
             Self::DeleteDisabled => "only in the target, deleting is disabled",
             Self::NotEmpty => "directory contains entries that are kept",
             Self::PartOfConflict => "part of a conflict",
+            Self::LeftOut => "left out of this run by the user",
         })
     }
 }

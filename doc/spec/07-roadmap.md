@@ -136,12 +136,15 @@ Gemessen (2026-12-22, im Arbeitsspeicher, 200 000 Dateien): Zustand 6 MB; `plan`
 
 ## Phase 5 – GUI
 
-- [ ] Jobliste nach SyncBack-Vorbild (englische UI)
-- [ ] Import-Dialog beim ersten Start
-- [ ] Vergleichsansicht mit Filtern und Overrides
-- [ ] Fortschritt
-- [ ] Job-Editor
-- [ ] Persistenter UI-Zustand
+- [x] Jobliste nach SyncBack-Vorbild (englische UI)
+- [x] Import-Dialog beim ersten Start
+- [x] Vergleichsansicht mit Filtern und Overrides
+- [x] Fortschritt
+- [x] Job-Editor
+- [x] Persistenter UI-Zustand
+
+Offen geblieben (siehe 06, „Stand der Umsetzung“): zentrale Strings, Gesamtrate in der
+Statusleiste. Die Spalte *Next run* kommt mit den Zeitplänen.
 
 **Meilenstein:** FreeFileSync wird nicht mehr gebraucht.
 

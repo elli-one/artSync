@@ -103,6 +103,25 @@ impl Mounts {
             .collect()
     }
 
+    /// The mounted filesystems that have a UUID, one per device: mount point, type and
+    /// `uuid:<UUID>`.
+    pub fn volumes(&self) -> Vec<(PathBuf, String, String)> {
+        let mut out: Vec<(PathBuf, String, String)> = Vec::new();
+        for m in self.mounts.iter().filter(|m| m.source.starts_with("/dev/")) {
+            // Another mount may hide this one.
+            if self.containing(&m.point) != Some(m) {
+                continue;
+            }
+            if let Some(id) = self.device_id(&m.point)
+                && id.starts_with("uuid:")
+                && !out.iter().any(|(_, _, known)| *known == id)
+            {
+                out.push((m.point.clone(), m.fs_type.clone(), id));
+            }
+        }
+        out
+    }
+
     /// Identifies the filesystem `path` is on: `uuid:<UUID>` for local devices,
     /// `<type>:<source>` for others. `None` if there is nothing reliable.
     pub fn device_id(&self, path: &Path) -> Option<String> {

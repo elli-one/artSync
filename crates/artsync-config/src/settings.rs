@@ -78,6 +78,10 @@ impl Paths {
         self.config_dir.join("settings.json")
     }
 
+    pub fn ui_state_file(&self) -> PathBuf {
+        self.config_dir.join("ui-state.json")
+    }
+
     /// One line per run.
     pub fn history_file(&self) -> PathBuf {
         self.state_dir.join("history.jsonl")

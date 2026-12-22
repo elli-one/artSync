@@ -5,6 +5,7 @@
 //! behaves differently in artsync, is reported as a [`Message`].
 
 mod convert;
+mod report;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use artsync_config::{ConfigError, Job, load_job, save_job};
 
 pub use convert::{ConvertedJob, convert};
+pub use report::{save_report, write_report};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Level {

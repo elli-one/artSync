@@ -24,7 +24,7 @@ use rustix::fs::{AtFlags, Gid, Mode, OFlags, Stat, Timespec, Timestamps, UTIME_O
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
-use crate::compare::{DiffKind, DiffReasons};
+use crate::compare::{DiffKind, DiffReasons, SkipReason};
 use crate::entry::Kind;
 use crate::format::human_bytes;
 use crate::mounts::{Mounts, resolve};
@@ -1276,7 +1276,11 @@ impl Run<'_> {
                 .lock()
                 .expect("no panic while holding the lock"),
         );
-        let planned: BTreeSet<&Path> = items.iter().map(|i| i.rel_path.as_path()).collect();
+        let planned: BTreeSet<&Path> = items
+            .iter()
+            .filter(|i| i.action != Action::Skip(SkipReason::LeftOut))
+            .map(|i| i.rel_path.as_path())
+            .collect();
         // After an abort (or without `metadata.times`) directories need their permissions
         // nevertheless; their times are left for the next run.
         for rel in created.iter().rev() {
@@ -1291,6 +1295,11 @@ impl Run<'_> {
             }
         }
         for item in items {
+            // Skipped entries and conflicts follow in the plan. Not even their time may be
+            // changed: they would look up to date in the next run.
+            if !matches!(item.action, Action::UpdateMeta | Action::SetDirTimes) {
+                continue;
+            }
             if !self.go_on() {
                 return;
             }

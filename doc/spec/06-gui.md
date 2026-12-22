@@ -86,6 +86,34 @@ jederzeit über *Import…* erreichbar.
 
 **Entschieden: egui / eframe.**
 
+## Stand der Umsetzung
+
+- Der Ablauf eines Laufs (Hooks, Scan, Rückfragen, Ausführung, Historie) liegt in
+  `artsync_core::session`; CLI und GUI beantworten nur die Rückfragen.
+- **Overrides:** Einträge können für diesen Lauf ausgenommen werden (*Leave out of this run*),
+  mit allem, was davon abhängt: z. B. bleibt ein Ordner stehen, wenn etwas darin nicht
+  gelöscht wird. „Trotzdem kopieren“ bei Konflikten gibt es bewusst nicht.
+- **Vergleich und Lauf:** Ein gezeigter Plan wird nur ausgeführt, wenn er höchstens
+  10 Minuten alt ist, der Job unverändert ist, keine Pre-Befehle liefen und kein anderer Lauf
+  das Ziel benutzt hat. Sonst wird neu verglichen und neu gefragt.
+- **Bestätigung:** Vor jedem Lauf. Zu viele Löschungen: Anzahl eintippen; andere Regeln
+  (anderer Datenträger, fehlendes Zielverzeichnis, …): Häkchen je Regel.
+- **Mehrere Jobs / Gruppen** laufen nacheinander, entweder mit Rückfrage je Plan oder ohne
+  (*Run without asking*, entspricht `--yes`: verletzte Sicherheitsregeln verhindern den Job,
+  Hooks nur mit eigenem Häkchen).
+- **Editor:** Wurde die Datei inzwischen von außen geändert, wird gefragt. Die Filter-Vorschau
+  läuft auf Knopfdruck, weil sie die Quelle scannt.
+- **Duplicate** legt die Kopie deaktiviert an.
+- **Beenden:** Laufende Jobs werden nach Rückfrage sauber gestoppt; auch bei Abmeldung.
+- **Exclude permanently…** (Kontextmenü, auch Mehrfachauswahl): legt Ausschlussregeln in der
+  Syntax des Jobs an, für genau den Eintrag, den Namen oder die Endung; der Text ist vor dem
+  Speichern änderbar, die Zahl der Treffer im Plan wird gezeigt. Mit
+  `delete_excluded_in_target` warnt der Dialog, dass der nächste Lauf die Kopien löscht. Wartet
+  ein Lauf auf die Bestätigung, werden die Treffer aus ihm ausgenommen. In FFS-Syntax werden
+  Sonderzeichen in Namen zu `?`, weil es dort keine Maskierung gibt.
+- Noch offen: zentrale Strings, Gesamtrate in der
+  Statusleiste, *Next run*, parallele Queue je Datenträger (Phase 6).
+
 ## Später
 
 - Tray-Icon (laufende Jobs, Schnellstart)

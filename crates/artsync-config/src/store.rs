@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +73,140 @@ pub fn save_job(path: &Path, job: &Job) -> Result<(), ConfigError> {
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text).map_err(io)?;
     fs::rename(&tmp, path).map_err(io)
+}
+
+/// A name for a job file or group that is allowed everywhere and not hidden.
+pub fn is_valid_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name == name.trim()
+        && !name.starts_with('.')
+        && !name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control())
+        && name.len() <= 200
+        && !RESERVED.contains(&format!("{name}.json").as_str())
+}
+
+/// The file for a job in `group` (`["NAS", "Photos"]`).
+pub fn job_file(root: &Path, group: &[String], key: &str) -> PathBuf {
+    let mut p = root.to_owned();
+    p.extend(group);
+    p.join(format!("{key}.json"))
+}
+
+/// Like `save_job`, but fails if the file exists.
+pub fn create_job(path: &Path, job: &Job) -> Result<(), ConfigError> {
+    // Decides who wins if two programs do this at the same time.
+    reserve(path)?;
+    save_job(path, job)
+}
+
+fn reserve(path: &Path) -> Result<(), ConfigError> {
+    let io = |source| ConfigError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(io)?;
+    }
+    fs::File::create_new(path).map(drop).map_err(io)
+}
+
+/// Moves a job file to another group or gives it another name. Fails if the new file exists.
+pub fn move_job(from: &Path, to: &Path) -> Result<(), ConfigError> {
+    // Also makes sure that there is something to move.
+    load_job(from)?;
+    reserve(to)?;
+    if let Err(source) = fs::rename(from, to) {
+        // Only the empty file from above.
+        let _ = fs::remove_file(to);
+        return Err(ConfigError::Io {
+            path: from.to_owned(),
+            source,
+        });
+    }
+    forget(from);
+    Ok(())
+}
+
+pub fn remove_job(path: &Path) -> Result<(), ConfigError> {
+    fs::remove_file(path).map_err(|source| ConfigError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    forget(path);
+    Ok(())
+}
+
+/// Takes a job that no longer exists out of the order of its group. Without this, only a
+/// message about it would remain.
+fn forget(path: &Path) {
+    let (Some(dir), Some(key)) = (path.parent(), path.file_stem()) else {
+        return;
+    };
+    let file = dir.join("group.json");
+    let options = fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<GroupOptions>(&t).ok());
+    let Some(mut options) = options else { return };
+    let before = options.order.len();
+    // A subgroup may have the same name.
+    if !dir.join(key).is_dir() {
+        options.order.retain(|o| key != o.as_str());
+    }
+    if options.order.len() != before
+        && let Ok(text) = serde_json::to_string_pretty(&options)
+    {
+        let _ = write_atomically(&file, &text);
+    }
+}
+
+fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, format!("{text}\n"))?;
+    fs::rename(&tmp, path)
+}
+
+/// Layout of the GUI (`~/.config/artsync/ui-state.json`). Nothing in it is important, so
+/// whatever cannot be read is replaced by default values.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiState {
+    /// Width and height of the window.
+    pub window: Option<[f32; 2]>,
+    /// Widths of the columns per view.
+    pub columns: BTreeMap<String, Vec<f32>>,
+    /// Column of the job list and whether it is in descending order; `None` = the order in
+    /// which groups are run.
+    pub sort: Option<(String, bool)>,
+    /// Groups that are closed in the job list.
+    pub closed_groups: BTreeSet<String>,
+    /// Show plans as a tree?
+    pub tree: bool,
+    /// Kinds of actions that are hidden, per job.
+    pub hidden: BTreeMap<String, BTreeSet<String>>,
+}
+
+pub fn load_ui_state(path: &Path) -> UiState {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_ui_state(path: &Path, state: &UiState) -> Result<(), ConfigError> {
+    let io = |source| ConfigError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(io)?;
+    }
+    let text = serde_json::to_string_pretty(state).map_err(|source| ConfigError::Json {
+        path: path.to_owned(),
+        source,
+    })?;
+    write_atomically(path, &text).map_err(io)
 }
 
 pub fn load_settings(path: &Path) -> Result<Settings, ConfigError> {
@@ -234,6 +369,41 @@ mod tests {
         write("sub/group.json", r#"{"schedule": 1}"#);
         let tree = load_tree(root);
         assert_eq!((tree.jobs.len(), tree.errors.len()), (6, 2));
+    }
+
+    #[test]
+    fn creating_moving_and_removing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let group = ["G".to_owned(), "H".to_owned()];
+        let (a, b) = (job_file(root, &[], "a"), job_file(root, &group, "b"));
+        let job = Job::new("a", "/a", "/b");
+        create_job(&a, &job).unwrap();
+        assert!(create_job(&a, &Job::new("x", "/x", "/y")).is_err());
+        assert_eq!(load_job(&a).unwrap(), job);
+        create_job(&job_file(root, &[], "z"), &job).unwrap();
+        fs::write(root.join("group.json"), r#"{"order": ["z", "a"]}"#).unwrap();
+        assert!(move_job(&a, &job_file(root, &[], "z")).is_err());
+        assert!(a.exists());
+        move_job(&a, &b).unwrap();
+        assert!(!a.exists());
+        assert!(move_job(&a, &root.join("c.json")).is_err());
+        assert!(!root.join("c.json").exists());
+        let tree = load_tree(root);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.jobs[0].id(), "z");
+        assert_eq!(tree.jobs[1].id(), "G/H/b");
+        remove_job(&b).unwrap();
+        assert_eq!(load_tree(root).jobs.len(), 1);
+        for (name, ok) in [
+            ("a b", true),
+            ("a/b", false),
+            (".a", false),
+            ("", false),
+            ("group", false),
+        ] {
+            assert_eq!(is_valid_name(name), ok, "{name}");
+        }
     }
 
     #[test]

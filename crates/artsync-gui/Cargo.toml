@@ -1,0 +1,34 @@
+[package]
+name = "artsync-gui"
+description = "Graphical interface for artsync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+# Required by egui.
+rust-version = "1.95"
+
+[[bin]]
+name = "artsync-gui"
+path = "src/main.rs"
+
+[dependencies]
+artsync-config.workspace = true
+artsync-core.workspace = true
+artsync-import-ffs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+# For the symbols; names in other scripts use the fonts of the system.
+egui = { version = "0.38.1", default-features = false, features = ["monochrome_emoji_fonts"] }
+egui_extras = { version = "0.38.1", default-features = false }
+jiff = "1.1.1"
+rfd = "0.18"
+signal-hook = "0.4.6"
+
+[dev-dependencies]
+tempfile.workspace = true
+egui_kittest = { version = "0.38.1", features = ["eframe", "wgpu", "snapshot"] }
+
+[lints]
+workspace = true

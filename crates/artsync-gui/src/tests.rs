@@ -1,0 +1,708 @@
+//! Operates the window like a user, without a screen and only with temporary directories.
+//! With `ARTSYNC_SCREENSHOTS=<directory>`, pictures of the views are saved there.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use artsync_config::{Job, Paths, job_file, load_job, save_job};
+use artsync_core::history;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use tempfile::TempDir;
+
+use crate::app::{App, Request};
+use crate::task::Phase;
+
+struct Window {
+    dir: TempDir,
+    h: Harness<'static, App>,
+}
+
+fn paths(dir: &Path) -> Paths {
+    Paths {
+        home: Some(dir.join("home")),
+        config_dir: dir.join("config"),
+        state_dir: dir.join("state"),
+    }
+}
+
+impl Window {
+    /// `prepare` creates jobs.
+    fn new(prepare: impl FnOnce(&Path)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        prepare(dir.path());
+        let paths = paths(dir.path());
+        let mut builder = Harness::builder().with_size([1280.0, 760.0]);
+        if screenshots().is_some() {
+            builder = builder.wgpu();
+        }
+        let app = move |cc: &mut eframe::CreationContext<'_>| {
+            App::new(paths, &cc.egui_ctx, Arc::default())
+        };
+        let mut h = builder.build_eframe(app);
+        h.run_steps(3);
+        Self { dir, h }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    fn app(&self) -> &App {
+        self.h.state()
+    }
+
+    fn job(&self, id: &str) -> PathBuf {
+        self.path(&format!("config/jobs/{id}.json"))
+    }
+
+    fn request(&mut self, r: Request) {
+        let ctx = self.h.ctx.clone();
+        self.h.state_mut().handle(r, &ctx);
+        self.h.run_steps(2);
+    }
+
+    /// Lets time pass until `f` is true.
+    fn until(&mut self, what: &str, f: impl Fn(&App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !f(self.app()) {
+            assert!(Instant::now() < end, "waiting until {what}");
+            std::thread::sleep(Duration::from_millis(1));
+            self.h.step();
+        }
+        self.h.run_steps(3);
+    }
+
+    fn until_phase(&mut self, p: Phase) {
+        self.until(&format!("{p:?}"), |a| {
+            a.tasks.last().is_some_and(|t| t.phase() == p)
+        });
+    }
+
+    fn click(&mut self, label: &str) {
+        self.h.get_by_label(label).click();
+        self.h.run_steps(3);
+    }
+
+    fn click_containing(&mut self, label: &str) {
+        self.h.get_by_label_contains(label).click();
+        self.h.run_steps(3);
+    }
+
+    fn sees(&self, text: &str) -> bool {
+        self.h.query_all_by_label_contains(text).next().is_some()
+    }
+
+    fn type_into(&mut self, label: &str, text: &str) {
+        self.h.get_by_label(label).focus();
+        self.h.run_steps(1);
+        self.h.get_by_label(label).type_text(text);
+        self.h.run_steps(3);
+    }
+
+    fn shot(&mut self, name: &str) {
+        let Some(dir) = screenshots() else { return };
+        self.h.run_steps(5);
+        fs::create_dir_all(&dir).unwrap();
+        let picture = self.h.render().unwrap();
+        picture
+            .save(Path::new(&dir).join(format!("{name}.png")))
+            .unwrap();
+    }
+}
+
+fn screenshots() -> Option<String> {
+    std::env::var("ARTSYNC_SCREENSHOTS").ok()
+}
+
+/// A job with something to do: 2 new, 1 changed, 2 surplus files, and a folder.
+fn example(dir: &Path, id: &str, change: impl FnOnce(&mut Job)) {
+    let name = id.replace('/', "-");
+    let (s, t) = (dir.join("data").join(&name), dir.join("backup").join(&name));
+    for (p, content) in [
+        (s.join("letter.txt"), "new"),
+        (s.join("photos/2025/beach.jpg"), "new"),
+        (s.join("changed.txt"), "longer than before"),
+        (t.join("changed.txt"), "short"),
+        (t.join("old.txt"), "old"),
+        (t.join("trash/older.txt"), "old"),
+    ] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    let mut job = Job::new(name, s, t);
+    job.safety.max_delete_percent = 100;
+    change(&mut job);
+    let group: Vec<String> = id.split('/').map(str::to_owned).collect();
+    let (key, group) = group.split_last().unwrap();
+    let file = job_file(&paths(dir).jobs_dir(), group, key);
+    save_job(&file, &job).unwrap();
+}
+
+#[test]
+fn comparing_leaving_out_and_running() {
+    let mut w = Window::new(|d| {
+        example(d, "Daily/home", |_| {});
+        example(d, "Daily/projects", |_| {});
+        example(d, "NAS/Photos/archive", |j| j.enabled = false);
+        example(d, "single", |_| {});
+    });
+    w.shot("jobs");
+    w.click("Daily-home");
+    w.click("Compare");
+    w.until_phase(Phase::Done);
+    assert!(w.sees("Nothing has been changed yet"));
+    assert!(w.sees("Delete 3"));
+    w.shot("plan");
+    let target = w.path("backup/Daily-home");
+    assert!(target.join("old.txt").exists());
+
+    w.click("Tree");
+    w.shot("tree");
+    w.click("List");
+    // Leave out the deletion of a file: the folder stays, too.
+    w.h.get_by_label("trash/older.txt").click_secondary();
+    w.h.run_steps(3);
+    w.click("Leave out of this run");
+    assert!(w.sees("Delete 1"));
+    assert!(w.sees("Skipped 2"));
+    w.shot("left-out");
+    w.click("▶ Run…");
+    assert!(w.sees("overwrites 1 and deletes 1 entries"));
+    assert!(w.sees("2 entries are left out"));
+    w.shot("confirm");
+    w.click("▶ Start");
+    w.until("the run is finished", |a| {
+        a.tasks.last().is_some_and(|t| !t.dry_run && !t.is_active())
+    });
+    assert!(w.sees("✔ success"));
+    assert!(w.sees("Log discarded"));
+    w.shot("result");
+    assert!(!target.join("old.txt").exists());
+    assert!(target.join("trash/older.txt").exists());
+    assert_eq!(fs::read(target.join("letter.txt")).unwrap(), b"new");
+
+    // The plan that was shown is what was executed; there was no second scan.
+    assert!(!w.sees("compared again"));
+    let runs = history::all_runs(&paths(w.dir.path()).history_file()).unwrap();
+    assert_eq!((runs.len(), runs[0].deleted), (1, 1));
+    w.click("Jobs");
+    w.until("the job list knows the run", |a| {
+        !a.data.last_runs.is_empty()
+    });
+    assert!(w.sees("✔ success"));
+}
+
+#[test]
+fn an_outdated_plan_is_not_executed() {
+    let mut w = Window::new(|d| example(d, "a", |_| {}));
+    let file = w.job("a");
+    w.request(Request::Compare {
+        file: file.clone(),
+        delete_first: false,
+    });
+    w.until_phase(Phase::Done);
+    let task = Arc::clone(&w.app().tasks[0]);
+    // The job is changed after the comparison.
+    let mut job = load_job(&file).unwrap();
+    job.filter.exclude = vec!["letter.txt".into()];
+    save_job(&file, &job).unwrap();
+    w.until("the change is noticed", |a| {
+        !a.data.tree.jobs[0].job.filter.exclude.is_empty()
+    });
+    w.request(Request::Run {
+        file,
+        prepared: task.prepared(Default::default()).map(Box::new),
+        delete_first: false,
+    });
+    w.until_phase(Phase::Asking);
+    assert!(w.sees("compared again, because the job was changed"));
+    assert!(!w.path("backup/a/letter.txt").exists());
+    w.click("Cancel");
+    w.until_phase(Phase::Done);
+    assert!(w.sees("nothing was changed"));
+    assert!(w.path("backup/a/old.txt").exists());
+}
+
+#[test]
+fn many_deletions_have_to_be_typed() {
+    let mut w = Window::new(|d| example(d, "a", |j| j.safety.max_delete_percent = 10));
+    w.click("a");
+    w.click("▶ Run");
+    w.until_phase(Phase::Asking);
+    w.click("▶ Run…");
+    w.shot("deletions");
+    w.click("▶ Start");
+    assert_eq!(w.app().tasks[0].phase(), Phase::Asking);
+    w.type_into("Type 3 to confirm the deletions:", "2");
+    w.click("▶ Start");
+    assert_eq!(w.app().tasks[0].phase(), Phase::Asking);
+    w.click("Back");
+    w.click("▶ Run…");
+    w.type_into("Type 3 to confirm the deletions:", "3");
+    w.click("▶ Start");
+    w.until_phase(Phase::Done);
+    assert!(!w.path("backup/a/old.txt").exists());
+}
+
+#[test]
+fn commands_are_shown_before_they_are_executed() {
+    let mut w = Window::new(|d| {
+        let mark = d.join("mark");
+        example(d, "a", |j| {
+            j.hooks.pre = vec![format!("echo pre >> {}", mark.display())];
+            j.hooks.post_success = vec![format!("echo good >> {}", mark.display())];
+        });
+    });
+    w.click("a");
+    w.click("▶ Run");
+    w.until_phase(Phase::Asking);
+    assert!(w.sees("before the scan:"));
+    assert!(!w.path("mark").exists());
+    w.shot("commands");
+    w.click("Execute them");
+    w.until("the plan is shown", |a| {
+        let s = a.tasks[0].state();
+        s.phase == Phase::Asking && s.plan.is_some()
+    });
+    assert_eq!(fs::read_to_string(w.path("mark")).unwrap(), "pre\n");
+    w.click("▶ Run…");
+    w.click("▶ Start");
+    w.until_phase(Phase::Done);
+    assert_eq!(fs::read_to_string(w.path("mark")).unwrap(), "pre\ngood\n");
+}
+
+#[test]
+fn running_all_jobs_without_asking() {
+    let mut w = Window::new(|d| {
+        example(d, "G/a", |_| {});
+        example(d, "G/b", |j| j.safety.max_delete_percent = 10);
+        example(d, "G/c", |j| j.hooks.pre = vec!["true".into()]);
+        example(d, "G/d", |j| j.enabled = false);
+        example(d, "G/e", |_| {});
+    });
+    w.click("Run all…");
+    assert!(w.sees("4 jobs, one after the other. 1 are disabled"));
+    w.click("Run without asking");
+    w.shot("series");
+    w.click("▶ Start");
+    w.until("all are finished", |a| {
+        a.tasks.len() == 4 && a.tasks.iter().all(|t| !t.is_active())
+    });
+    let copied = |n: &str| w.path(&format!("backup/G-{n}/letter.txt")).exists();
+    // Too many deletions, and commands that were not allowed.
+    assert_eq!(
+        ["a", "b", "c", "d", "e"].map(copied),
+        [true, false, false, false, true]
+    );
+    assert!(w.sees("not started"));
+    w.click_containing("⏷ G");
+    assert!(!w.sees("G-a"));
+}
+
+#[test]
+fn stopping_and_quitting() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |j| {
+            j.hooks.pre = vec!["sleep 60".into()];
+            j.hooks.post = vec![format!("touch {}", d.join("post").display())];
+        });
+        example(d, "b", |_| {});
+    });
+    let files = vec![w.job("a"), w.job("b")];
+    w.request(Request::RunSeries {
+        files,
+        ask: false,
+        allow_hooks: true,
+    });
+    w.until("the command is running", |a| {
+        a.tasks[0].phase() == Phase::Commands
+    });
+    assert!(w.sees("running commands") && w.sees("queued"));
+    w.app().tasks[1].stop();
+    w.app().tasks[0].stop();
+    w.until("both have ended", |a| {
+        a.tasks.iter().all(|t| !t.is_active())
+    });
+    // The commands at the end are executed nevertheless.
+    assert!(w.path("post").exists());
+    assert!(!w.path("backup/a/letter.txt").exists());
+    assert!(!w.path("backup/b/letter.txt").exists());
+}
+
+#[test]
+fn creating_and_editing_a_job() {
+    let mut w = Window::new(|_| {});
+    assert!(w.sees("There are no jobs yet"));
+    w.shot("welcome");
+    w.click("Create a job");
+    let (s, t) = (w.path("s"), w.path("t"));
+    w.type_into("File name", "new-job");
+    w.type_into("Group", "NAS/Photos");
+    w.type_into("Name", "My photos");
+    w.type_into("Source", s.to_str().unwrap());
+    assert!(w.sees("target must be an absolute path"));
+    w.type_into("Target", t.to_str().unwrap());
+    w.type_into("Exclude", "*.tmp\n/cache/\n");
+    w.shot("editor");
+    w.click("Create");
+    let file = w.job("NAS/Photos/new-job");
+    let job = load_job(&file).unwrap();
+    assert_eq!((job.name.as_str(), &job.source), ("My photos", &s));
+    assert_eq!(job.filter.exclude, ["*.tmp", "/cache/"]);
+
+    // Something else changes the file in the meantime.
+    let mut other = job.clone();
+    other.notes = "from outside".into();
+    save_job(&file, &other).unwrap();
+    w.type_into("Name", " 2");
+    w.click("Save");
+    assert!(w.sees("The job file was changed"));
+    assert_eq!(load_job(&file).unwrap(), other);
+    w.click("Load the file, discard my changes");
+    w.type_into("Name", " 3");
+    w.click("Save");
+    let job = load_job(&file).unwrap();
+    assert!(
+        job.name.contains('3') && !job.name.contains('2'),
+        "{}",
+        job.name
+    );
+    assert_eq!(job.notes, "from outside");
+}
+
+#[test]
+fn opening_a_job_in_the_editor_changes_nothing() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |j| {
+            // What a line of text cannot show.
+            j.hooks.post = vec!["if true; then\n  echo 1\nfi".into(), String::new()];
+            j.filter.exclude = vec![" leading space".into()];
+            j.filter.size_max = Some(5);
+        });
+    });
+    let file = w.job("a");
+    let before = load_job(&file).unwrap();
+    w.request(Request::Edit(file.clone()));
+    w.type_into("Notes", "note");
+    w.click("Save");
+    let after = load_job(&file).unwrap();
+    assert_eq!(after.notes, "note");
+    assert_eq!(
+        after,
+        Job {
+            notes: "note".into(),
+            ..before
+        }
+    );
+}
+
+const FFS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<FreeFileSync XmlType="GUI" XmlFormat="23">
+<Compare><Variant>TimeAndSize</Variant><Symlinks>Exclude</Symlinks></Compare>
+<Synchronize><Differences LeftOnly="right" LeftNewer="right" RightNewer="right" RightOnly="right"/></Synchronize>
+<Filter></Filter><FolderPairs><Pair><Left>/s</Left><Right>/t</Right></Pair></FolderPairs>
+</FreeFileSync>"#;
+
+#[test]
+fn importing() {
+    let mut w = Window::new(|d| {
+        let ffs = d.join("ffs/NAS");
+        fs::create_dir_all(&ffs).unwrap();
+        fs::write(ffs.join("photos.ffs_gui"), FFS).unwrap();
+    });
+    w.click("Import from FreeFileSync…");
+    let folder = w.path("ffs");
+    w.type_into("Folder", folder.to_str().unwrap());
+    w.click("Preview");
+    w.until("the preview is shown", |a| !a.tabs.is_empty());
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(10));
+        w.h.step();
+    }
+    assert!(w.sees("NAS/photos"));
+    w.shot("import");
+    assert!(!w.job("NAS/photos").exists());
+    w.click("Import 1 job");
+    assert!(w.job("NAS/photos").exists());
+    assert!(w.sees("Done: 1 new"));
+    let reports = fs::read_dir(w.path("state")).unwrap().flatten();
+    assert_eq!(
+        reports
+            .filter(|e| e.file_name().to_string_lossy().starts_with("import-"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn the_history_shows_problems() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |_| {});
+        // Cannot be read, unless the test runs as root.
+        use std::os::unix::fs::PermissionsExt;
+        let f = d.join("data/a/letter.txt");
+        fs::set_permissions(f, fs::Permissions::from_mode(0o000)).unwrap();
+    });
+    if fs::read(w.path("data/a/letter.txt")).is_ok() {
+        return;
+    }
+    let file = w.job("a");
+    w.request(Request::RunSeries {
+        files: vec![file],
+        ask: false,
+        allow_hooks: false,
+    });
+    w.until_phase(Phase::Done);
+    w.click("History");
+    assert!(w.sees("✖ failed"));
+    w.click_containing("✖ failed");
+    assert!(w.sees("error: letter.txt"));
+    assert!(w.sees("Open log"));
+    w.shot("history");
+}
+
+#[test]
+fn a_large_plan_stays_responsive() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |_| {});
+        for i in 0..20_000 {
+            let dir = d.join(format!("data/a/{}", i % 100));
+            if i < 100 {
+                fs::create_dir(&dir).unwrap();
+            }
+            fs::write(dir.join(i.to_string()), "").unwrap();
+        }
+    });
+    w.click("a");
+    w.click("Compare");
+    w.until_phase(Phase::Done);
+    let clock = Instant::now();
+    for _ in 0..20 {
+        w.h.step();
+    }
+    // Without a list that only creates the visible rows, it would take minutes.
+    assert!(
+        clock.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        clock.elapsed()
+    );
+    w.click("Tree");
+    w.type_into("Search", "BEACH");
+    assert!(w.sees("photos/") && w.sees("beach.jpg") && !w.sees("letter.txt"));
+}
+
+#[test]
+fn pausing_and_stopping() {
+    for stop in [false, true] {
+        let mut w = Window::new(|d| {
+            example(d, "a", |j| j.behaviour.parallel_copies = 1);
+            let content = vec![1; 32 << 20];
+            for i in 0..12 {
+                fs::write(d.join(format!("data/a/large-{i}")), &content).unwrap();
+            }
+        });
+        w.request(Request::RunSeries {
+            files: vec![w.job("a")],
+            ask: false,
+            allow_hooks: false,
+        });
+        w.request(Request::Show(w.job("a")));
+        w.until_phase(Phase::Running);
+        w.click("⏸ Pause");
+        let bytes = |w: &Window| w.app().tasks[0].progress().unwrap().bytes;
+        // The thread that copies notices it between two blocks.
+        std::thread::sleep(Duration::from_millis(300));
+        w.h.run_steps(2);
+        let before = bytes(&w);
+        w.shot("paused");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(bytes(&w), before);
+        w.click(if stop { "⏹ Stop" } else { "▶ Continue" });
+        w.until_phase(Phase::Done);
+        assert!(w.sees(if stop { "aborted" } else { "✔ success" }));
+        assert_eq!(w.path("backup/a/old.txt").exists(), stop);
+        assert_eq!(w.path("backup/a/large-9").exists(), !stop);
+    }
+}
+
+#[test]
+fn folders_in_the_tree_stand_for_their_contents() {
+    let mut w = Window::new(|d| example(d, "a", |_| {}));
+    w.click("a");
+    w.click("Compare");
+    w.until_phase(Phase::Done);
+    w.click("Tree");
+    let menu = |w: &mut Window, row: &str, entry: &str| {
+        w.h.get_by_label_contains(row).click_secondary();
+        w.h.run_steps(3);
+        w.click(entry);
+    };
+    menu(&mut w, "photos/", "Leave out of this run");
+    w.shot("tree-left-out");
+    assert!(w.sees("New 1") && w.sees("Skipped 3"));
+    // Including the file needs both folders.
+    menu(&mut w, "beach.jpg", "Include again");
+    assert!(w.sees("New 4") && w.sees("Skipped 0"));
+    menu(&mut w, "older.txt", "Leave out of this run");
+    assert!(w.sees("Delete 1") && w.sees("Skipped 2"));
+    menu(&mut w, "trash/", "Include again");
+    assert!(w.sees("Delete 3") && w.sees("Skipped 0"));
+    w.click_containing("⏷ photos/");
+    assert!(!w.sees("beach.jpg"));
+}
+
+#[test]
+fn unsaved_changes_are_not_lost() {
+    let mut w = Window::new(|d| example(d, "a", |_| {}));
+    w.request(Request::Edit(w.job("a")));
+    w.type_into("Name", "x");
+    w.click("Close");
+    assert!(w.sees("Discard your changes?"));
+    w.click("Back");
+    assert_eq!(w.app().tabs.len(), 1);
+    w.click("Close");
+    w.click("Discard");
+    assert!(w.app().tabs.is_empty());
+    assert_eq!(load_job(&w.job("a")).unwrap().name, "a");
+}
+
+impl Window {
+    fn close(&mut self) {
+        let input = self.h.input_mut();
+        let id = input.viewport_id;
+        let viewport = input.viewports.entry(id).or_default();
+        viewport.events.push(eframe::egui::ViewportEvent::Close);
+        self.h.step();
+        let viewport = self.h.input_mut().viewports.entry(id).or_default();
+        viewport.events.clear();
+        self.h.run_steps(3);
+    }
+}
+
+#[test]
+fn quitting_during_a_run() {
+    for by_signal in [false, true] {
+        let mut w = Window::new(|d| {
+            example(d, "a", |j| {
+                j.hooks.pre = vec!["sleep 60".into()];
+                j.hooks.post = vec![format!("touch {}", d.join("post").display())];
+            });
+        });
+        w.request(Request::RunSeries {
+            files: vec![w.job("a")],
+            ask: false,
+            allow_hooks: true,
+        });
+        w.until("the command is running", |a| {
+            a.tasks[0].phase() == Phase::Commands
+        });
+        if by_signal {
+            w.app()
+                .quit
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            w.close();
+            assert!(!w.app().quitting && w.app().tasks[0].is_active());
+            w.click("Continue working");
+            assert!(!w.sees("Quit artsync?"));
+            w.close();
+            w.click("Stop and quit");
+        }
+        w.until("the run has ended", |a| !a.tasks[0].is_active());
+        assert!(w.app().quitting);
+        assert!(w.path("post").exists());
+        assert!(!w.path("backup/a/letter.txt").exists());
+    }
+}
+
+#[test]
+fn quitting_with_unsaved_changes() {
+    let mut w = Window::new(|d| example(d, "a", |_| {}));
+    w.request(Request::Edit(w.job("a")));
+    w.type_into("Name", "x");
+    w.close();
+    assert!(w.sees("have not been saved") && !w.app().quitting);
+    w.click("Quit");
+    assert!(w.app().quitting);
+}
+
+#[test]
+fn excluding_permanently() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |_| {});
+    });
+    let file = w.job("a");
+    let excluded = |f: &Path| load_job(f).unwrap().filter.exclude;
+    w.click("a");
+    w.click("Compare");
+    w.until_phase(Phase::Done);
+    let menu = |w: &mut Window, row: &str| {
+        w.h.get_by_label_contains(row).click_secondary();
+        w.h.run_steps(3);
+        w.click("Exclude permanently…");
+    };
+    menu(&mut w, "beach.jpg");
+    assert!(w.sees("Matches 1 change of this plan"));
+    w.shot("rule");
+    w.click("Cancel");
+    assert!(excluded(&file).is_empty());
+
+    menu(&mut w, "beach.jpg");
+    w.click("Everything with this extension: *.jpg");
+    // Something else changes the job in the meantime; that is kept.
+    let mut job = load_job(&file).unwrap();
+    job.notes = "from outside".into();
+    save_job(&file, &job).unwrap();
+    w.click("Add rule");
+    assert_eq!(excluded(&file), ["*.jpg"]);
+    assert_eq!(load_job(&file).unwrap().notes, "from outside");
+    assert!(w.sees("The filter was changed after this comparison"));
+    assert!(w.sees("Skipped 1"));
+    w.shot("rule-added");
+
+    // A folder in the root that would be deleted.
+    w.click("Tree");
+    menu(&mut w, "trash/");
+    assert!(w.sees("Matches 2 changes of this plan"));
+    w.click("Add rule");
+    assert_eq!(excluded(&file), ["*.jpg", "trash/**"]);
+    w.until("the change is noticed", |a| {
+        a.data.tree.jobs[0].job.filter.exclude.len() == 2
+    });
+    w.click("Compare again");
+    w.until_phase(Phase::Done);
+    assert!(!w.sees("beach.jpg") && !w.sees("older.txt") && !w.sees("The filter was changed"));
+    assert!(w.sees("Delete 1"));
+}
+
+#[test]
+fn a_new_rule_applies_to_the_plan_that_is_waiting() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |j| {
+            j.filter.syntax = artsync_config::FilterSyntax::Ffs;
+            j.filter.delete_excluded_in_target = true;
+        });
+    });
+    w.click("a");
+    w.click("▶ Run");
+    w.until_phase(Phase::Asking);
+    w.h.get_by_label("trash/older.txt").click_secondary();
+    w.h.run_steps(3);
+    w.click("Exclude permanently…");
+    assert!(w.sees("This job deletes excluded entries in the target"));
+    w.click("Everything named older.txt, in any folder");
+    w.click("Add rule");
+    assert_eq!(
+        load_job(&w.job("a")).unwrap().filter.exclude,
+        ["*/older.txt"]
+    );
+    assert!(w.sees("is left out of this run"));
+    w.click("▶ Run…");
+    w.click("▶ Start");
+    w.until_phase(Phase::Done);
+    assert!(w.path("backup/a/trash/older.txt").exists());
+    assert!(!w.path("backup/a/old.txt").exists());
+}

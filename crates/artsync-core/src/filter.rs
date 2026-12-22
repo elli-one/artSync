@@ -105,10 +105,83 @@ impl Filter {
         }
     }
 
+    /// Does an exclude pattern match the entry or a directory above it?
+    pub fn is_excluded(&self, rel: &str, is_dir: bool) -> bool {
+        self.exclude.is_match(rel, is_dir) || self.exclude.matches_ancestor(rel)
+    }
+
     /// Is a file of this size within the size limits?
     pub fn size_allowed(&self, size: u64) -> bool {
         self.size_min.is_none_or(|min| size >= min) && self.size_max.is_none_or(|max| size <= max)
     }
+}
+
+/// What an exclude pattern made for an entry is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// This entry, and for a directory everything in it.
+    Entry,
+    /// Everything with the same name, at any depth.
+    Name,
+    /// All names with the same extension.
+    Extension,
+}
+
+/// An exclude pattern that matches the entry `rel`. In FFS syntax nothing can be escaped, so
+/// special characters become `?`; the same applies to control characters.
+pub fn exclude_pattern(
+    syntax: FilterSyntax,
+    rel: &str,
+    is_dir: bool,
+    rule: Rule,
+) -> Option<String> {
+    let name = rel.rsplit('/').next()?;
+    let end = if is_dir { "/" } else { "" };
+    let text = |s| literal(syntax, s);
+    let pattern = match (rule, syntax) {
+        // A glob without a separator would match at any depth.
+        (Rule::Entry, FilterSyntax::Glob) if !rel.contains('/') => format!("{}/**", text(rel)),
+        (Rule::Entry, _) => format!("{}{end}", text(rel)),
+        (Rule::Name, FilterSyntax::Glob) => format!("{}{end}", text(name)),
+        (Rule::Name, FilterSyntax::Ffs) => format!("*/{}{end}", text(name)),
+        (Rule::Extension, _) => {
+            let (stem, extension) = name.rsplit_once('.')?;
+            if stem.is_empty() || extension.is_empty() {
+                return None;
+            }
+            format!("*.{}", text(extension))
+        }
+    };
+    Some(pattern)
+}
+
+fn literal(syntax: FilterSyntax, s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match (c, syntax) {
+            // Patterns are edited and stored line by line.
+            _ if c.is_control() => out.push('?'),
+            ('*' | '?' | '\\', FilterSyntax::Ffs) => out.push('?'),
+            ('*' | '?' | '[' | ']' | '{' | '}' | '\\', FilterSyntax::Glob) => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    // Spaces around a pattern are ignored.
+    let space = |c: char| match syntax {
+        FilterSyntax::Glob => format!("{{{c}}}"),
+        FilterSyntax::Ffs => "?".to_owned(),
+    };
+    if let Some(c) = out.chars().next_back().filter(|c| c.is_whitespace()) {
+        out.truncate(out.len() - c.len_utf8());
+        out += &space(c);
+    }
+    if let Some(c) = out.chars().next().filter(|c| c.is_whitespace()) {
+        out.replace_range(..c.len_utf8(), &space(c));
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +397,86 @@ mod tests {
             ..FilterOptions::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn patterns_made_for_entries() {
+        let names = [
+            "a",
+            "a.txt",
+            "ä ö",
+            " a ",
+            " ",
+            "a*b",
+            "*",
+            "**",
+            "?",
+            "a?",
+            "[x]",
+            "]",
+            "{a,b}",
+            "!a",
+            "a\\b",
+            "\\",
+            "a\\",
+            "a\nb",
+            "\n",
+            "\u{a0}x\u{a0}",
+            "#a",
+            "-",
+            ".hidden",
+            "a.b.c",
+            "x.[y]",
+            "x. ",
+            "a.",
+            "...",
+        ];
+        for syntax in [FilterSyntax::Glob, FilterSyntax::Ffs] {
+            for (name, dir) in names.iter().flat_map(|n| [(n, true), (n, false)]) {
+                for rel in [
+                    (*name).to_owned(),
+                    format!("s/{name}"),
+                    format!("{name}/{name}"),
+                ] {
+                    let filter = |rule| {
+                        let pattern = exclude_pattern(syntax, &rel, dir, rule)?;
+                        assert!(!pattern.contains('\n'));
+                        let mut o = FilterOptions {
+                            syntax,
+                            ..FilterOptions::default()
+                        };
+                        o.exclude = vec![pattern];
+                        Some(Filter::new(&o).unwrap())
+                    };
+                    let f = filter(Rule::Entry).unwrap();
+                    assert!(f.is_excluded(&rel, dir), "{syntax:?} {rel:?}");
+                    assert!(f.is_excluded(&format!("{rel}/in"), false));
+                    for other in [
+                        format!("qqq/{rel}"),
+                        format!("{rel}qq"),
+                        format!("qq{rel}"),
+                        "qqq/qqq".into(),
+                    ] {
+                        assert!(!f.is_excluded(&other, dir), "{syntax:?} {rel:?} {other:?}");
+                    }
+                    let f = filter(Rule::Name).unwrap();
+                    for same in [rel.clone(), (*name).to_owned(), format!("q/r/{name}")] {
+                        assert!(f.is_excluded(&same, dir), "{syntax:?} {rel:?} {same:?}");
+                    }
+                    assert!(
+                        !f.is_excluded(&format!("qqq/{name}qqq"), dir),
+                        "{syntax:?} {name:?}"
+                    );
+                    if let Some(f) = filter(Rule::Extension) {
+                        assert!(f.is_excluded(&rel, dir), "{syntax:?} {rel:?}");
+                        assert!(!f.is_excluded("q/qqqq", dir));
+                    }
+                }
+            }
+        }
+        let make = |rel, rule| exclude_pattern(FilterSyntax::Glob, rel, false, rule);
+        assert_eq!(make("a/b.tmp", Rule::Extension).unwrap(), "*.tmp");
+        assert_eq!(make("a/.hidden", Rule::Extension), None);
     }
 
     #[test]

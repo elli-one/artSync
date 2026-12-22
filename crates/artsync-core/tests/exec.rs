@@ -923,3 +923,27 @@ fn slow_targets_get_the_same_contents() {
         assert!(!f.plan().summary.has_changes());
     }
 }
+
+#[test]
+fn entries_that_are_skipped_are_not_touched() {
+    let mut f = Fixture::new();
+    // The time of a directory has to be set, too, which happens at the end.
+    write(&f.src("dir/new"), "1", T0);
+    write(&f.dst("dir/old"), "1", T0);
+    write(&f.src("same-size"), "aaa", T0 + 500);
+    write(&f.dst("same-size"), "bbb", T0);
+    write(&f.src("conflict/file"), "1", T0 + 500);
+    write(&f.dst("conflict"), "a file", T0);
+    f.job.delete.mode = DeleteMode::Never;
+    let mut plan = f.plan();
+    let left_out = |i: &artsync_core::PlanItem| i.rel_path == Path::new("same-size");
+    plan.leave_out(&plan.items.iter().map(left_out).collect::<Vec<_>>());
+    f.execute(&plan);
+    for name in ["same-size", "conflict"] {
+        assert_eq!(fs::metadata(f.dst(name)).unwrap().mtime(), T0 as i64);
+    }
+    assert!(f.dst("dir/new").exists());
+    // It is still recognized as different.
+    let next = f.plan();
+    assert!(next.items.iter().any(left_out));
+}

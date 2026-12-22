@@ -5,26 +5,24 @@ use rustix::io::Errno;
 use rustix::process::getpgrp;
 use rustix::termios::tcgetpgrp;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
-use artsync_config::{Paths, Settings, load_settings};
-use artsync_core::exec::{Event, Problem};
+use anyhow::Context as _;
+use artsync_config::{Hooks, Paths, load_settings};
+use artsync_core::exec::Event;
 use artsync_core::format::human_bytes;
-use artsync_core::history::{self, Record};
-use artsync_core::hooks::{HookContext, HookPhase, HookResult, run_hook};
-use artsync_core::lock::TargetLock;
-use artsync_core::log::{self, RunLog};
 use artsync_core::names::visible;
 use artsync_core::plan::{PlanError, SafetyWarning};
 use artsync_core::safety::blockers;
-use artsync_core::saved;
-use artsync_core::scan::{ScanControl, ScanError};
-use artsync_core::{Allow, Plan, Report, RunControl, RunError, RunStatus, execute, plan_job};
+use artsync_core::scan::ScanControl;
+use artsync_core::session::{
+    self, AnyError, Env, ExecuteFn, Frontend, NotStarted, Note, Outcome, ScanFn,
+};
+use artsync_core::{Allow, Plan, Report, RunControl, RunError, RunStatus};
 
 use crate::plan::{
     FoundJob, GREEN, RED, YELLOW, find_jobs, paint, plan_options, print_item, print_paths,
@@ -87,9 +85,6 @@ const NOT_STARTED: u8 = 3;
 const NO_TERMINAL: &str =
     "there is no terminal to ask for confirmation (--yes runs without asking)";
 
-/// Why a run did not start. Empty if the user declined.
-type NotStarted = Vec<String>;
-
 /// Messages must not end the program if the terminal is gone: commands to clean up may
 /// still have to be run.
 macro_rules! note {
@@ -97,25 +92,13 @@ macro_rules! note {
 }
 
 /// The same for all jobs.
-struct Env {
-    paths: Paths,
-    settings: Settings,
-    logs_dir: PathBuf,
+struct Context {
+    env: Env,
     color: bool,
     /// Set by Ctrl+C and similar signals; reset for the commands at the end of a job.
     cancel: Arc<AtomicBool>,
     /// Set by the same signals and never reset: no other job is started.
     interrupted: Arc<AtomicBool>,
-}
-
-/// Everything about a job that is known before the plan.
-struct Setup {
-    found: FoundJob,
-    logs_dir: PathBuf,
-    /// Saved states for fast mode.
-    targets_dir: PathBuf,
-    color: bool,
-    cancel: Arc<AtomicBool>,
 }
 
 /// How a job ended.
@@ -136,14 +119,11 @@ impl Ended {
     }
 }
 
-pub fn cmd_run(a: RunArgs) -> Result<ExitCode> {
+pub fn cmd_run(a: RunArgs) -> anyhow::Result<ExitCode> {
     let mut selected = find_jobs(&a.jobs, a.all_jobs, a.dir.as_deref())?;
     let paths = Paths::from_env().context("HOME is not set")?;
     let settings = load_settings(&paths.settings_file())?;
-    let logs_dir = paths.logs_dir(&settings);
-    if !logs_dir.is_absolute() {
-        bail!("logs.dir must be an absolute path: {}", logs_dir.display());
-    }
+    let env = Env::new(paths, settings).map_err(anyhow::Error::msg)?;
     let jobs = std::mem::take(&mut selected.jobs);
     if selected.series {
         // They answer the question of a safety rule for a certain job, not for any.
@@ -159,29 +139,27 @@ pub fn cmd_run(a: RunArgs) -> Result<ExitCode> {
         }
     }
     let (cancel, interrupted) = watch_signals()?;
-    let env = Env {
+    let context = Context {
+        env,
         color: io::stdout().is_terminal()
             && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
-        paths,
-        settings,
-        logs_dir,
         cancel,
         interrupted,
     };
     if selected.series {
         let code = selected.report();
-        return Ok(ExitCode::from(run_series(&a, &env, jobs, code)));
+        return Ok(ExitCode::from(run_series(&a, &context, jobs, code)));
     }
     let mut code = 0;
     for found in jobs {
-        code = run_job(&a, &env, found)?.code;
+        code = run_job(&a, &context, &found)?.code;
     }
     Ok(ExitCode::from(code))
 }
 
 /// Runs the jobs one after the other. A job that fails does not stop the others. Returns the
 /// highest exit code.
-fn run_series(a: &RunArgs, env: &Env, jobs: Vec<FoundJob>, mut code: u8) -> u8 {
+fn run_series(a: &RunArgs, env: &Context, jobs: Vec<FoundJob>, mut code: u8) -> u8 {
     let count = jobs.len();
     let mut rows = Vec::new();
     for (i, found) in jobs.into_iter().enumerate() {
@@ -191,7 +169,7 @@ fn run_series(a: &RunArgs, env: &Env, jobs: Vec<FoundJob>, mut code: u8) -> u8 {
         } else {
             let title = format!("[{}/{count}] {id}", i + 1);
             let _ = writeln!(io::stdout(), "{}", paint(env.color, "1", &title));
-            let r = run_job(a, env, found).unwrap_or_else(|e| {
+            let r = run_job(a, env, &found).unwrap_or_else(|e| {
                 let text = printable(&format!("{e:#}"));
                 note!("error: {text}");
                 Ended {
@@ -225,103 +203,26 @@ fn run_series(a: &RunArgs, env: &Env, jobs: Vec<FoundJob>, mut code: u8) -> u8 {
     code
 }
 
-fn run_job(a: &RunArgs, env: &Env, found: FoundJob) -> Result<Ended> {
-    let (paths, settings) = (&env.paths, &env.settings);
-    if !found.job.enabled {
-        return refuse(&[format!(
-            "the job is disabled ({}); check it and set \"enabled\" to true",
-            found.file.display()
-        )]);
-    }
-    let Some(_lock) =
-        TargetLock::acquire(&paths.locks_dir(), &found.job.target).context("locking the target")?
-    else {
-        return refuse(&["another run is using this target".into()]);
+fn run_job(a: &RunArgs, c: &Context, found: &FoundJob) -> anyhow::Result<Ended> {
+    let opts = plan_options(found, a.threads, a.delete_first, a.full_scan);
+    let allow = Allow {
+        create_target: a.create_target,
+        deletions: a.allow_deletions,
+        changed_device: a.allow_changed_device,
+        unmounted_source: a.allow_unmounted_source,
     };
-    let setup = Setup {
-        color: env.color,
-        targets_dir: paths.targets_dir(),
-        cancel: Arc::clone(&env.cancel),
-        found,
-        logs_dir: env.logs_dir.clone(),
+    let terminal = Terminal {
+        a,
+        color: c.color,
+        cancel: &c.cancel,
     };
-    let job = &setup.found.job;
-
-    let with_hooks = !job.hooks.is_empty() && !a.no_hooks;
-    if !job.hooks.is_empty()
-        && let Err(why) = hooks_confirmed(a, &setup)?
-    {
-        return refuse(&why);
-    }
-    let mut hooks = with_hooks.then(|| Hooks::new(&setup));
-    let mut log = None;
-    let mut result = Ok(());
-    if let Some(h) = &mut hooks {
-        // Commands are only executed if that is recorded.
-        match create_log(&setup) {
-            Ok(l) => log = Some(l),
-            Err(why) => return refuse(&why),
-        }
-        result = h.pre(log.as_ref());
-    }
-    // An error must not prevent the commands at the end.
-    let result = match result {
-        Ok(()) => attempt(a, &setup, &mut log),
-        Err(why) => Ok(Err(why)),
+    let outcome = session::run(&c.env, found, &opts, allow, &c.cancel, &terminal)
+        .map_err(anyhow::Error::from_boxed)?;
+    let (report, log) = match outcome {
+        Outcome::NotStarted(why) => return Ok(Ended::not_started(&why)),
+        Outcome::Finished { report, log, .. } => (report, log),
     };
-
-    let (plan, mut report) = match result {
-        Ok(Ok(r)) => r,
-        r => {
-            let why = match &r {
-                Ok(Err(why)) if why.is_empty() => vec!["declined or cancelled by the user".into()],
-                Ok(Err(why)) => why.clone(),
-                Err(e) => vec![format!("{e:#}")],
-                Ok(Ok(_)) => unreachable!("handled above"),
-            };
-            if let Ok(Err(why)) = &r {
-                print_problems(why);
-            }
-            if let Some(h) = &mut hooks {
-                h.post("not_started", log.as_ref());
-            }
-            if let Some(l) = log {
-                if with_hooks {
-                    note!("  log  {}", show(&l.finish_not_started(&why)));
-                } else {
-                    l.discard();
-                }
-            }
-            return r.map(|_| Ended::not_started(&why));
-        }
-    };
-    if let Some(h) = &mut hooks {
-        let failed = h.post(&report.status().to_string(), log.as_ref());
-        report.warnings.extend(failed);
-    }
-
-    let keep = job
-        .logs
-        .keep_successful
-        .unwrap_or(settings.logs.keep_successful);
-    let known = report.warnings.len();
-    let log = log.and_then(|l| l.finish(&mut report, keep));
-    for w in &report.warnings[known..] {
-        note!("warning: {}", printable(&w.to_string()));
-    }
-    let file = &setup.found.file;
-    if let Err(e) = log::tidy(&setup.logs_dir, file, settings.logs.keep_days) {
-        note!("warning: tidying up {}: {e}", setup.logs_dir.display());
-    }
-    if settings.logs.dir.is_none() {
-        link_logs(paths, &setup.logs_dir);
-    }
-    // First the history: it must not be missing because the terminal was closed.
-    let recorded = history::append(
-        &paths.history_file(),
-        &Record::new(file, &plan, &report, log.clone()),
-    );
-    let _ = print_report(&report, setup.color);
+    let _ = print_report(&report, c.color);
     let _ = match &log {
         Some(p) => writeln!(io::stdout(), "  log  {}", show(p)),
         None => writeln!(
@@ -329,9 +230,6 @@ fn run_job(a: &RunArgs, env: &Env, found: FoundJob) -> Result<Ended> {
             "  log  not kept after a successful run (logs.keep_successful)"
         ),
     };
-    if let Err(e) = recorded {
-        note!("error: writing {}: {e}", paths.history_file().display());
-    }
     let status = report.status();
     Ok(Ended {
         code: match status {
@@ -344,95 +242,59 @@ fn run_job(a: &RunArgs, env: &Env, found: FoundJob) -> Result<Ended> {
     })
 }
 
-/// Scans, plans, asks and executes.
-fn attempt(
-    a: &RunArgs,
-    setup: &Setup,
-    log: &mut Option<RunLog>,
-) -> Result<std::result::Result<(Plan, Report), NotStarted>> {
-    let found = &setup.found;
-    let opts = plan_options(found, a.threads, a.delete_first, a.full_scan);
-    let control = ScanControl {
-        cancel: Arc::clone(&setup.cancel),
-        ..ScanControl::default()
-    };
-    let plan = crate::with_control(true, control, |control| {
-        plan_job(&found.id, &found.job, &opts, control)
-    });
-    let mut plan = match plan {
-        Err(PlanError::Source(ScanError::Cancelled) | PlanError::Target(ScanError::Cancelled)) => {
-            return Ok(Err(Vec::new()));
+struct Terminal<'a> {
+    a: &'a RunArgs,
+    color: bool,
+    cancel: &'a AtomicBool,
+}
+
+impl Frontend for Terminal<'_> {
+    fn note(&self, n: Note<'_>) {
+        match n {
+            Note::Command(phase, c) => note!("{}: {}", phase.name(), visible(c)),
+            Note::Output(line) => note!("  | {line}"),
+            Note::CommandFailed(r) => note!("  failed: {}", r.outcome),
+            Note::NotStarted(why) => print_problems(why),
+            Note::Log(p) => note!("  log  {}", show(p)),
+            Note::Info(text) => note!("note: {}", printable(text)),
+            Note::Warning(text) => note!("warning: {}", printable(text)),
+            Note::Error(text) => note!("error: {}", printable(text)),
         }
-        r => r?,
-    };
-    // Shown before.
-    plan.warnings
-        .retain(|w| !matches!(w, SafetyWarning::HooksNotExecuted { .. }));
-    print_plan(&plan, setup.color).context("writing the plan")?;
-
-    let mut allow = Allow {
-        create_target: a.create_target,
-        deletions: a.allow_deletions,
-        changed_device: a.allow_changed_device,
-        unmounted_source: a.allow_unmounted_source,
-    };
-    if let Err(why) = confirmed(&plan, &mut allow, a.yes, &setup.cancel)? {
-        return Ok(Err(why));
     }
 
-    // With `--yes`, nobody may be watching: such a run never waits for an answer.
-    let attended = !a.yes && io::stdin().is_terminal() && io::stderr().is_terminal();
-    // A run that nobody can look up later is not started.
-    let log = match log {
-        Some(l) => l,
-        None => match create_log(setup) {
-            Ok(l) => log.insert(l),
-            Err(why) => return Ok(Err(why)),
-        },
-    };
-    if let Err(e) = log.plan(&plan) {
-        return Ok(Err(vec![log_error(setup, &e)]));
+    fn confirm_hooks(&self, hooks: &Hooks) -> Result<Result<bool, NotStarted>, AnyError> {
+        Ok(hooks_confirmed(self.a, hooks, self.cancel)?)
     }
-    // From now on, no job may rely on what the target contained so far.
-    if let Err(e) = saved::discard(&setup.targets_dir, &found.job.target) {
-        return Ok(Err(vec![format!(
-            "the saved state of the target cannot be removed from {}: {e}",
-            setup.targets_dir.display()
-        )]));
+
+    fn plan(&self, control: ScanControl, scan: ScanFn<'_>) -> Result<Plan, PlanError> {
+        crate::with_control(true, control, scan)
     }
-    match execute_with_progress(setup, &plan, &allow, log, attended) {
-        Ok(r) => {
-            // Before the commands at the end, which may unmount the target.
-            if found.job.behaviour.fast_mode
-                && let Some(file) = &opts.saved_target
-                && let Err(why) = saved::save(file, &plan, &found.job, &r)
-            {
-                let text = format!("the next run scans the target completely: {why}");
-                note!("note: {}", printable(&text));
-                if let Err(e) = log.event(&Event::Note(&text)) {
-                    note!("error: writing the log: {e}");
-                }
-            }
-            Ok(Ok((plan, r)))
-        }
-        Err(RunError::Refused(problems)) => Ok(Err(problems)),
-        Err(e) => Err(e.into()),
+
+    fn confirm(
+        &self,
+        plan: &mut Plan,
+        allow: &mut Allow,
+    ) -> Result<Result<(), NotStarted>, AnyError> {
+        print_plan(plan, self.color).context("writing the plan")?;
+        Ok(confirmed(plan, allow, self.a.yes, self.cancel)?)
+    }
+
+    /// With `--yes`, nobody may be watching: such a run never waits for an answer.
+    fn is_attended(&self) -> bool {
+        !self.a.yes && io::stdin().is_terminal() && io::stderr().is_terminal()
+    }
+
+    fn execute(
+        &self,
+        plan: &Plan,
+        control: RunControl,
+        run: ExecuteFn<'_>,
+    ) -> Result<Report, RunError> {
+        execute_with_progress(plan, &control, run)
     }
 }
 
-fn create_log(setup: &Setup) -> std::result::Result<RunLog, NotStarted> {
-    let f = &setup.found;
-    RunLog::create(&setup.logs_dir, &f.file, &f.id, &f.job).map_err(|e| vec![log_error(setup, &e)])
-}
-
-fn log_error(setup: &Setup, e: &io::Error) -> String {
-    format!(
-        "the log cannot be written in {}: {e}",
-        setup.logs_dir.display()
-    )
-}
-
-fn watch_signals() -> Result<(Arc<AtomicBool>, Arc<AtomicBool>)> {
+fn watch_signals() -> anyhow::Result<(Arc<AtomicBool>, Arc<AtomicBool>)> {
     let cancel = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
     for signal in [
@@ -451,8 +313,11 @@ fn watch_signals() -> Result<(Arc<AtomicBool>, Arc<AtomicBool>)> {
 
 /// Shows the commands of the job and asks whether to execute them. They may come from an
 /// imported job, so nobody may ever have seen them.
-fn hooks_confirmed(a: &RunArgs, setup: &Setup) -> Result<std::result::Result<(), NotStarted>> {
-    let hooks = &setup.found.job.hooks;
+fn hooks_confirmed(
+    a: &RunArgs,
+    hooks: &Hooks,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Result<bool, NotStarted>> {
     println!("This job contains commands:");
     for (label, commands) in hooks.all() {
         for c in commands {
@@ -461,14 +326,14 @@ fn hooks_confirmed(a: &RunArgs, setup: &Setup) -> Result<std::result::Result<(),
     }
     if a.no_hooks {
         println!("They are not executed (--no-hooks).\n");
-        return Ok(Ok(()));
+        return Ok(Ok(false));
     }
     if !a.yes && !io::stdin().is_terminal() {
         return Ok(Err(vec![NO_TERMINAL.into()]));
     }
     if a.allow_hooks {
         println!();
-        return Ok(Ok(()));
+        return Ok(Ok(true));
     }
     if a.yes {
         return Ok(Err(vec![
@@ -477,10 +342,10 @@ fn hooks_confirmed(a: &RunArgs, setup: &Setup) -> Result<std::result::Result<(),
                 .into(),
         ]));
     }
-    let answer = prompt("Execute these commands? [y/N] ", &setup.cancel)?;
+    let answer = prompt("Execute these commands? [y/N] ", cancel)?;
     println!();
     Ok(if is_yes(&answer) {
-        Ok(())
+        Ok(true)
     } else {
         Err(vec![
             "the commands were declined (--no-hooks runs the job without them)".into(),
@@ -488,98 +353,7 @@ fn hooks_confirmed(a: &RunArgs, setup: &Setup) -> Result<std::result::Result<(),
     })
 }
 
-/// Executes the commands of the job.
-struct Hooks<'a> {
-    setup: &'a Setup,
-    context: HookContext,
-}
-
-impl<'a> Hooks<'a> {
-    fn new(setup: &'a Setup) -> Self {
-        let f = &setup.found;
-        Self {
-            setup,
-            context: HookContext::new(&f.id, &f.file, &f.job),
-        }
-    }
-
-    /// The first command that fails is the last one.
-    fn pre(&self, log: Option<&RunLog>) -> std::result::Result<(), NotStarted> {
-        for c in &self.setup.found.job.hooks.pre {
-            let r = self.run(HookPhase::Pre, c, log);
-            if !r.is_ok() {
-                return Err(vec![format!(
-                    "the command {} failed: {}",
-                    visible(c),
-                    r.outcome
-                )]);
-            }
-        }
-        Ok(())
-    }
-
-    /// Executes all commands that are due with this status. Returns those that failed.
-    fn post(&mut self, status: &str, log: Option<&RunLog>) -> Vec<Problem> {
-        // The run was cancelled, not the cleaning up.
-        self.setup.cancel.store(false, Ordering::Relaxed);
-        self.context.status = Some(status.to_owned());
-        let commands = self.setup.found.job.hooks.after(status);
-        let failed = commands.filter_map(|c| {
-            let r = self.run(HookPhase::Post, c, log);
-            (!r.is_ok()).then(|| {
-                let text = format!("the command {} failed: {}", visible(c), r.outcome);
-                let p = Problem::new(Path::new(""), text);
-                if let Some(Err(e)) = log.map(|l| l.event(&Event::Warning(&p))) {
-                    note!("error: writing the log: {e}");
-                }
-                p
-            })
-        });
-        failed.collect()
-    }
-
-    fn run(&self, phase: HookPhase, command: &str, log: Option<&RunLog>) -> HookResult {
-        note!("{}: {}", phase.name(), visible(command));
-        let seconds = self.setup.found.job.hooks.timeout_s;
-        let r = run_hook(
-            phase,
-            command,
-            &self.context,
-            (seconds > 0).then(|| Duration::from_secs(seconds.into())),
-            &self.setup.cancel,
-            &mut |line| note!("  | {line}"),
-        );
-        if !r.is_ok() {
-            note!("  failed: {}", r.outcome);
-        }
-        if let Some(Err(e)) = log.map(|l| l.hook(&r)) {
-            note!("error: writing the log: {e}");
-        }
-        r
-    }
-}
-
-/// Makes the logs easy to find: `~/artsync/logs` (spec 08, no. 19). Whatever is already
-/// there stays.
-fn link_logs(paths: &Paths, logs_dir: &Path) {
-    let Some(home) = &paths.home else { return };
-    let link = home.join("artsync/logs");
-    if link.symlink_metadata().is_ok() {
-        return;
-    }
-    let made = std::fs::create_dir_all(home.join("artsync"))
-        .and_then(|()| std::os::unix::fs::symlink(logs_dir, &link));
-    if let Err(e) = made {
-        eprintln!("warning: creating the link {}: {e}", link.display());
-    }
-}
-
-fn refuse(problems: &[String]) -> Result<Ended> {
-    print_problems(problems);
-    Ok(Ended::not_started(problems))
-}
-
-fn refuse_all(problems: &[String]) -> Result<ExitCode> {
+fn refuse_all(problems: &[String]) -> anyhow::Result<ExitCode> {
     print_problems(problems);
     Ok(ExitCode::from(NOT_STARTED))
 }
@@ -631,7 +405,7 @@ fn confirmed(
     allow: &mut Allow,
     yes: bool,
     cancel: &AtomicBool,
-) -> Result<std::result::Result<(), NotStarted>> {
+) -> anyhow::Result<Result<(), NotStarted>> {
     let ask = !yes && io::stdin().is_terminal();
     let deletions = plan.summary.deletions();
     let too_many = ask
@@ -690,7 +464,7 @@ fn is_yes(answer: &str) -> bool {
 }
 
 /// Asks in the terminal. The answer is empty if the user cancels.
-fn prompt(text: &str, cancel: &AtomicBool) -> Result<String> {
+fn prompt(text: &str, cancel: &AtomicBool) -> anyhow::Result<String> {
     // No macros that panic: the terminal may be gone.
     let mut out = io::stdout();
     write!(out, "{text}")?;
@@ -722,29 +496,16 @@ fn has_input(stdin: &io::Stdin) -> io::Result<bool> {
 }
 
 fn execute_with_progress(
-    setup: &Setup,
     plan: &Plan,
-    allow: &Allow,
-    log: &RunLog,
-    attended: bool,
-) -> std::result::Result<Report, RunError> {
-    let control = RunControl {
-        cancel: Arc::clone(&setup.cancel),
-        attended,
-        ..RunControl::default()
-    };
-
+    control: &RunControl,
+    run: ExecuteFn<'_>,
+) -> Result<Report, RunError> {
     let live = io::stderr().is_terminal();
     let done = AtomicBool::new(false);
     // The progress line and the messages must not mix.
     let screen = Mutex::new(io::stderr());
     let clear = if live { "\r\x1b[K" } else { "" };
     let on_event = |e: Event<'_>| {
-        // First the log: the terminal may block.
-        let lost = log.event(&e).err().map(|e| {
-            let text = format!("writing the log {}: {e}", log.path().display());
-            Problem::new(Path::new(""), text)
-        });
         if let Event::Paused(why) = e {
             let mut s = screen.lock().expect("no panic while holding the lock");
             let _ = writeln!(
@@ -762,8 +523,7 @@ fn execute_with_progress(
             Event::Warning(p) => Some(("warning:", YELLOW, p)),
             _ => None,
         };
-        let lost = lost.iter().map(|p| ("error:", RED, p));
-        for (label, code, p) in lost.chain(shown) {
+        if let Some((label, code, p)) = shown {
             let mut s = screen.lock().expect("no panic while holding the lock");
             let _ = writeln!(
                 s,
@@ -777,7 +537,7 @@ fn execute_with_progress(
         let started = Instant::now();
         while !done.load(Ordering::Relaxed) {
             std::thread::park_timeout(Duration::from_millis(500));
-            let line = progress_line(plan, &control, started.elapsed());
+            let line = progress_line(plan, control, started.elapsed());
             let mut s = screen.lock().expect("no panic while holding the lock");
             let _ = write!(s, "{clear}{line}");
             let _ = s.flush();
@@ -789,11 +549,11 @@ fn execute_with_progress(
     };
     std::thread::scope(|s| {
         let ticker = live.then(|| s.spawn(progress));
-        if attended {
+        if control.attended {
             eprintln!("  p + Enter pauses, Ctrl+C ends the run");
-            s.spawn(|| read_keys(&control, &done));
+            s.spawn(|| read_keys(control, &done));
         }
-        let result = execute(plan, &setup.found.job, allow, &control, &on_event);
+        let result = run(control, &on_event);
         done.store(true, Ordering::Relaxed);
         if let Some(t) = ticker {
             t.thread().unpark();

@@ -18,7 +18,8 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | 3 | Execution, safety rules, versions, history, `artsync run` | done; values for slow targets not measured yet |
 | 4 | Groups, hooks, logs, `artsync log`, import of FreeFileSync jobs | done |
 | 3b | Fast mode | done; not measured yet on NAS and USB targets |
-| 5+ | GUI, scheduling | open |
+| 5 | Graphical interface, `artsync-gui` | done; first version |
+| 6+ | Parallel queue, scheduling | open |
 
 ## Crates
 
@@ -28,6 +29,7 @@ Specification (German): [doc/spec/README.md](doc/spec/README.md)
 | `artsync-core` | `Entry`, `Filter`, `scan`, `compare`, `plan`, `exec`, safety rules, logs, history, fast mode |
 | `artsync-import-ffs` | Import of FreeFileSync jobs |
 | `artsync-cli` | The `artsync` binary |
+| `artsync-gui` | The `artsync-gui` binary (egui), needs Rust 1.95 |
 
 ## Build and test
 
@@ -36,6 +38,24 @@ cargo build --release
 cargo test
 cargo clippy --all-targets
 ```
+
+## Graphical interface
+
+`target/release/artsync-gui` uses the same job files, safety rules, history and logs as the
+command line.
+
+- **Jobs**: all jobs in their groups, with the last run and whether the target is connected.
+  A double click compares; nothing is changed before a plan was shown and confirmed.
+- **Compare**: every planned action, filtered, searched, as a list or a tree. The context menu
+  leaves entries out of this run, together with everything that depends on them, or adds a
+  permanent exclude rule (this entry, this name, this extension, or edited by hand).
+- **Run**: progress, pause, stop. If the target is full, the run waits until there is space.
+  Several jobs or groups run one after the other, optionally without questions; a job that
+  violates a safety rule is then not executed.
+- **Edit**, **History** and **Import** (from FreeFileSync, with a preview).
+
+Closing the window ends runs properly after asking. The layout is stored in
+`~/.config/artsync/ui-state.json`.
 
 ## Usage (so far)
 

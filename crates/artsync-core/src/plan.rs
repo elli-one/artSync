@@ -13,7 +13,7 @@ use crate::compare::{
     CompareOptions, Comparison, DiffItem, DiffKind, DiffReasons, Hold, SkipReason, XattrSelection,
     compare,
 };
-use crate::entry::{Entry, Kind, ser_opt_path, ser_path};
+use crate::entry::{Entry, Kind, Timestamp, ser_opt_path, ser_path};
 use crate::filter::{Filter, FilterError};
 use crate::format::human_bytes;
 use crate::mounts::{Mounts, resolve};
@@ -68,9 +68,6 @@ pub struct PlanItem {
     pub kind: Kind,
     pub diff: DiffKind,
     pub action: Action,
-    /// Set by the user (GUI), overrides `action`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_override: Option<Action>,
     /// Bytes to copy or, for deletions, the size of the deleted file.
     pub bytes: u64,
     /// Bytes that become available on the target through this item.
@@ -81,6 +78,9 @@ pub struct PlanItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub makes_way_for: Option<PathBuf>,
+    /// Size and time in the source and in the target, for display.
+    #[serde(skip)]
+    pub before_after: [Option<(u64, Timestamp)>; 2],
     /// The file in the target that loses this name.
     #[serde(skip)]
     pub(crate) removes: Option<Inode>,
@@ -478,6 +478,162 @@ impl Plan {
         self.source_errors > 0 || self.summary.conflict.count > 0
     }
 
+    /// May the user leave out this item? A changed spelling is not optional, because the
+    /// paths of other items are based on it.
+    pub fn can_leave_out(item: &PlanItem) -> bool {
+        !matches!(
+            item.action,
+            Action::RenameCase | Action::SetDirTimes | Action::Skip(_) | Action::Conflict(_)
+        )
+    }
+
+    /// All items that cannot be executed without the chosen ones, including these. Both
+    /// slices have one element per item.
+    pub fn dependents(&self, chosen: &[bool]) -> Vec<bool> {
+        assert_eq!(chosen.len(), self.items.len());
+        let mut out: Vec<bool> = self
+            .items
+            .iter()
+            .zip(chosen)
+            .map(|(i, c)| *c && Self::can_leave_out(i))
+            .collect();
+        if !out.contains(&true) {
+            return out;
+        }
+        // One item may be the reason for another one, which is the reason for a third.
+        loop {
+            // Nothing in these directories is changed.
+            let mut whole: HashSet<&Path> = HashSet::new();
+            // Something in these directories is not deleted.
+            let mut not_empty: HashSet<&Path> = HashSet::new();
+            // Entries that are not put in place, so nothing has to make way for them.
+            let mut missing: HashSet<&Path> = HashSet::new();
+            for (n, item) in self.items.iter().enumerate().filter(|(n, _)| out[*n]) {
+                let rel = item.rel_path.as_path();
+                match (&item.action, &item.makes_way_for) {
+                    (Action::DeleteFile | Action::DeleteDir, Some(way)) => {
+                        missing.insert(way);
+                    }
+                    (Action::DeleteFile | Action::DeleteDir, None) => {
+                        not_empty.extend(rel.ancestors().skip(1));
+                        // Whoever wants to keep a directory wants to keep what is in it.
+                        if chosen[n] && item.action == Action::DeleteDir {
+                            whole.insert(rel);
+                        }
+                    }
+                    (Action::CreateDir, _) => {
+                        whole.insert(rel);
+                        missing.insert(rel);
+                    }
+                    (Action::CopyNew | Action::Overwrite | Action::HardLink, _) => {
+                        missing.insert(rel);
+                    }
+                    _ => {}
+                }
+            }
+            let depends = |item: &PlanItem| {
+                let rel = item.rel_path.as_path();
+                let entry = match item.action {
+                    Action::RenameCase | Action::Skip(_) | Action::Conflict(_) => return false,
+                    Action::DeleteFile | Action::DeleteDir => item.makes_way_for.as_deref(),
+                    _ => Some(rel),
+                };
+                entry.is_some_and(|e| missing.contains(e))
+                    || item.link_to.as_deref().is_some_and(|l| missing.contains(l))
+                    || (item.action == Action::DeleteDir && not_empty.contains(rel))
+                    || (!whole.is_empty() && rel.ancestors().any(|a| whole.contains(a)))
+            };
+            let more: Vec<usize> = (0..out.len())
+                .filter(|&n| !out[n] && depends(&self.items[n]))
+                .collect();
+            if more.is_empty() {
+                return out;
+            }
+            for n in more {
+                out[n] = true;
+            }
+        }
+    }
+
+    /// The numbers without some of the items, see [`Self::dependents`].
+    pub fn summary_without(&self, left_out: &[bool]) -> PlanSummary {
+        let mut summary = PlanSummary {
+            equal: self.summary.equal,
+            ..PlanSummary::default()
+        };
+        for (item, out) in self.items.iter().zip(left_out) {
+            if *out {
+                if item.action != Action::SetDirTimes {
+                    summary.skip.add(0);
+                }
+            } else {
+                summary.add(item);
+            }
+        }
+        summary
+    }
+
+    /// Leaves out the chosen items and everything that depends on them, for this run only.
+    pub fn leave_out(&mut self, chosen: &[bool]) {
+        let mask = self.dependents(chosen);
+        if !mask.contains(&true) {
+            return;
+        }
+        let mut left_out = Vec::new();
+        let mut rest = Vec::with_capacity(self.items.len());
+        for (mut item, out) in std::mem::take(&mut self.items).into_iter().zip(mask) {
+            if out {
+                // The directory itself has an item of its own if it is left out.
+                if item.action == Action::SetDirTimes {
+                    continue;
+                }
+                item.action = Action::Skip(SkipReason::LeftOut);
+                item.bytes = 0;
+                item.frees = 0;
+                item.removes = None;
+                left_out.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        release_shared(&mut rest);
+        rest.extend(left_out);
+        self.items = rest;
+
+        let mut summary = PlanSummary {
+            equal: self.summary.equal,
+            ..PlanSummary::default()
+        };
+        for item in &self.items {
+            summary.add(item);
+        }
+        self.summary = summary;
+        self.space = check_space(&self.items, &self.info);
+        let deletions = self.summary.deletions();
+        self.warnings.retain_mut(|w| match w {
+            SafetyWarning::ManyDeletions {
+                deletions: d,
+                total,
+                max_percent,
+            } => {
+                *d = deletions;
+                deletions * 100 > *total * u64::from(*max_percent)
+            }
+            // Without what was to be replaced or deleted, less space is released.
+            SafetyWarning::NotEnoughSpace { .. } => false,
+            SafetyWarning::DeletionsPostponed { .. } => {
+                self.items.iter().any(PlanItem::is_surplus_deletion)
+            }
+            _ => true,
+        });
+        self.warnings.extend(space_warning(
+            &self.items,
+            self.space,
+            &self.info,
+            self.delete_first,
+        ));
+    }
+
     /// No errors, no conflicts and no serious warnings.
     pub fn is_clean(&self) -> bool {
         self.errors.is_empty()
@@ -859,15 +1015,7 @@ fn build_plan_in_order(
             max_percent,
         });
     }
-    if !space.sufficient {
-        warnings.push(SafetyWarning::NotEnoughSpace {
-            needed: space.needed,
-            reserve: space.reserve,
-            available: space.available,
-            fits_if_deleted_first: !delete_first
-                && check_space(&deletions_first(items.clone()), info).sufficient,
-        });
-    }
+    warnings.extend(space_warning(&items, space, info, delete_first));
     let source_errors = src.errors.len() as u64;
     let conflicts = summary.conflict.count;
     if source_errors + conflicts > 0 && items.iter().any(PlanItem::is_surplus_deletion) {
@@ -932,6 +1080,21 @@ fn build_plan_in_order(
         contents: None,
         roots: None,
     }
+}
+
+fn space_warning(
+    items: &[PlanItem],
+    space: SpaceCheck,
+    info: &TargetInfo,
+    delete_first: bool,
+) -> Option<SafetyWarning> {
+    (!space.sufficient).then(|| SafetyWarning::NotEnoughSpace {
+        needed: space.needed,
+        reserve: space.reserve,
+        available: space.available,
+        fits_if_deleted_first: !delete_first
+            && check_space(&deletions_first(items.to_vec()), info).sufficient,
+    })
 }
 
 /// Overwriting is the most expensive thing for a disk with SMR; it comes after what fits
@@ -1510,10 +1673,10 @@ fn item(d: &DiffItem<'_>, action: Action) -> PlanItem {
             .map_or(Kind::Other, |entry| entry.kind.clone()),
         diff: d.diff.clone(),
         action,
-        user_override: None,
         bytes: 0,
         frees: 0,
         makes_way_for: None,
+        before_after: [d.src, d.dst].map(|e| e.map(|e| (e.size, e.mtime))),
         removes: None,
     }
 }

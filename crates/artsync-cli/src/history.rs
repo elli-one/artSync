@@ -1,15 +1,16 @@
 //! `artsync log`: past runs and what went wrong in them.
 
 use std::io::{self, BufWriter, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use artsync_config::{Paths, load_settings};
 use artsync_core::format::human_bytes;
-use artsync_core::history::{self, Record};
+use artsync_core::history::Record;
 use artsync_core::log;
+use artsync_core::runs::{self, Run};
 
 use crate::plan::{GREEN, RED, YELLOW, paint, printable, show, write_columns};
 
@@ -32,34 +33,9 @@ pub struct LogArgs {
     open: bool,
 }
 
-/// A run from the history or, if it did not get there, from its log.
-struct Run {
-    started: jiff::Timestamp,
-    job_file: PathBuf,
-    job_id: String,
-    job_name: String,
-    status: String,
-    record: Option<Record>,
-    log: Option<PathBuf>,
-}
-
-impl Run {
-    fn matches(&self, spec: &str) -> bool {
-        let group = spec.trim_end_matches('/');
-        self.job_id == spec
-            || self.job_name == spec
-            || self
-                .job_id
-                .strip_prefix(group)
-                .is_some_and(|r| r.starts_with('/'))
-            || (spec.ends_with(".json")
-                && std::fs::canonicalize(spec).is_ok_and(|p| p == self.job_file))
-    }
-}
-
 pub fn cmd_log(a: LogArgs) -> Result<ExitCode> {
     let paths = Paths::from_env().context("HOME is not set")?;
-    let mut runs = all_runs(&paths)?;
+    let mut runs = past_runs(&paths)?;
     if let Some(spec) = &a.job {
         runs.retain(|r| r.matches(spec));
     }
@@ -88,45 +64,10 @@ pub fn cmd_log(a: LogArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Oldest first.
-fn all_runs(paths: &Paths) -> Result<Vec<Run>> {
-    let file = paths.history_file();
-    let records =
-        history::all_runs(&file).with_context(|| format!("reading {}", file.display()))?;
-    let mut runs: Vec<Run> = records
-        .into_iter()
-        .map(|r| Run {
-            started: r.started,
-            job_file: r.job_file.clone(),
-            job_id: r.job_id.clone(),
-            job_name: r.job_name.clone(),
-            status: r.status.to_string(),
-            log: r.log.clone().filter(|l| l.exists()),
-            record: Some(r),
-        })
-        .collect();
+fn past_runs(paths: &Paths) -> Result<Vec<Run>> {
     let dir = paths.logs_dir(&load_settings(&paths.settings_file())?);
-    let known: std::collections::HashSet<PathBuf> = runs
-        .iter()
-        .filter_map(|r| Some(r.log.as_ref()?.with_extension("")))
-        .collect();
-    // Runs that crashed or did not start after the commands of the job.
-    let logs = log::list(&dir).with_context(|| format!("reading {}", dir.display()))?;
-    runs.extend(
-        logs.into_iter()
-            .filter(|l| !known.contains(&l.file.with_extension("")))
-            .map(|l| Run {
-                started: l.started,
-                job_file: l.job_file,
-                job_id: l.job_id,
-                job_name: l.job_name,
-                status: l.status,
-                record: None,
-                log: Some(l.file),
-            }),
-    );
-    runs.sort_by_key(|r| r.started);
-    Ok(runs)
+    runs::all(&paths.history_file(), &dir)
+        .with_context(|| format!("reading {} and {}", show(&paths.history_file()), show(&dir)))
 }
 
 fn when(t: jiff::Timestamp) -> String {

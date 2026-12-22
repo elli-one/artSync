@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 artsync-config.workspace = true
+artsync-core.workspace = true
+jiff = "1.1.1"
 roxmltree.workspace = true
 thiserror.workspace = true
 

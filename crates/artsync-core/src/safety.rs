@@ -16,53 +16,83 @@ pub struct Allow {
     pub unmounted_source: bool,
 }
 
+/// What has to happen before a plan with a certain warning may be executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    Nothing,
+    /// Cannot be confirmed.
+    Never,
+    CreateTarget,
+    /// Confirm this number of deletions.
+    Deletions(u64),
+    ChangedDevice,
+    UnmountedSource,
+}
+
+impl Need {
+    fn is_met(self, allow: &Allow) -> bool {
+        match self {
+            Self::Nothing => true,
+            Self::Never => false,
+            Self::CreateTarget => allow.create_target,
+            Self::Deletions(n) => allow.deletions.is_some_and(|a| a >= n),
+            Self::ChangedDevice => allow.changed_device,
+            Self::UnmountedSource => allow.unmounted_source,
+        }
+    }
+}
+
+pub fn need(w: &SafetyWarning, plan: &Plan) -> Need {
+    match w {
+        SafetyWarning::SourceEmpty
+        | SafetyWarning::NestedNotMounted { .. }
+        | SafetyWarning::WrongDevice { .. }
+        | SafetyWarning::NotEnoughSpace { .. }
+        | SafetyWarning::NotMounted {
+            side: Side::Target, ..
+        } => Need::Never,
+        SafetyWarning::NotMounted {
+            side: Side::Source, ..
+        } => Need::UnmountedSource,
+        SafetyWarning::DeviceChanged { .. } => Need::ChangedDevice,
+        SafetyWarning::TargetMissing => Need::CreateTarget,
+        SafetyWarning::ManyDeletions { deletions, .. } if !plan.deletions_postponed() => {
+            Need::Deletions(*deletions)
+        }
+        SafetyWarning::ManyDeletions { .. }
+        | SafetyWarning::DeletionsPostponed { .. }
+        | SafetyWarning::HardLinksNotSupported { .. }
+        | SafetyWarning::HooksNotExecuted { .. }
+        | SafetyWarning::PermissionsNotSupported { .. }
+        | SafetyWarning::XattrsNotSupported { .. } => Need::Nothing,
+    }
+}
+
+/// `delete_first` is set, but would delete what cannot be copied again.
+pub const CANNOT_DELETE_FIRST: &str =
+    "surplus files cannot be deleted first, because not everything in the source can be copied";
+
 /// Why the plan must not be executed; empty if it may.
 pub fn blockers(plan: &Plan, allow: &Allow) -> Vec<String> {
     plan.warnings
         .iter()
         .filter_map(|w| {
-            let hint = match w {
-                SafetyWarning::SourceEmpty
-                | SafetyWarning::NestedNotMounted { .. }
-                | SafetyWarning::WrongDevice { .. }
-                | SafetyWarning::NotEnoughSpace { .. }
-                | SafetyWarning::NotMounted {
-                    side: Side::Target, ..
-                } => "",
-                SafetyWarning::NotMounted {
-                    side: Side::Source, ..
-                } if !allow.unmounted_source => {
+            let need = need(w, plan);
+            let hint = match need {
+                _ if need.is_met(allow) => return None,
+                Need::UnmountedSource => {
                     " (--allow-unmounted-source if the source is really there)"
                 }
-                SafetyWarning::DeviceChanged { .. } if !allow.changed_device => {
-                    " (--allow-changed-device if this is intended)"
-                }
-                SafetyWarning::TargetMissing if !allow.create_target => {
-                    " (--create-target creates it)"
-                }
-                SafetyWarning::ManyDeletions { deletions, .. }
-                    if !plan.deletions_postponed()
-                        && allow.deletions.is_none_or(|a| a < *deletions) =>
-                {
-                    " (needs --allow-deletions with this number)"
-                }
-                SafetyWarning::NotMounted { .. }
-                | SafetyWarning::DeviceChanged { .. }
-                | SafetyWarning::TargetMissing
-                | SafetyWarning::ManyDeletions { .. }
-                | SafetyWarning::DeletionsPostponed { .. }
-                | SafetyWarning::HardLinksNotSupported { .. }
-                | SafetyWarning::HooksNotExecuted { .. }
-                | SafetyWarning::PermissionsNotSupported { .. }
-                | SafetyWarning::XattrsNotSupported { .. } => return None,
+                Need::ChangedDevice => " (--allow-changed-device if this is intended)",
+                Need::CreateTarget => " (--create-target creates it)",
+                Need::Deletions(_) => " (needs --allow-deletions with this number)",
+                Need::Nothing | Need::Never => "",
             };
             Some(format!("{w}{hint}"))
         })
         .chain(
-            (plan.delete_first && plan.deletions_postponed()).then(|| {
-                "surplus files cannot be deleted first, because not everything in the source can be copied"
-                    .to_owned()
-            }),
+            (plan.delete_first && plan.deletions_postponed())
+                .then(|| CANNOT_DELETE_FIRST.to_owned()),
         )
         .collect()
 }
