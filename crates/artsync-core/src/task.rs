@@ -338,6 +338,13 @@ impl Task {
         }
     }
 
+    /// Everything is done, but the device is still writing. This cannot be interrupted.
+    pub fn is_syncing(&self) -> bool {
+        let s = self.state();
+        s.phase == Phase::Running
+            && (s.run.as_ref()).is_some_and(|r| r.syncing.load(Ordering::Relaxed))
+    }
+
     pub fn progress(&self) -> Option<Progress> {
         let mut s = self.state();
         let (plan, run) = (s.plan.clone()?, s.run.clone()?);
@@ -776,6 +783,8 @@ struct RunSnapshot {
     target_busy: bool,
     #[serde(default)]
     verifying: bool,
+    #[serde(default)]
+    syncing: bool,
     items_done: u64,
     bytes_done: u64,
     current: String,
@@ -806,6 +815,7 @@ impl Task {
                 pause: c.pause.load(Ordering::Relaxed),
                 target_busy: c.target_busy.load(Ordering::Relaxed),
                 verifying: c.verifying.load(Ordering::Relaxed),
+                syncing: c.syncing.load(Ordering::Relaxed),
                 items_done: c.items_done.load(Ordering::Relaxed),
                 bytes_done: c.bytes_done.load(Ordering::Relaxed),
                 current: c
@@ -875,6 +885,7 @@ impl Task {
                 c.pause.store(r.pause, Ordering::Relaxed);
                 c.target_busy.store(r.target_busy, Ordering::Relaxed);
                 c.verifying.store(r.verifying, Ordering::Relaxed);
+                c.syncing.store(r.syncing, Ordering::Relaxed);
                 c.items_done.store(r.items_done, Ordering::Relaxed);
                 c.bytes_done.store(r.bytes_done, Ordering::Relaxed);
                 if let Ok(mut current) = c.current.lock() {

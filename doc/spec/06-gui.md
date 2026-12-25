@@ -110,7 +110,9 @@ jederzeit über *Import…* erreichbar.
 - **Editor:** Wurde die Datei inzwischen von außen geändert, wird gefragt. Die Filter-Vorschau
   läuft auf Knopfdruck, weil sie die Quelle scannt.
 - **Duplicate** legt die Kopie deaktiviert an.
-- **Beenden:** Laufende Jobs werden nach Rückfrage sauber gestoppt; auch bei Abmeldung.
+- **Beenden:** Laufende Jobs werden nach Rückfrage sauber gestoppt; auch bei Abmeldung. Wartet ein
+  Lauf nur noch darauf, dass das Gerät alles geschrieben hat, schließt das Fenster sofort; der
+  Prozess endet erst danach und trägt das Ergebnis in die Historie ein.
 - **Exclude permanently…** (Kontextmenü, auch Mehrfachauswahl): legt Ausschlussregeln in der
   Syntax des Jobs an, für genau den Eintrag, den Namen, die Endung oder einen ganzen Ordner
   darüber; der Text ist vor dem

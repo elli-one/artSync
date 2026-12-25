@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use artsync_config::{JobEntry, Look, Paths, Theme, UiState, load_ui_state, save_ui_state};
@@ -82,6 +82,8 @@ pub struct App {
     pub quit: Arc<AtomicBool>,
     ask_quit: bool,
     pub quitting: bool,
+    /// What the program waits for after the window was closed.
+    pub finishing: Arc<Mutex<Vec<Arc<Task>>>>,
 }
 
 impl App {
@@ -120,6 +122,7 @@ impl App {
             quit,
             ask_quit: false,
             quitting: false,
+            finishing: Arc::default(),
         }
     }
 
@@ -438,7 +441,7 @@ impl App {
             }
         }
         if self.ask_quit {
-            let n = self.active_tasks().filter(|t| ends_with_window(t)).count();
+            let n = self.active_tasks().filter(|t| blocks_closing(t)).count();
             let unsaved = self.has_unsaved();
             let (mut stop, mut back) = (false, false);
             let r = egui::Modal::new(egui::Id::unique("quit")).show(ctx, |ui| {
@@ -475,7 +478,7 @@ impl App {
             self.quitting = true;
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            if self.active_tasks().any(|t| ends_with_window(t)) || self.has_unsaved() {
+            if self.active_tasks().any(|t| blocks_closing(t)) || self.has_unsaved() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.ask_quit = true;
             } else {
@@ -486,18 +489,24 @@ impl App {
             return;
         }
         for t in self.active_tasks().filter(|t| !t.is_stopping()) {
-            if t.dry_run || ends_with_window(t) {
+            // A run that only waits for the device ends as usual.
+            if t.dry_run || blocks_closing(t) {
                 t.stop();
             }
         }
         // A comparison changes nothing, there is no need to wait for it.
-        if self.active_tasks().any(|t| ends_with_window(t)) {
+        if self.active_tasks().any(|t| blocks_closing(t)) {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
             ctx.request_repaint_after(Duration::from_millis(100));
         } else {
             self.save_state();
+            let rest = self.active_tasks().filter(|t| ends_with_window(t));
+            *self
+                .finishing
+                .lock()
+                .expect("no panic while holding the lock") = rest.cloned().collect();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -617,6 +626,11 @@ fn is_released(t: &Task) -> bool {
 /// Runs of the service go on without the window, unless they wait for an answer.
 fn ends_with_window(t: &Task) -> bool {
     !t.dry_run && (!t.is_mirror() || t.phase() == Phase::Asking)
+}
+
+/// Waiting for the device can take long and cannot be interrupted. It does not need a window.
+fn blocks_closing(t: &Task) -> bool {
+    ends_with_window(t) && !t.is_syncing()
 }
 
 impl eframe::App for App {

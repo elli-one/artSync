@@ -604,6 +604,9 @@ fn progress_line(plan: &Plan, control: &RunControl, elapsed: Duration) -> String
     let bytes = control.bytes_done.load(Ordering::Relaxed);
     let items = control.items_done.load(Ordering::Relaxed);
     let count = plan.items.len() as u64 - s.skip.count - s.conflict.count;
+    if control.syncing.load(Ordering::Relaxed) {
+        return "  waiting until everything is written to the device …".into();
+    }
     if control.cancel.load(Ordering::Relaxed) {
         return "  stopping …".into();
     }

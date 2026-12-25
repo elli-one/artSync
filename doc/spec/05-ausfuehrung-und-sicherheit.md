@@ -282,7 +282,7 @@ Konfiguration (Job, `behaviour.slow_target`):
 
 | Wert | Verhalten |
 |---|---|
-| `off` | normales Schreiben (Page-Cache, `fsync` gemäß `behaviour.fsync`) |
+| `off` | normales Schreiben (Page-Cache, `fsync` gemäß `behaviour.fsync`); nach je 256 MiB ein `syncfs`, damit am Ende nicht minutenlang geschrieben wird (nicht bei `fsync = off`) |
 | `bounded` | Dirty-Daten begrenzen (1), sequenziell (3) |
 | `smr` | wie `bounded`, zusätzlich Einbruch-Erkennung mit Pausen (2) und Reihenfolge (4) |
 | `auto` | Erkennung aus Gerät und Verhalten (siehe unten) |

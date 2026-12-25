@@ -1,3 +1,11 @@
+artsync (0.1.0-3) unstable; urgency=low
+
+  * At most about 256 MiB per copy wait to be written, so that a run does not
+    stay at 100 % for minutes while a slow disk is still writing.
+  * The window closes at once while the disk is still writing.
+
+ -- elli-one <elli-one@users.noreply.github.com>  Fri, 25 Dec 2026 13:00:00 +0000
+
 artsync (0.1.0-2) unstable; urgency=low
 
   * Run starts a job at once; questions only if a safety rule is violated.

@@ -15,8 +15,9 @@ mod settings_view;
 mod tests;
 mod widgets;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use artsync_config::{Paths, load_ui_state};
 use clap::Parser;
@@ -51,15 +52,27 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Glow,
         ..eframe::NativeOptions::default()
     };
-    eframe::run_native(
+    let finishing = Arc::new(OnceLock::new());
+    let f = Arc::clone(&finishing);
+    let result = eframe::run_native(
         "artsync",
         options,
         Box::new(move |cc| {
             let quit = Arc::new(AtomicBool::new(false));
             watch_signals(&quit, &cc.egui_ctx)?;
-            Ok(Box::new(App::new(paths, &cc.egui_ctx, quit)))
+            let app = App::new(paths, &cc.egui_ctx, quit);
+            let _ = f.set(Arc::clone(&app.finishing));
+            Ok(Box::new(app))
         }),
-    )
+    );
+    // The window is closed, but the device is still writing: the result belongs in the history.
+    let rest = (finishing.get())
+        .and_then(|f| f.lock().ok().map(|f| f.clone()))
+        .unwrap_or_default();
+    while rest.iter().any(|t| t.is_active()) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    result
 }
 
 /// Runs in progress are ended properly when the session ends.

@@ -446,7 +446,9 @@ impl PlanView {
                     .is_some_and(|r| r.verifying.load(Ordering::Relaxed))
                 {
                     text += "  ·  comparing the copy with the source";
-                } else if p.items >= p.items_total {
+                } else if p.items >= p.items_total
+                    || (s.run.as_ref()).is_some_and(|r| r.syncing.load(Ordering::Relaxed))
+                {
                     text += "  ·  waiting until everything is written to the device";
                 } else {
                     text += &format!("  ·  {}/s", human_bytes(p.rate as u64));

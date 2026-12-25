@@ -52,6 +52,8 @@ pub struct RunControl {
     pub target_busy: AtomicBool,
     /// A copy is being compared with the source (`behaviour.verify`).
     pub verifying: AtomicBool,
+    /// All entries are done; the run waits until the device has written everything.
+    pub syncing: AtomicBool,
     pub items_done: AtomicU64,
     pub bytes_done: AtomicU64,
     /// The entry that was started last.
@@ -298,6 +300,7 @@ pub fn execute(
         links_refused: AtomicBool::new(false),
         source_checked: AtomicBool::new(false),
         stop: AtomicBool::new(false),
+        unwritten: AtomicU64::new(0),
         pause: Mutex::default(),
         slow: Mutex::new(Slow {
             mode: plan.write_mode.mode,
@@ -464,6 +467,8 @@ struct Run<'a> {
     links_refused: AtomicBool,
     source_checked: AtomicBool,
     stop: AtomicBool,
+    /// Bytes copied since the device was last waited for.
+    unwritten: AtomicU64,
     pause: Mutex<Pause>,
     slow: Mutex<Slow>,
     state: Mutex<State>,
@@ -473,6 +478,9 @@ struct Run<'a> {
 const CHUNK: usize = 16 << 20;
 /// For filesystems that cannot copy within the kernel.
 const BUFFER: usize = 1 << 20;
+/// Without `behaviour.slow_target`: what may wait to be written. The system would allow many
+/// GiB, which are "copied" quickly, and then the end of the run takes minutes.
+const MAX_UNWRITTEN: u64 = 256 << 20;
 
 impl Run<'_> {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -601,6 +609,33 @@ impl Run<'_> {
             rustix::fs::syncfs(&self.root).during("writing to the device")?;
         }
         Ok(())
+    }
+
+    /// Waits for the device from time to time, so that the progress is that of the device.
+    fn limit_unwritten(&self, bytes: u64) {
+        if self.job.behaviour.fsync == FsyncMode::Off {
+            return;
+        }
+        let before = self.unwritten.fetch_add(bytes, Ordering::Relaxed);
+        if before + bytes >= MAX_UNWRITTEN {
+            self.unwritten.store(0, Ordering::Relaxed);
+            // The system reports an error only once, and it may concern any file.
+            let r = rustix::fs::syncfs(&self.root).map_err(io::Error::from);
+            if r.is_err() {
+                // Nothing surplus is deleted then.
+                self.copy_failures.fetch_add(1, Ordering::Relaxed);
+            }
+            self.written(r);
+        }
+    }
+
+    fn written(&self, r: io::Result<()>) {
+        if let Err(e) = r {
+            self.failed(
+                Path::new(""),
+                format!("writing to the device: {e}; files copied in this run may be incomplete"),
+            );
+        }
     }
 
     fn stopped(&self) -> bool {
@@ -1412,15 +1447,12 @@ impl Run<'_> {
         if self.job.behaviour.fsync == FsyncMode::Off {
             return;
         }
+        self.control.syncing.store(true, Ordering::Relaxed);
         let r = rustix::fs::syncfs(&self.root)
             .map_err(io::Error::from)
             .and_then(|()| self.versions.sync());
-        if let Err(e) = r {
-            self.failed(
-                Path::new(""),
-                format!("writing to the device: {e}; files copied in this run may be incomplete"),
-            );
-        }
+        self.control.syncing.store(false, Ordering::Relaxed);
+        self.written(r);
     }
 }
 
@@ -1541,6 +1573,8 @@ impl Copier<'_> {
                     self.run.flush_block(self.dst, self.unsynced)?;
                     self.unsynced = 0;
                 }
+            } else {
+                self.run.limit_unwritten(n as u64);
             }
         }
         Ok(pos)

@@ -636,6 +636,34 @@ fn quitting_during_a_run() {
     }
 }
 
+/// The window must not stay until a slow disk has written everything.
+#[test]
+fn closing_while_the_device_is_writing() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |j| j.behaviour.parallel_copies = 1);
+        for i in 0..24 {
+            fs::write(d.join(format!("data/a/large-{i}")), vec![1; 32 << 20]).unwrap();
+        }
+    });
+    w.request(series(vec![w.job("a")], false));
+    w.until_phase(Phase::Running);
+    let task = Arc::clone(&w.app().tasks[0]);
+    // Keeps the run where it is, as a device would.
+    task.pause(true);
+    let set = |on| {
+        let run = task.state().run.clone().unwrap();
+        run.syncing.store(on, std::sync::atomic::Ordering::Relaxed);
+    };
+    set(true);
+    w.close();
+    assert!(w.app().quitting && !w.sees("Quit artsync?"));
+    assert!(task.is_active() && !task.is_stopping());
+    assert_eq!(w.app().finishing.lock().unwrap().len(), 1);
+    set(false);
+    task.stop();
+    w.until("the run has ended", |a| !a.tasks[0].is_active());
+}
+
 #[test]
 fn quitting_with_unsaved_changes() {
     let mut w = Window::new(|d| example(d, "a", |_| {}));

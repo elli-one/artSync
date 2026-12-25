@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use artsync_config::{
     JobEntry, OnConnect, Paths, UiState, change_group, create_job, is_valid_name, job_file,
@@ -683,9 +684,13 @@ fn task_state(ui: &mut Ui, t: &Task) {
             cell(ui, colored(ui, Tone::Warn, text));
         }
         (Phase::Running, Some(p)) => {
-            let bar = egui::ProgressBar::new(p.fraction())
-                .text(format!("{}/s", human_bytes(p.rate as u64)));
-            ui.add(bar);
+            let is_syncing = (s.run.as_ref()).is_some_and(|r| r.syncing.load(Ordering::Relaxed));
+            let text = if is_syncing {
+                "writing to the device".to_owned()
+            } else {
+                format!("{}/s", human_bytes(p.rate as u64))
+            };
+            ui.add(egui::ProgressBar::new(p.fraction()).text(text));
         }
         (Phase::Running, None) => {}
         (Phase::Done, _) => match &s.done {

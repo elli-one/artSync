@@ -290,7 +290,9 @@ other files in the target that are linked to it.
 ## Slow targets
 
 USB hard disks, above all those with shingled recording (SMR), cannot keep up with the cache of
-the system. `behaviour.slow_target` limits how much is waiting to be written:
+the system. By default, artsync waits for the disk after every 256 MiB, so that the progress is
+real and the end of a run does not take minutes. `behaviour.slow_target` limits more strictly how
+much is waiting to be written:
 
 | Value | Behaviour |
 |---|---|
