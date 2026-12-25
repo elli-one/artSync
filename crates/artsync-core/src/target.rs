@@ -157,6 +157,12 @@ impl TargetInfo {
     }
 }
 
+/// Bytes that are available to the current user in the target now.
+pub fn available_space(target: &Path) -> io::Result<u64> {
+    let st = rustix::fs::statvfs(&closest_existing(target)?)?;
+    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
 /// The path itself or its closest existing parent, without symlinks.
 pub(crate) fn closest_existing(path: &Path) -> io::Result<PathBuf> {
     let mut last = io::Error::from(io::ErrorKind::NotFound);

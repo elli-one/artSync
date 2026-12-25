@@ -186,7 +186,9 @@ fn comparing_leaving_out_and_running() {
     assert!(w.sees("Delete 1"));
     assert!(w.sees("Skipped 2"));
     w.shot("left-out");
-    w.click("▶ Run…");
+    // What the user has seen is not asked about again, unless they want that.
+    w.h.state_mut().ui_state.confirm_run = true;
+    w.click("Run");
     assert!(w.sees("overwrites 1 and deletes 1 entries"));
     assert!(w.sees("2 entries are left out"));
     w.shot("confirm");
@@ -247,9 +249,9 @@ fn an_outdated_plan_is_not_executed() {
 fn many_deletions_have_to_be_typed() {
     let mut w = Window::new(|d| example(d, "a", |j| j.safety.max_delete_percent = 10));
     w.click("a");
-    w.click("▶ Run");
+    w.click("Run");
     w.until_phase(Phase::Asking);
-    w.click("▶ Run…");
+    w.click("Run");
     w.shot("deletions");
     w.click("▶ Start");
     assert_eq!(w.app().tasks[0].phase(), Phase::Asking);
@@ -257,7 +259,7 @@ fn many_deletions_have_to_be_typed() {
     w.click("▶ Start");
     assert_eq!(w.app().tasks[0].phase(), Phase::Asking);
     w.click("Back");
-    w.click("▶ Run…");
+    w.click("Run");
     w.type_into("Type 3 to confirm the deletions:", "3");
     w.click("▶ Start");
     w.until_phase(Phase::Done);
@@ -273,8 +275,9 @@ fn commands_are_shown_before_they_are_executed() {
             j.hooks.post_success = vec![format!("echo good >> {}", mark.display())];
         });
     });
+    w.h.state_mut().ui_state.confirm_run = true;
     w.click("a");
-    w.click("▶ Run");
+    w.click("Run");
     w.until_phase(Phase::Asking);
     assert!(w.sees("before the scan:"));
     assert!(!w.path("mark").exists());
@@ -285,7 +288,7 @@ fn commands_are_shown_before_they_are_executed() {
         s.phase == Phase::Asking && s.plan.is_some()
     });
     assert_eq!(fs::read_to_string(w.path("mark")).unwrap(), "pre\n");
-    w.click("▶ Run…");
+    w.click("Run");
     w.click("▶ Start");
     w.until_phase(Phase::Done);
     assert_eq!(fs::read_to_string(w.path("mark")).unwrap(), "pre\ngood\n");
@@ -300,7 +303,11 @@ fn running_all_jobs_without_asking() {
         example(d, "G/d", |j| j.enabled = false);
         example(d, "G/e", |_| {});
     });
-    w.click("Run all…");
+    let select_all = egui::Modifiers::COMMAND;
+    w.h.key_press_modifiers(select_all, egui::Key::A);
+    w.h.run_steps(3);
+    // There are commands that nobody has approved.
+    w.click("Run selected (5)");
     assert!(w.sees("4 jobs. 1 are disabled"));
     w.click("Run without asking");
     w.shot("series");
@@ -315,7 +322,7 @@ fn running_all_jobs_without_asking() {
         [true, false, false, false, true]
     );
     assert!(w.sees("not started"));
-    w.click_containing("⏷ G");
+    w.click("G");
     assert!(!w.sees("G-a"));
 }
 
@@ -518,14 +525,15 @@ fn pausing_and_stopping() {
         let mut w = Window::new(|d| {
             example(d, "a", |j| j.behaviour.parallel_copies = 1);
             let content = vec![1; 32 << 20];
-            for i in 0..12 {
+            // Enough that the copying is not over before the click.
+            for i in 0..24 {
                 fs::write(d.join(format!("data/a/large-{i}")), &content).unwrap();
             }
         });
         w.request(series(vec![w.job("a")], false));
         w.request(Request::Show(w.job("a")));
         w.until_phase(Phase::Running);
-        w.click("⏸ Pause");
+        w.click("Pause");
         let bytes = |w: &Window| w.app().tasks[0].progress().unwrap().bytes;
         // The thread that copies notices it between two blocks.
         std::thread::sleep(Duration::from_millis(300));
@@ -534,7 +542,7 @@ fn pausing_and_stopping() {
         w.shot("paused");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(bytes(&w), before);
-        w.click(if stop { "⏹ Stop" } else { "▶ Continue" });
+        w.click(if stop { "Stop" } else { "Continue" });
         w.until_phase(Phase::Done);
         assert!(w.sees(if stop { "aborted" } else { "✔ success" }));
         assert_eq!(w.path("backup/a/old.txt").exists(), stop);
@@ -758,7 +766,7 @@ fn comparing_contents_and_verifying() {
     w.click_containing("about this plan");
     assert!(w.sees("one side may be damaged"));
     w.shot("contents");
-    w.click("▶ Run…");
+    w.click("Run");
     assert!(
         w.h.query_all_by_label_contains("one side may be damaged")
             .count()
@@ -784,8 +792,9 @@ fn a_new_rule_applies_to_the_plan_that_is_waiting() {
             j.filter.delete_excluded_in_target = true;
         });
     });
+    w.h.state_mut().ui_state.confirm_run = true;
     w.click("a");
-    w.click("▶ Run");
+    w.click("Run");
     w.until_phase(Phase::Asking);
     w.h.get_by_label("trash/older.txt").click_secondary();
     w.h.run_steps(3);
@@ -798,7 +807,7 @@ fn a_new_rule_applies_to_the_plan_that_is_waiting() {
         ["*/older.txt"]
     );
     assert!(w.sees("is left out of this run"));
-    w.click("▶ Run…");
+    w.click("Run");
     w.click("▶ Start");
     w.until_phase(Phase::Done);
     assert!(w.path("backup/a/trash/older.txt").exists());
@@ -826,14 +835,27 @@ fn the_service_runs_the_jobs() {
     w.until_phase(Phase::Done);
     assert!(w.app().tasks[0].is_mirror());
     assert!(w.sees("letter.txt"));
-    w.click("▶ Run…");
-    w.click("▶ Start");
+    w.click("Run");
     w.until("the run has ended", |a| {
         !a.tasks[0].dry_run && !a.tasks[0].is_active()
     });
     assert!(w.path("backup/a/letter.txt").exists());
     assert!(!w.path("backup/a/old.txt").exists());
     w.shot("service-run");
+
+    // Closing the tab releases the plan there, too.
+    w.request(Request::Compare {
+        file: w.job("a"),
+        delete_first: false,
+    });
+    w.until("it is compared", |a| {
+        a.tasks[0].dry_run && !a.tasks[0].is_active()
+    });
+    assert!(service.engine.tasks()[0].state().plan.is_some());
+    w.request(Request::CloseTab);
+    w.until("the plan is released", |_| {
+        service.engine.tasks()[0].state().plan.is_none()
+    });
 
     // Goes on without the window.
     w.request(series(vec![w.job("b")], true));
@@ -887,7 +909,7 @@ fn schedules() {
     assert_eq!(job.automation.approved_commands, None);
     w.request(Request::CloseTab);
 
-    w.h.get_by_label_contains("⏷ G").click_secondary();
+    w.h.get_by_label("G").click_secondary();
     w.h.run_steps(3);
     w.click("Schedule…");
     w.h.get_by_label("Schedule").click();
@@ -901,4 +923,167 @@ fn schedules() {
     assert_eq!(g.schedule.as_ref().unwrap().to_string(), "every 6 hours");
     w.until("both are shown", |a| a.data.next_runs.len() == 2);
     w.shot("jobs-schedule");
+}
+
+#[test]
+fn a_job_runs_at_once() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |_| {});
+        example(d, "b", |j| j.safety.max_delete_percent = 10);
+        example(d, "c", |_| {});
+    });
+    w.h.get_by_label("a").click_secondary();
+    w.h.run_steps(3);
+    w.shot("menu");
+    let runs = w.h.query_all_by_label("Run");
+    // The toolbar has one, too.
+    runs.last().unwrap().click();
+    w.h.run_steps(3);
+    w.until_phase(Phase::Done);
+    assert!(w.path("backup/a/letter.txt").exists());
+    assert!(w.sees("✔ success"));
+
+    // Several: one that violates a rule does not stop the others, and can still be started.
+    w.click("Jobs");
+    w.h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    w.h.run_steps(3);
+    w.click("Run selected (3)");
+    w.until("all have ended", |a| {
+        a.tasks.len() == 3 && a.tasks.iter().all(|t| !t.is_active())
+    });
+    assert!(w.path("backup/c/letter.txt").exists());
+    assert!(!w.path("backup/b/letter.txt").exists());
+    w.request(Request::Show(w.job("b")));
+    assert!(w.sees("Not started"));
+    w.click("Run");
+    w.type_into("Type 3 to confirm the deletions:", "3");
+    w.click("▶ Start");
+    w.until("b is copied", |a| a.tasks.iter().all(|t| !t.is_active()));
+    assert!(w.path("backup/b/letter.txt").exists());
+    assert!(!w.path("backup/b/old.txt").exists());
+}
+
+#[test]
+fn deleting_first_makes_space() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |_| {});
+        for p in ["data/a/new.bin", "backup/a/surplus.bin"] {
+            let f = fs::File::create(d.join(p)).unwrap();
+            f.set_len(7 << 40).unwrap();
+        }
+    });
+    w.click("a");
+    w.click("Run");
+    w.until_phase(Phase::Asking);
+    assert!(w.sees("too little") && w.sees("if surplus files are deleted first"));
+    w.shot("delete-first");
+    w.click("Delete surplus files first");
+    assert!(w.sees("✔ enough") && !w.sees("too little"));
+    w.click("Delete surplus files first");
+    assert!(w.sees("too little"));
+    // Without copying anything.
+    w.click("Only delete");
+    assert!(w.sees("✔ enough") && w.sees("Delete 4") && w.sees("New 0"));
+    w.click("Include everything");
+    assert!(w.sees("too little") && w.sees("New 5"));
+    w.click("Only delete");
+    w.click("Run");
+    w.until_phase(Phase::Done);
+    assert!(!w.path("backup/a/surplus.bin").exists());
+    assert!(!w.path("backup/a/new.bin").exists());
+    assert!(!w.path("backup/a/letter.txt").exists());
+
+    // The choice is what is executed.
+    fs::remove_file(w.path("data/a/new.bin")).unwrap();
+    fs::write(w.path("backup/a/surplus.txt"), "").unwrap();
+    w.click("Compare again");
+    w.until_phase(Phase::Done);
+    w.click("Delete surplus files first");
+    w.click("Run");
+    assert!(w.sees("BEFORE copying"));
+    w.click("▶ Start");
+    w.until("the run is finished", |a| {
+        !a.tasks[0].dry_run && !a.tasks[0].is_active()
+    });
+    assert!(a_plan(&w).delete_first);
+    assert!(w.path("backup/a/letter.txt").exists());
+    assert!(!w.path("backup/a/surplus.txt").exists());
+}
+
+fn a_plan(w: &Window) -> Arc<artsync_core::Plan> {
+    w.app().tasks[0].state().plan.clone().unwrap()
+}
+
+#[test]
+fn closing_a_tab_ends_the_job() {
+    let mut w = Window::new(|d| {
+        example(d, "a", |_| {});
+        example(d, "b", |j| j.safety.max_delete_percent = 10);
+    });
+    let close = |w: &mut Window| {
+        let task = Arc::clone(w.app().tasks.last().unwrap());
+        w.request(Request::CloseTab);
+        w.until("it has ended", |a| a.tasks.iter().all(|t| !t.is_active()));
+        // Its memory is released.
+        assert!(w.app().tabs.is_empty() && task.state().plan.is_none());
+    };
+    w.click("a");
+    w.click("Compare");
+    w.until_phase(Phase::Done);
+    close(&mut w);
+    assert!(!w.sees("compared"));
+    w.click("b");
+    w.click("Run");
+    w.until_phase(Phase::Asking);
+    close(&mut w);
+    assert!(!w.path("backup/b/letter.txt").exists());
+    // Compares again.
+    w.request(Request::Show(w.job("a")));
+    w.until_phase(Phase::Done);
+    assert!(w.sees("letter.txt"));
+}
+
+#[test]
+fn settings() {
+    let mut w = Window::new(|d| example(d, "a", |_| {}));
+    w.click("Settings");
+    w.shot("settings");
+    w.click("Keep their logs, too");
+    w.click("Show the plan and ask before every run");
+    w.click("dark");
+    w.click("125 %");
+    w.until("they are saved", |a| {
+        artsync_config::load_settings(&a.paths.settings_file())
+            .is_ok_and(|s| s.logs.keep_successful)
+    });
+    let look = w.app().ui_state.look.clone();
+    assert_eq!((look.zoom, look.theme), (1.25, artsync_config::Theme::Dark));
+    w.h.state_mut().ui_state.look.table_font = 20.0;
+    w.h.state_mut().save_state();
+    let state = artsync_config::load_ui_state(&w.app().paths.ui_state_file());
+    assert_eq!(state.look.table_font, 20.0);
+    assert!(state.confirm_run);
+    // A folder that cannot be used is not saved.
+    w.type_into("Folder", "logs");
+    w.click("Appearance");
+    w.h.key_press(egui::Key::Escape);
+    w.until("it is refused", |_| true);
+    let saved = artsync_config::load_settings(&w.app().paths.settings_file()).unwrap();
+    assert_eq!(saved.logs.dir, None);
+    w.click("Jobs");
+    w.shot("jobs-dark");
+    w.click("a");
+    w.click("Run");
+    w.until_phase(Phase::Asking);
+    w.shot("plan-dark");
+}
+
+#[test]
+fn every_symbol_is_in_the_fonts() {
+    let w = Window::new(|_| {});
+    let font = egui::FontId::proportional(14.0);
+    for i in crate::widgets::icon::ALL {
+        let has = w.h.ctx.fonts_mut(|f| f.has_glyphs(&font, i.0));
+        assert!(has, "{i:?}");
+    }
 }

@@ -89,7 +89,9 @@ devices. Limits of the sandbox:
 command line.
 
 - **Jobs**: all jobs in their groups, with the last run and whether the target is connected.
-  A double click compares; nothing is changed before a plan was shown and confirmed.
+  A double click compares; nothing is changed.
+  **Run** starts at once; you are only asked if a safety rule is violated or commands are
+  not approved. *Settings* can turn on a confirmation before every run.
 - **Compare**: every planned action, filtered, searched, as a list or a tree. The context menu
   leaves entries or whole folders out of this run, together with everything that depends on
   them, or adds a permanent exclude rule (this entry, this name, this extension, a folder above

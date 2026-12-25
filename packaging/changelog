@@ -1,3 +1,13 @@
+artsync (0.1.0-2) unstable; urgency=low
+
+  * Run starts a job at once; questions only if a safety rule is violated.
+  * Plans can delete surplus files first or only delete, without comparing
+    again. The available space is followed while a plan is shown.
+  * Closing a tab ends the comparison and releases its memory.
+  * New toolbar, symbols in menus, frames around rows, settings page.
+
+ -- elli-one <elli-one@users.noreply.github.com>  Fri, 25 Dec 2026 12:00:00 +0000
+
 artsync (0.1.0-1) unstable; urgency=low
 
   * First package.

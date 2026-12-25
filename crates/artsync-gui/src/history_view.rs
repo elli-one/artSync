@@ -109,7 +109,8 @@ impl HistoryView {
                         }
                     });
             });
-        let height = ui.text_style_height(&egui::TextStyle::Body) + 5.0;
+        let look = state.look.clone();
+        let height = widgets::table_style(ui, &look);
         let mut widths = Vec::new();
         widgets::table(ui, state, "history", &WIDTHS)
             .header(height, |mut h| {
@@ -127,6 +128,7 @@ impl HistoryView {
                     row.set_selected(self.selected == Some(i));
                     run_row(&mut row, r);
                     let resp = row.response();
+                    widgets::row_frame(&resp, &look, self.selected == Some(i));
                     if resp.clicked() {
                         clicked = Some(i);
                     }

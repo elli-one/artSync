@@ -10,6 +10,7 @@ mod job_list;
 mod plan_view;
 mod rule_dialog;
 mod schedule_form;
+mod settings_view;
 #[cfg(test)]
 mod tests;
 mod widgets;
@@ -45,6 +46,9 @@ fn main() -> eframe::Result {
             .with_app_id("io.github.elli_one.artsync")
             .with_inner_size([w.max(400.0), h.max(300.0)])
             .with_min_inner_size([640.0, 400.0]),
+        // Also if another crate enables the other one, which needs far more memory of the
+        // graphics card.
+        renderer: eframe::Renderer::Glow,
         ..eframe::NativeOptions::default()
     };
     eframe::run_native(

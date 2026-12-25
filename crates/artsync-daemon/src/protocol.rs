@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Changes whenever one side would not understand the other one any more.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// The service answers [`Request::Sync`] at the latest after this time.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(5);

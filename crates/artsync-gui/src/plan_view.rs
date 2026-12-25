@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use artsync_config::{DeleteMode, UiState};
 use artsync_core::compare::SkipReason;
@@ -12,6 +13,7 @@ use artsync_core::format::human_bytes;
 use artsync_core::names::{show, visible};
 use artsync_core::plan::{Count, PlanSummary, SafetyWarning};
 use artsync_core::safety::{self, CANNOT_DELETE_FIRST, Need, blockers};
+use artsync_core::target::available_space;
 use artsync_core::{
     Action, Allow, DiffKind, DiffReasons, Kind, Plan, PlanItem, RunStatus, Timestamp,
 };
@@ -20,7 +22,9 @@ use eframe::egui::{self, RichText, Ui};
 use crate::app::Request;
 use crate::data::Data;
 use crate::rule_dialog::{Decision, RuleDialog, changed_hint, common_folders};
-use crate::widgets::{self, Tone, cell, colored, duration, keep_widths, status_icon, status_tone};
+use crate::widgets::{
+    self, Tone, button, cell, colored, duration, icon, keep_widths, status_icon, status_tone,
+};
 use artsync_core::task::{Answer, Choice, Done, Level, Phase, Question, Task};
 
 const COLUMNS: [&str; 7] = [
@@ -132,6 +136,9 @@ pub struct PlanView {
     left_out: Vec<bool>,
     /// The plan without what is left out: numbers, space and warnings.
     rest: Option<Arc<Plan>>,
+    /// Surplus entries are to be deleted before anything is copied.
+    delete_first: bool,
+    free: FreeSpace,
     search: String,
     rows: Vec<Row>,
     /// Closed folders of the tree.
@@ -144,6 +151,48 @@ pub struct PlanView {
     rule: Option<RuleDialog>,
     /// Rules were added since this comparison.
     filter_changed: bool,
+}
+
+/// Follows the available space in the target. In a thread, because a server may not answer.
+#[derive(Default)]
+struct FreeSpace {
+    /// `Some(None)` if there was no answer, e.g. because the target is gone.
+    result: Arc<Mutex<Option<Option<u64>>>>,
+    /// When it was last asked for, and whether that is done.
+    asked: Option<(Instant, bool)>,
+    /// The latest answer for the current plan.
+    now: Option<u64>,
+}
+
+impl FreeSpace {
+    const EVERY: Duration = Duration::from_secs(2);
+
+    /// Returns the available space if there is a new answer.
+    fn follow(&mut self, target: &Path, ctx: &egui::Context) -> Option<u64> {
+        let new = self.result.lock().ok().and_then(|mut r| r.take());
+        if new.is_some() {
+            self.asked = self.asked.map(|(t, _)| (t, true));
+        }
+        let new = new.flatten();
+        self.now = new.or(self.now);
+        if self
+            .asked
+            .is_none_or(|(t, done)| done && t.elapsed() >= Self::EVERY)
+        {
+            self.asked = Some((Instant::now(), false));
+            let (result, ctx) = (Arc::clone(&self.result), ctx.clone());
+            let target = target.to_owned();
+            std::thread::spawn(move || {
+                let bytes = available_space(&target).ok();
+                if let Ok(mut r) = result.lock() {
+                    *r = Some(bytes);
+                }
+                ctx.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(Self::EVERY);
+        new
+    }
 }
 
 /// The dialog before a plan is executed.
@@ -162,6 +211,8 @@ impl PlanView {
             chosen: Vec::new(),
             left_out: Vec::new(),
             rest: None,
+            delete_first: false,
+            free: FreeSpace::default(),
             search: String::new(),
             rows: Vec::new(),
             closed: HashSet::new(),
@@ -190,7 +241,7 @@ impl PlanView {
     ) {
         self.follow_plan();
         let task = Arc::clone(&self.task);
-        self.header(ui, data, requests);
+        self.header(ui, data, state.confirm_run, requests);
         ui.separator();
         self.progress(ui, &task);
         self.result(ui, &task);
@@ -199,6 +250,7 @@ impl PlanView {
         }
         messages(ui, &task);
         if self.is_open() {
+            self.follow_space(ui.ctx());
             self.space(ui);
         }
         if self.plan.is_some() {
@@ -225,6 +277,8 @@ impl PlanView {
         self.chosen = vec![false; p.items.len()];
         self.left_out = self.chosen.clone();
         self.rest = Some(Arc::clone(&p));
+        self.delete_first = p.delete_first;
+        self.free = FreeSpace::default();
         self.selected.clear();
         self.anchor = None;
         self.rows_for = None;
@@ -232,6 +286,16 @@ impl PlanView {
         self.rule = None;
         self.filter_changed = false;
         self.plan = Some(p);
+    }
+
+    /// Something else may delete or write files in the target.
+    fn follow_space(&mut self, ctx: &egui::Context) {
+        let Some(rest) = &mut self.rest else { return };
+        if let Some(bytes) = self.free.follow(&rest.target, ctx)
+            && bytes != rest.space.available
+        {
+            Arc::make_mut(rest).set_available(bytes);
+        }
     }
 
     /// May entries be left out, and the plan be executed?
@@ -244,12 +308,12 @@ impl PlanView {
         current
             && match s.phase {
                 Phase::Asking => matches!(s.question, Some(Question::Plan)),
-                Phase::Done => matches!(s.done, Some(Done::Compared)),
+                Phase::Done => matches!(s.done, Some(Done::Compared | Done::NotStarted(_))),
                 _ => false,
             }
     }
 
-    fn header(&mut self, ui: &mut Ui, data: &Data, requests: &mut Vec<Request>) {
+    fn header(&mut self, ui: &mut Ui, data: &Data, confirm: bool, requests: &mut Vec<Request>) {
         let task = Arc::clone(&self.task);
         let job = &task.job;
         let file = data
@@ -270,44 +334,33 @@ impl PlanView {
         ui.horizontal(|ui| {
             let idle = phase == Phase::Done;
             if let Some(file) = file.filter(|_| idle) {
-                if ui.button("Compare again").clicked() {
+                if button(ui, icon::COMPARE, "Compare again").clicked() {
                     requests.push(Request::Compare {
                         file: file.clone(),
                         delete_first: false,
                     });
                 }
-                if self.can_delete_first()
-                    && ui
-                        .button("Compare for deleting first")
-                        .on_hover_text(
-                            "Surplus files are deleted before copying. If copying fails \
-                             afterwards, they are gone nevertheless.",
-                        )
-                        .clicked()
-                {
-                    requests.push(Request::Compare {
-                        file: file.clone(),
-                        delete_first: true,
-                    });
-                }
-                if ui.button("Edit job").clicked() {
+                if button(ui, icon::EDIT, "Edit job").clicked() {
                     requests.push(Request::Edit(file.clone()));
                 }
             }
             if self.is_open() {
                 let enabled = job.job.enabled;
-                let run =
-                    ui.add_enabled(enabled, egui::Button::new(RichText::new("▶ Run…").strong()));
+                let run = widgets::button_if(ui, enabled, icon::RUN, "Run");
                 if run
                     .on_disabled_hover_text("The job is disabled; enable it in the editor")
                     .clicked()
                     && let Some(p) = &self.rest
                 {
-                    self.confirm = Some(Confirm {
-                        plan: Arc::clone(p),
-                        allow: Allow::default(),
-                        typed: String::new(),
-                    });
+                    if confirm || has_questions(p) {
+                        self.confirm = Some(Confirm {
+                            plan: Arc::clone(p),
+                            allow: Allow::default(),
+                            typed: String::new(),
+                        });
+                    } else {
+                        self.start(Allow::default(), requests);
+                    }
                 }
             }
             if phase != Phase::Done {
@@ -316,35 +369,24 @@ impl PlanView {
                 } else if phase == Phase::Asking {
                     "Cancel"
                 } else {
-                    "⏹ Stop"
+                    "Stop"
                 };
-                if ui.button(label).clicked() {
+                if button(ui, icon::STOP, label).clicked() {
                     self.task.stop();
                 }
             }
             if phase == Phase::Running {
                 let paused = self.task.state().paused.is_some();
-                let label = if paused { "▶ Continue" } else { "⏸ Pause" };
-                if ui.button(label).clicked() {
+                let (icon, label) = if paused {
+                    (icon::RUN, "Continue")
+                } else {
+                    (icon::PAUSE, "Pause")
+                };
+                if button(ui, icon, label).clicked() {
                     self.task.pause(!paused);
                 }
             }
         });
-    }
-
-    fn can_delete_first(&self) -> bool {
-        self.rest.as_ref().is_some_and(|p| {
-            !p.deletions_postponed()
-                && p.warnings.iter().any(|w| {
-                    matches!(
-                        w,
-                        SafetyWarning::NotEnoughSpace {
-                            fits_if_deleted_first: true,
-                            ..
-                        }
-                    )
-                })
-        })
     }
 
     fn progress(&self, ui: &mut Ui, task: &Task) {
@@ -492,10 +534,14 @@ impl PlanView {
     }
 
     /// Follows what is left out, so that it is visible when the rest fits.
-    fn space(&self, ui: &mut Ui) {
-        let Some(p) = self.rest.as_ref().filter(|p| p.summary.has_changes()) else {
+    fn space(&mut self, ui: &mut Ui) {
+        let (Some(rest), Some(plan)) = (&self.rest, self.plan.clone()) else {
             return;
         };
+        let p = Arc::clone(rest);
+        if !plan.summary.has_changes() {
+            return;
+        }
         let s = &p.space;
         let mut text = format!(
             "Space: {} needed, {} available",
@@ -515,13 +561,60 @@ impl PlanView {
         };
         let is_left_out = |i: &&PlanItem| i.action == Action::Skip(SkipReason::LeftOut);
         let out = p.items.iter().filter(is_left_out).count();
-        ui.horizontal(|ui| {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
             ui.label(colored(ui, tone, text));
+            if s.change < 0 {
+                let freed = human_bytes(s.change.unsigned_abs());
+                ui.label(colored(ui, Tone::Weak, format!("{freed} more afterwards")));
+            }
             if out > 0 {
                 let n = widgets::count_of(out, "entry", "entries");
                 ui.label(colored(ui, Tone::Weak, format!("{n} left out")));
+                if button(ui, icon::INCLUDE, "Include everything").clicked() {
+                    self.chosen.fill(false);
+                    changed = true;
+                }
             }
         });
+        // What cannot be copied may exist only in the target.
+        let deletes = p.items.iter().any(PlanItem::is_surplus_deletion);
+        if deletes && !p.deletions_postponed() {
+            ui.horizontal_wrapped(|ui| {
+                // The order of a comparison for deleting first cannot be restored.
+                let first =
+                    egui::Checkbox::new(&mut self.delete_first, "Delete surplus files first");
+                changed |= ui
+                    .add_enabled(!plan.delete_first, first)
+                    .on_hover_text(
+                        "Makes space before copying. If copying fails afterwards, the deleted \
+                         files are gone nevertheless.",
+                    )
+                    .changed();
+                let is_other = |i: &PlanItem| Plan::can_leave_out(i) && !i.is_surplus_deletion();
+                if p.items.iter().any(is_other)
+                    && button(ui, icon::DELETE, "Only delete")
+                        .on_hover_text("Leaves out everything else, to make space with this run")
+                        .clicked()
+                {
+                    for (item, chosen) in plan.items.iter().zip(&mut self.chosen) {
+                        *chosen |= !item.is_surplus_deletion();
+                    }
+                    changed = true;
+                }
+                let fits = |w: &SafetyWarning| {
+                    matches!(w, SafetyWarning::NotEnoughSpace { fits_if_deleted_first, .. }
+                        if *fits_if_deleted_first)
+                };
+                if p.warnings.iter().any(fits) {
+                    let text = "There is enough space if surplus files are deleted first.";
+                    ui.label(colored(ui, Tone::Warn, text));
+                }
+            });
+        }
+        if changed {
+            self.update_rest(&plan);
+        }
     }
 
     fn warnings(&self, ui: &mut Ui) {
@@ -656,7 +749,8 @@ impl PlanView {
         self.update_rows(state);
         let Some(p) = self.plan.clone() else { return };
         let is_open = self.is_open();
-        let height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        let look = state.look.clone();
+        let height = widgets::table_style(ui, &look);
         let modifiers = ui.input(|i| i.modifiers);
         let is_tree = state.tree;
         let mut widths = Vec::new();
@@ -684,6 +778,8 @@ impl PlanView {
                     item_row(&mut r, &p, row, &path, out, is_tree, &self.closed);
                     let index = r.index();
                     let resp = r.response();
+                    let is_selected = row.is_item && self.selected.contains(&row.item);
+                    widgets::row_frame(&resp, &look, is_selected);
                     if resp.clicked() {
                         if row.below > 0 && !(modifiers.command || modifiers.shift) {
                             toggle = Some(path.clone());
@@ -697,10 +793,10 @@ impl PlanView {
                     }
                     resp.context_menu(|ui| {
                         if is_open {
-                            if ui.button("Leave out of this run").clicked() {
+                            if button(ui, icon::LEAVE_OUT, "Leave out of this run").clicked() {
                                 leave_out = Some((path.clone(), row, true));
                             }
-                            if ui.button("Include again").clicked() {
+                            if button(ui, icon::INCLUDE, "Include again").clicked() {
                                 leave_out = Some((path.clone(), row, false));
                             }
                             // Of all selected entries, if this is one of them.
@@ -724,17 +820,17 @@ impl PlanView {
                                 }
                             }
                         }
-                        if ui.button("Exclude permanently…").clicked() {
+                        if button(ui, icon::EXCLUDE, "Exclude permanently…").clicked() {
                             exclude = Some((path.clone(), row));
                         }
                         ui.separator();
-                        if ui.button("Open the folder in the source").clicked() {
+                        if button(ui, icon::SOURCE, "Open the folder in the source").clicked() {
                             widgets::open(&existing_folder(&p.source, &path));
                         }
-                        if ui.button("Open the folder in the target").clicked() {
+                        if button(ui, icon::TARGET, "Open the folder in the target").clicked() {
                             widgets::open(&existing_folder(&p.target, &path));
                         }
-                        if ui.button("Copy path").clicked() {
+                        if button(ui, icon::COPY, "Copy path").clicked() {
                             ui.ctx().copy_text(path.to_string_lossy().into_owned());
                         }
                     });
@@ -824,6 +920,12 @@ impl PlanView {
         self.left_out = p.dependents(&self.chosen);
         let mut rest = p.clone();
         rest.leave_out(&self.chosen);
+        if self.delete_first {
+            rest.put_deletions_first();
+        }
+        if let Some(bytes) = self.free.now {
+            rest.set_available(bytes);
+        }
         self.rest = Some(Arc::new(rest));
     }
 
@@ -898,6 +1000,10 @@ impl PlanView {
         if !self.is_open() {
             return;
         }
+        // The available space may have changed.
+        if let Some(p) = &self.rest {
+            c.plan = Arc::clone(p);
+        }
         let mut decision = None;
         let r = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
             ui.set_width(560.0);
@@ -937,6 +1043,7 @@ impl PlanView {
         let choice = Choice {
             left_out: self.chosen.clone(),
             allow,
+            delete_first: self.delete_first,
         };
         if self.task.phase() == Phase::Asking {
             self.task.answer(Answer::Plan(choice));
@@ -945,9 +1052,17 @@ impl PlanView {
         requests.push(Request::Run {
             file: self.task.job.file.clone(),
             compared: Some((self.task.id, choice)),
-            delete_first: self.task.delete_first,
+            delete_first: self.delete_first,
         });
     }
+}
+
+/// Is there anything the user has to see or allow before the plan is executed?
+fn has_questions(p: &Plan) -> bool {
+    let is_unusual = |w: &SafetyWarning| matches!(w, SafetyWarning::SameTimeOtherContents { .. });
+    p.delete_first
+        || !blockers(p, &Allow::default()).is_empty()
+        || p.warnings.iter().any(is_unusual)
 }
 
 impl Confirm {

@@ -7,3 +7,6 @@
 
 # Real FreeFileSync configs (contain local paths), kept local only
 /tests/fixtures/ffs/
+
+# Personal notes
+/probleme.txt

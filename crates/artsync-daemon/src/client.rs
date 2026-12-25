@@ -206,11 +206,13 @@ impl Shared {
         let t = self.mirror(&s);
         let has = t.state().plan_version;
         let mut new = None;
-        if s.plan_version != has {
+        if s.plan_version != has && !t.is_discarded() {
             match c.request(&Request::Plan(s.id))? {
                 Response::Plan { version, plan } if version == s.plan_version => {
                     new = Some(Arc::new(Plan::receive(&plan)?));
                 }
+                // It was released in the meantime.
+                Response::Error(_) => {}
                 // There is already another one, which the next answer belongs to.
                 _ => return Ok(()),
             }

@@ -188,13 +188,69 @@ pub struct UiState {
     pub tree: bool,
     /// Kinds of actions that are hidden, per job.
     pub hidden: BTreeMap<String, BTreeSet<String>>,
+    pub look: Look,
+    /// Show the plan before every run, even if no safety rule is violated.
+    pub confirm_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Appearance of the GUI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub theme: Theme,
+    /// Size of everything; 1 is normal.
+    pub zoom: f32,
+    pub table_font: f32,
+    /// Height of a table row in addition to the text.
+    pub row_space: f32,
+    pub row_frames: bool,
+}
+
+impl Look {
+    pub const ZOOM: std::ops::RangeInclusive<f32> = 0.5..=3.0;
+    pub const TABLE_FONT: std::ops::RangeInclusive<f32> = 9.0..=28.0;
+    pub const ROW_SPACE: std::ops::RangeInclusive<f32> = 2.0..=30.0;
+
+    /// The file may have been edited by hand.
+    fn limit(&mut self) {
+        for (value, range) in [
+            (&mut self.zoom, Self::ZOOM),
+            (&mut self.table_font, Self::TABLE_FONT),
+            (&mut self.row_space, Self::ROW_SPACE),
+        ] {
+            *value = value.clamp(*range.start(), *range.end());
+        }
+    }
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            theme: Theme::System,
+            zoom: 1.0,
+            table_font: 14.0,
+            row_space: 12.0,
+            row_frames: true,
+        }
+    }
 }
 
 pub fn load_ui_state(path: &Path) -> UiState {
-    fs::read_to_string(path)
+    let mut state: UiState = fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    state.look.limit();
+    state
 }
 
 pub fn save_ui_state(path: &Path, state: &UiState) -> Result<(), ConfigError> {
@@ -224,6 +280,21 @@ pub fn load_settings(path: &Path) -> Result<Settings, ConfigError> {
             source,
         }),
     }
+}
+
+pub fn save_settings(path: &Path, settings: &Settings) -> Result<(), ConfigError> {
+    let io = |source| ConfigError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(io)?;
+    }
+    let text = serde_json::to_string_pretty(settings).map_err(|source| ConfigError::Json {
+        path: path.to_owned(),
+        source,
+    })?;
+    write_atomically(path, &text).map_err(io)
 }
 
 /// Optional settings of a group, `group.json` in its folder.

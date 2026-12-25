@@ -20,9 +20,11 @@ use crate::plan::{Plan, PlanError, plan_job};
 use crate::queue::Place;
 use crate::safety::{Allow, blockers};
 use crate::scan::{ScanControl, ScanError};
+
 use crate::session::{
     self, AnyError, Env, ExecuteFn, Frontend, JobRef, NotStarted, Note, Outcome, ScanFn,
 };
+use crate::target::available_space;
 
 /// Called whenever something changed that could be shown.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -79,6 +81,8 @@ pub struct Choice {
     /// Entries that are left out, one element per item of the plan.
     pub left_out: Vec<bool>,
     pub allow: Allow,
+    /// Delete surplus entries before copying, see [`Plan::put_deletions_first`].
+    pub delete_first: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +148,8 @@ pub enum Command {
     Stop,
     Pause(bool),
     Answer(Answer),
+    /// Nobody is going to look at the plan any more.
+    Discard,
 }
 
 /// Passes a command on to the original of a mirrored task.
@@ -171,6 +177,8 @@ pub struct Task {
     cancel: Arc<AtomicBool>,
     /// In contrast to `cancel`, this is not reset for the commands at the end.
     stopped: AtomicBool,
+    /// The plan is not needed after the end.
+    discarded: AtomicBool,
     state: Mutex<State>,
     answered: Condvar,
     notify: Notify,
@@ -225,6 +233,7 @@ impl Task {
             unattended,
             cancel: Arc::default(),
             stopped: AtomicBool::new(false),
+            discarded: AtomicBool::new(false),
             state: Mutex::new(State {
                 phase: Phase::Queued,
                 scan: None,
@@ -275,6 +284,29 @@ impl Task {
         self.answered.notify_all();
     }
 
+    pub fn is_discarded(&self) -> bool {
+        self.discarded.load(Ordering::Relaxed)
+    }
+
+    /// Ends a comparison or a run that has not begun to change anything, and releases the
+    /// memory of the plan, which may be large. A run in progress goes on and does so later.
+    pub fn discard(&self) {
+        self.discarded.store(true, Ordering::Relaxed);
+        let phase = self.phase();
+        if self.dry_run || phase == Phase::Asking {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        if let Some(send) = &self.remote {
+            send(Command::Discard);
+        } else if self.is_stopping() {
+            self.stop();
+        }
+        let mut s = self.state();
+        if s.phase == Phase::Done {
+            s.plan = None;
+        }
+    }
+
     pub fn answer(&self, a: Answer) {
         let mut s = self.state();
         if s.question.is_some() {
@@ -302,6 +334,7 @@ impl Task {
             Command::Stop => self.stop(),
             Command::Pause(p) => self.pause(p),
             Command::Answer(a) => self.answer(a),
+            Command::Discard => self.discard(),
         }
     }
 
@@ -462,6 +495,11 @@ impl Prepared {
 
 /// How to run a job.
 pub enum Options {
+    /// Ask only if a safety rule is violated or the job has commands that are not approved.
+    Direct {
+        /// [`Hooks::fingerprint`] of the commands that may be executed.
+        approved: Option<String>,
+    },
     /// Ask before executing the plan, unless the user has already seen it.
     Ask(Option<Box<Prepared>>),
     /// Never ask. Whatever violates a safety rule is not executed.
@@ -482,7 +520,7 @@ impl Front<'_> {
     fn prepared(&self) -> Option<&Prepared> {
         match self.options {
             Options::Ask(p) => p.as_deref(),
-            Options::Unattended { .. } => None,
+            Options::Direct { .. } | Options::Unattended { .. } => None,
         }
     }
 
@@ -537,6 +575,11 @@ impl Frontend for Front<'_> {
                 ])
             });
         }
+        if let Options::Direct { approved } = self.options
+            && approved.as_ref() == Some(&hooks.fingerprint())
+        {
+            return Ok(Ok(true));
+        }
         Ok(match self.ask(Question::Hooks(hooks.clone())) {
             Some(Answer::Hooks(execute)) => Ok(execute),
             Some(_) => Err(vec!["the commands were declined".into()]),
@@ -583,7 +626,8 @@ impl Frontend for Front<'_> {
                         Err(problems)
                     });
                 }
-                if problems.is_empty() && !plan.summary.has_changes() {
+                let is_direct = matches!(self.options, Options::Direct { .. });
+                if problems.is_empty() && (is_direct || !plan.summary.has_changes()) {
                     return Ok(Ok(()));
                 }
                 match self.ask(Question::Plan) {
@@ -597,6 +641,13 @@ impl Frontend for Front<'_> {
         } else if !choice.left_out.is_empty() {
             return Err("the selection does not belong to this plan".into());
         }
+        if choice.delete_first {
+            plan.put_deletions_first();
+        }
+        // The user may have made space, or something else may have used it.
+        if let Ok(bytes) = available_space(&plan.target) {
+            plan.set_available(bytes);
+        }
         *allow = choice.allow;
         let problems = blockers(plan, allow);
         if !problems.is_empty() {
@@ -606,7 +657,7 @@ impl Frontend for Front<'_> {
     }
 
     fn is_attended(&self) -> bool {
-        matches!(self.options, Options::Ask(_))
+        !matches!(self.options, Options::Unattended { .. })
     }
 
     fn execute(
@@ -658,6 +709,9 @@ impl Task {
             s.question = None;
             s.paused = None;
             s.done = Some(done);
+            if self.discarded.load(Ordering::Relaxed) {
+                s.plan = None;
+            }
         });
     }
 }
@@ -838,6 +892,9 @@ impl Task {
             s.more_messages = new.more_messages;
             s.paused = new.paused;
             s.done = new.done.or(s.done.take());
+            if s.done.is_some() && self.discarded.load(Ordering::Relaxed) {
+                s.plan = None;
+            }
         });
     }
 

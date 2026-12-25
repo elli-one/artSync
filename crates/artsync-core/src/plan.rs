@@ -657,7 +657,6 @@ impl Plan {
             summary.add(item);
         }
         self.summary = summary;
-        self.space = check_space(&self.items, &self.info);
         let deletions = self.summary.deletions();
         self.warnings.retain_mut(|w| match w {
             SafetyWarning::ManyDeletions {
@@ -668,8 +667,6 @@ impl Plan {
                 *d = deletions;
                 deletions * 100 > *total * u64::from(*max_percent)
             }
-            // Without what was to be replaced or deleted, less space is released.
-            SafetyWarning::NotEnoughSpace { .. } => false,
             SafetyWarning::SameTimeOtherContents { .. } => false,
             SafetyWarning::DeletionsPostponed { .. } => {
                 self.items.iter().any(PlanItem::is_surplus_deletion)
@@ -677,12 +674,37 @@ impl Plan {
             _ => true,
         });
         self.warnings.extend(suspicious(&self.items));
+        // Without what was to be replaced or deleted, less space is released.
+        self.update_space();
+    }
+
+    fn update_space(&mut self) {
+        self.space = check_space(&self.items, &self.info);
+        self.warnings
+            .retain(|w| !matches!(w, SafetyWarning::NotEnoughSpace { .. }));
         self.warnings.extend(space_warning(
             &self.items,
             self.space,
             &self.info,
             self.delete_first,
         ));
+    }
+
+    /// Deletes surplus entries before anything is copied. Changes the order of the items.
+    pub fn put_deletions_first(&mut self) {
+        if !self.delete_first {
+            self.items = deletions_first(std::mem::take(&mut self.items));
+            self.delete_first = true;
+            self.update_space();
+        }
+    }
+
+    /// Takes into account that the available space has changed since the comparison.
+    pub fn set_available(&mut self, bytes: u64) {
+        if self.info.available != bytes {
+            self.info.available = bytes;
+            self.update_space();
+        }
     }
 
     /// No errors, no conflicts and no serious warnings.

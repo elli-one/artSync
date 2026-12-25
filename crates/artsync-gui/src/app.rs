@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use artsync_config::{JobEntry, Paths, UiState, load_ui_state, save_ui_state};
+use artsync_config::{JobEntry, Look, Paths, Theme, UiState, load_ui_state, save_ui_state};
 use artsync_core::engine::{Engine, Series, Start, Started};
 use artsync_core::format::human_bytes;
 use artsync_core::names::visible;
-use artsync_core::task::{Choice, Notify, Phase, Task};
+use artsync_core::task::{Choice, Done, Notify, Phase, Task};
 use artsync_daemon::client::{Client, ServiceState};
 use eframe::egui::{self, RichText, Ui};
 
@@ -20,6 +20,7 @@ use crate::history_view::HistoryView;
 use crate::import_view::ImportView;
 use crate::job_list::JobList;
 use crate::plan_view::PlanView;
+use crate::settings_view::SettingsView;
 use crate::widgets::{Tone, colored};
 
 pub enum Tab {
@@ -27,6 +28,7 @@ pub enum Tab {
     Edit(Box<Editor>),
     History(Box<HistoryView>),
     Import(Box<ImportView>),
+    Settings(Box<SettingsView>),
 }
 
 /// What a view wants the application to do.
@@ -41,12 +43,15 @@ pub enum Request {
         compared: Option<(u64, Choice)>,
         delete_first: bool,
     },
+    /// Starts a job at once, unless the user wants to see every plan before.
+    RunNow(PathBuf),
     RunSeries(Series),
     /// Shows the plan or run of a job.
     Show(PathBuf),
     Edit(PathBuf),
     New(Vec<String>),
     Import,
+    Settings,
     History(Option<String>),
     Refresh,
     Error(String),
@@ -59,6 +64,8 @@ pub struct App {
     watcher: Watcher,
     pub ui_state: UiState,
     saved_state: UiState,
+    /// What the window looks like now.
+    look: Option<Look>,
     state_changed: Option<Instant>,
     pub jobs: JobList,
     pub tabs: Vec<Tab>,
@@ -91,7 +98,10 @@ impl App {
         });
         let ui_state = load_ui_state(&paths.ui_state_file());
         let c = ctx.clone();
-        let notify: Notify = Arc::new(move || c.request_repaint());
+        let notify: Notify = Arc::new(move || {
+            // Many small files must not keep the graphics card busy.
+            c.request_repaint_after(Duration::from_millis(50));
+        });
         Self {
             engine: Engine::new(paths.clone(), Arc::clone(&notify)),
             client: Client::start(paths.clone(), notify),
@@ -99,6 +109,7 @@ impl App {
             watcher: Watcher::start(paths.clone(), ctx.clone()),
             paths,
             saved_state: ui_state.clone(),
+            look: None,
             ui_state,
             state_changed: None,
             jobs: JobList::default(),
@@ -143,7 +154,7 @@ impl App {
         let started = if self.client.is_connected() {
             let files: &[PathBuf] = match &what {
                 Start::Compare { .. } => &[],
-                Start::Run { file, .. } => std::slice::from_ref(file),
+                Start::Run { file, .. } | Start::Direct(file) => std::slice::from_ref(file),
                 Start::Series(s) => &s.files,
             };
             // Started before there was a service.
@@ -224,12 +235,26 @@ impl App {
                 })?;
                 s.tasks.iter().for_each(|t| self.show_task(t));
             }
+            Request::RunNow(file) => {
+                let what = if self.ui_state.confirm_run {
+                    Start::Run {
+                        file,
+                        delete_first: false,
+                        compared: None,
+                    }
+                } else {
+                    Start::Direct(file)
+                };
+                let s = self.start(what)?;
+                s.tasks.iter().for_each(|t| self.show_task(t));
+            }
             Request::RunSeries(s) => {
                 self.start(Start::Series(s))?;
             }
             Request::Show(file) => match Self::task(&self.tasks, &file) {
-                Some(t) => self.show_task(&t),
-                None => self.try_handle(Request::Compare {
+                // The plan was released when the tab was closed.
+                Some(t) if !is_released(&t) => self.show_task(&t),
+                _ => self.try_handle(Request::Compare {
                     file,
                     delete_first: false,
                 })?,
@@ -257,6 +282,15 @@ impl App {
                     self.open_tab(Tab::Import(Box::default()));
                 }
             }
+            Request::Settings => {
+                let is_settings = |t: &Tab| matches!(t, Tab::Settings(_));
+                if let Some(i) = self.tabs.iter().position(is_settings) {
+                    self.active = i + 1;
+                } else {
+                    let view = SettingsView::new(&self.paths);
+                    self.open_tab(Tab::Settings(Box::new(view)));
+                }
+            }
             Request::History(job) => {
                 self.tabs.retain(|t| !matches!(t, Tab::History(_)));
                 let env = self.data.env.as_ref().ok_or_else(|| {
@@ -277,11 +311,21 @@ impl App {
         if i == 0 || i > self.tabs.len() {
             return;
         }
-        if let Tab::Plan(v) = self.tabs.remove(i - 1)
-            && v.task.dry_run
-        {
-            // Nobody is going to look at the result. A run goes on in the job list.
-            v.task.stop();
+        match self.tabs.remove(i - 1) {
+            // Nobody is going to look at the plan. Files that are being copied go on in the
+            // job list.
+            Tab::Plan(v) => {
+                let phase = v.task.phase();
+                if v.task.dry_run || matches!(phase, Phase::Asking | Phase::Running | Phase::Done) {
+                    v.task.discard();
+                }
+            }
+            Tab::Settings(mut s) => {
+                let mut requests = Vec::new();
+                s.write(&self.paths, &mut requests);
+                self.watcher.refresh();
+            }
+            _ => {}
         }
         if self.active >= i {
             self.active -= 1;
@@ -302,6 +346,7 @@ impl App {
                     Tab::Edit(e) => (e.title(), false),
                     Tab::History(_) => ("History".into(), false),
                     Tab::Import(_) => ("Import".into(), false),
+                    Tab::Settings(_) => ("Settings".into(), false),
                 };
                 let mut text = RichText::new(&title);
                 if asks {
@@ -489,8 +534,23 @@ impl App {
         }
     }
 
+    fn apply_look(&mut self, ctx: &egui::Context) {
+        let look = &self.ui_state.look;
+        if self.look.as_ref() == Some(look) {
+            return;
+        }
+        ctx.set_theme(match look.theme {
+            Theme::System => egui::ThemePreference::System,
+            Theme::Light => egui::ThemePreference::Light,
+            Theme::Dark => egui::ThemePreference::Dark,
+        });
+        ctx.set_zoom_factor(look.zoom);
+        self.look = Some(look.clone());
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.apply_look(&ctx);
         self.collect_tasks();
         if let Some(d) = self.watcher.take() {
             let is_new_run = d.last_runs != self.data.last_runs;
@@ -532,6 +592,9 @@ impl App {
                     Tab::Edit(e) => e.show(ui, &self.paths, has_service, &mut requests),
                     Tab::History(h) => h.show(ui, &mut self.ui_state, &mut requests),
                     Tab::Import(i) => i.show(ui, &self.paths, &mut requests),
+                    Tab::Settings(s) => {
+                        s.show(ui, &self.paths, &mut self.ui_state, &mut requests);
+                    }
                 }
             });
         });
@@ -541,6 +604,14 @@ impl App {
         self.dialogs(&ctx);
         self.keep_state(&ctx);
     }
+}
+
+/// Is there nothing to see any more, although the job was compared?
+fn is_released(t: &Task) -> bool {
+    let s = t.state();
+    t.is_discarded()
+        && s.plan.is_none()
+        && matches!(s.done, Some(Done::Compared | Done::NotStarted(_)))
 }
 
 /// Runs of the service go on without the window, unless they wait for an answer.

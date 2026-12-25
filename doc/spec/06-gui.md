@@ -30,7 +30,8 @@ auf einen Blick sieht, was wann zuletzt gelaufen ist und ob es geklappt hat.
 | Next run | nächster Termin des Jobs oder seiner Gruppe, oder „when connected“ |
 | Status | idle · scanning · running (Fortschrittsbalken) · paused · error |
 
-- Werkzeugleiste: **Compare**, **Run**, **Stop**, **Edit**, **Log**, **New**, **Import…**
+- Werkzeugleiste (farbige Symbole über dem Text): **Compare**, **Run** / **Run selected (n)**, **Stop**,
+  **New**, **Edit**, **Delete**, **History**, **Import**, **Settings**. *Run all* gibt es nicht, dafür Strg+A
 - Doppelklick: Compare (Vorschau), nicht direkt Run
 - Kontextmenü: Run, Compare, Edit, Duplicate, Delete, Move to group, Open source/target
 - Mehrfachauswahl: mehrere Jobs gleichzeitig starten
@@ -96,7 +97,12 @@ jederzeit über *Import…* erreichbar.
 - **Vergleich und Lauf:** Ein gezeigter Plan wird nur ausgeführt, wenn er höchstens
   10 Minuten alt ist, der Job unverändert ist, keine Pre-Befehle liefen und kein anderer Lauf
   das Ziel benutzt hat. Sonst wird neu verglichen und neu gefragt.
-- **Bestätigung:** Vor jedem Lauf. Zu viele Löschungen: Anzahl eintippen; andere Regeln
+- **Run startet sofort** (Kontextmenü, Werkzeugleiste, auch nach einem Vergleich). Gefragt wird nur,
+  wenn eine Sicherheitsregel verletzt ist, der Job nicht freigegebene Befehle hat oder zuerst gelöscht
+  werden soll. Wer jeden Plan vorher sehen will, schaltet das in *Settings* ein (`confirm_run`).
+  Mehrere markierte Jobs laufen nacheinander; wer eine Regel verletzt, startet nicht, hält die anderen
+  nicht auf und kann danach aus seinem Plan heraus gestartet werden.
+- **Bestätigung** (falls gefragt wird): Zu viele Löschungen: Anzahl eintippen; andere Regeln
   (anderer Datenträger, fehlendes Zielverzeichnis, …): Häkchen je Regel.
 - **Mehrere Jobs / Gruppen** laufen nacheinander, entweder mit Rückfrage je Plan oder ohne
   (*Run without asking*, entspricht `--yes`: verletzte Sicherheitsregeln verhindern den Job,
@@ -116,6 +122,16 @@ jederzeit über *Import…* erreichbar.
   Ordnern über dem Eintrag, auch in der Liste.
 - **Platzbedarf:** eigene Zeile mit Bedarf, verfügbarem Platz und was fehlt. Zahlen und Warnungen
   gelten immer für den Plan ohne das Ausgelassene, auch nach *Exclude permanently…*.
+  Der verfügbare Platz wird alle 2 s neu gelesen, solange ein Plan offen ist, und noch einmal beim Start.
+- **Zu wenig Platz:** *Delete surplus files first* löscht vor dem Kopieren, ohne neuen Vergleich;
+  *Only delete* lässt alles andere aus. Beides nicht, wenn Löschungen zurückgestellt sind.
+- **Tab schließen:** Ein Vergleich oder ein Lauf, der auf eine Antwort wartet, endet sofort, der Plan
+  wird freigegeben (auch im Dienst). Werden schon Dateien kopiert, läuft der Job in der Jobliste weiter.
+- **Settings:** Farben, Schriftgröße und Zeilenhöhe der Tabellen, Rahmen um die Zeilen, Größe von allem
+  (`look` in `ui-state.json`); parallele Jobs, Benachrichtigungen, Logs (`settings.json`). Änderungen
+  gelten sofort.
+- **Grafik:** fest OpenGL (`glow`), rund 10 MB Grafikspeicher. Mit `wgpu` wären es über 200 MB. Meldungen
+  eines Laufs lösen höchstens alle 50 ms ein neues Bild aus.
 - **Dienst:** Die Statusleiste zeigt, ob er läuft, und warnt, wenn Jobs von selbst starten sollen und
   er fehlt. Läuft er, bleiben seine Läufe beim Schließen des Fensters bestehen.
 - **Automatic start** (Editor): Zeitplan, Verhalten beim Einstecken, Freigabe der Befehle. Die

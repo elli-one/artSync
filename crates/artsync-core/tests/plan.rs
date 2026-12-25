@@ -1206,3 +1206,34 @@ fn random_trees_with_hard_links() {
         }
     }
 }
+
+#[test]
+fn the_available_space_may_change() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, t) = (d.path().join("s"), d.path().join("t"));
+    for p in [&s, &t] {
+        std::fs::create_dir(p).unwrap();
+    }
+    std::fs::write(s.join("new"), vec![1; 100_000]).unwrap();
+    std::fs::write(t.join("old"), vec![1; 200_000]).unwrap();
+    let job = Job::new("test", s, t);
+    let mut p = plan_job("x", &job, &PlanOptions::default(), &ScanControl::default()).unwrap();
+    let missing = |p: &Plan| {
+        p.warnings.iter().find_map(|w| match w {
+            SafetyWarning::NotEnoughSpace {
+                fits_if_deleted_first,
+                available,
+                ..
+            } => Some((*fits_if_deleted_first, *available)),
+            _ => None,
+        })
+    };
+    let enough = p.space.needed + p.space.reserve;
+    p.set_available(enough - 1);
+    // The old file is larger than the new one.
+    assert_eq!(missing(&p), Some((true, enough - 1)));
+    assert!(!p.space.sufficient);
+    p.set_available(enough);
+    assert_eq!(missing(&p), None);
+    assert!(p.space.sufficient);
+}

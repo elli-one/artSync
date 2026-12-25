@@ -18,7 +18,8 @@ use crate::app::{App, Request};
 use crate::data::{Data, TargetState};
 use crate::schedule_form::ScheduleForm;
 use crate::widgets::{
-    self, Tone, cell, colored, duration, keep_widths, status_icon, status_tone, when,
+    self, Tone, button, button_if, cell, colored, duration, icon, keep_widths, status_icon,
+    status_tone, tool, when,
 };
 
 const COLUMNS: [&str; 7] = [
@@ -90,7 +91,14 @@ impl JobList {
     ) {
         self.selected
             .retain(|p| data.tree.jobs.iter().any(|e| e.path == *p));
-        self.toolbar(ui, data, tasks, requests);
+        let select_all = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
+        if self.dialog.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input_mut(|i| i.consume_shortcut(&select_all))
+        {
+            self.selected = data.tree.jobs.iter().map(|e| e.path.clone()).collect();
+        }
+        self.toolbar(ui, data, tasks, state, requests);
         ui.separator();
         if !data.tree.errors.is_empty() {
             let n = data.tree.errors.len();
@@ -116,6 +124,7 @@ impl JobList {
         ui: &mut Ui,
         data: &Data,
         tasks: &[Arc<Task>],
+        state: &UiState,
         requests: &mut Vec<Request>,
     ) {
         let selected: Vec<&JobEntry> = data
@@ -134,10 +143,10 @@ impl JobList {
             .filter(|t| t.is_active())
             .collect();
         ui.horizontal_wrapped(|ui| {
-            let button = |ui: &mut Ui, on: bool, text: &str| {
-                ui.add_enabled(on, egui::Button::new(text)).clicked()
-            };
-            if button(ui, one.is_some(), "Compare")
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if tool(ui, one.is_some(), icon::COMPARE, "Compare")
+                .on_hover_text("Show what a run would do; changes nothing")
+                .clicked()
                 && let Some(e) = one
             {
                 requests.push(Request::Compare {
@@ -146,45 +155,70 @@ impl JobList {
                 });
             }
             let can_run = selected.iter().any(|e| e.job.enabled) && running.is_empty();
-            if button(ui, can_run, "▶ Run") {
-                self.run(&selected, "Run the selected jobs", requests);
+            let label = match selected.len() {
+                0 | 1 => "Run".to_owned(),
+                n => format!("Run selected ({n})"),
+            };
+            if tool(ui, can_run, icon::RUN, &label)
+                .on_hover_text("Runs the selected jobs. Select several with Ctrl, Shift or Ctrl+A.")
+                .clicked()
+            {
+                self.run(&selected, state.confirm_run, requests);
             }
-            if button(ui, !running.is_empty(), "⏹ Stop") {
+            if tool(ui, !running.is_empty(), icon::STOP, "Stop").clicked() {
                 running.iter().for_each(|t| t.stop());
             }
             ui.separator();
-            if button(ui, one.is_some(), "Edit")
+            if tool(ui, true, icon::NEW, "New").clicked() {
+                requests.push(Request::New(one.map_or(Vec::new(), |e| e.group.clone())));
+            }
+            if tool(ui, one.is_some(), icon::EDIT, "Edit").clicked()
                 && let Some(e) = one
             {
                 requests.push(Request::Edit(e.path.clone()));
             }
-            if button(ui, true, "New") {
-                requests.push(Request::New(one.map_or(Vec::new(), |e| e.group.clone())));
-            }
-            if button(ui, true, "Import…") {
-                requests.push(Request::Import);
-            }
-            if button(ui, true, "History") {
-                requests.push(Request::History(one.map(JobEntry::id)));
+            if tool(ui, !selected.is_empty(), icon::DELETE, "Delete").clicked() {
+                self.dialog = Some(Dialog::Delete(self.selected.iter().cloned().collect()));
             }
             ui.separator();
-            if button(ui, !data.tree.jobs.is_empty(), "Run all…") {
-                let all: Vec<_> = data.tree.jobs.iter().collect();
-                self.series(&all, "Run all jobs", false);
+            if tool(ui, true, icon::HISTORY, "History").clicked() {
+                requests.push(Request::History(one.map(JobEntry::id)));
+            }
+            if tool(ui, true, icon::IMPORT, "Import").clicked() {
+                requests.push(Request::Import);
+            }
+            if tool(ui, true, icon::SETTINGS, "Settings").clicked() {
+                requests.push(Request::Settings);
             }
         });
     }
 
-    fn run(&mut self, jobs: &[&JobEntry], title: &str, requests: &mut Vec<Request>) {
+    /// Starts one job, or several one after the other.
+    fn run(&mut self, jobs: &[&JobEntry], confirm: bool, requests: &mut Vec<Request>) {
         if let [e] = jobs {
-            requests.push(Request::Run {
-                file: e.path.clone(),
-                compared: None,
-                delete_first: false,
-            });
-        } else {
-            self.series(jobs, title, false);
+            requests.push(Request::RunNow(e.path.clone()));
+            return;
         }
+        let enabled: Vec<_> = jobs.iter().filter(|e| e.job.enabled).collect();
+        let with_commands: Vec<&JobEntry> = enabled
+            .iter()
+            .map(|e| **e)
+            .filter(|e| !e.job.hooks.is_empty())
+            .collect();
+        let approves = |e: &&JobEntry| e.job.automation.approves(&e.job.hooks);
+        // Commands are only executed if the user has seen them.
+        if confirm || !with_commands.iter().all(approves) {
+            self.series(jobs, "Run the selected jobs", false);
+            return;
+        }
+        let fingerprint = |e: &&JobEntry| (e.path.clone(), e.job.hooks.fingerprint());
+        requests.push(Request::RunSeries(Series {
+            files: enabled.iter().map(|e| e.path.clone()).collect(),
+            ask: false,
+            approved: with_commands.iter().map(fingerprint).collect(),
+            parallel: false,
+            origin: Origin::User,
+        }));
     }
 
     fn series(&mut self, jobs: &[&JobEntry], title: &str, parallel: bool) {
@@ -241,7 +275,8 @@ impl JobList {
         let mut widths = Vec::new();
         let mut toggle = None;
         let mut sort = None;
-        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        let look = state.look.clone();
+        let row_height = widgets::table_style(ui, &look);
         let modifiers = ui.input(|i| i.modifiers);
         widgets::table(ui, state, "jobs", &WIDTHS)
             .header(row_height, |mut h| {
@@ -274,10 +309,9 @@ impl JobList {
                             ui.add_space((path.len() as f32 - 1.0) * 16.0);
                             let arrow = if is_closed { "⏵" } else { "⏷" };
                             let name = path.last().map_or("", String::as_str);
-                            cell(
-                                ui,
-                                RichText::new(format!("{arrow} {}", visible(name))).strong(),
-                            );
+                            ui.label(arrow);
+                            ui.label(icon::FOLDER.text(ui));
+                            cell(ui, RichText::new(visible(name)).strong());
                         });
                         row.col(|ui| {
                             cell(ui, colored(ui, Tone::Weak, widgets::count(*jobs, "job")));
@@ -286,6 +320,7 @@ impl JobList {
                             row.col(|_| {});
                         }
                         let r = row.response();
+                        widgets::row_frame(&r, &look, false);
                         if r.clicked() {
                             toggle = Some(id.clone());
                         }
@@ -296,7 +331,7 @@ impl JobList {
                                 .iter()
                                 .filter(|e| e.group.starts_with(path))
                                 .collect();
-                            if ui.button("Run group…").clicked() {
+                            if button(ui, icon::RUN, "Run group…").clicked() {
                                 let parallel = data
                                     .tree
                                     .groups
@@ -304,16 +339,16 @@ impl JobList {
                                     .is_some_and(|g| !g.run_sequential);
                                 self.series(&members, &format!("Run the group {id}"), parallel);
                             }
-                            if ui.button("Schedule…").clicked() {
+                            if button(ui, icon::SCHEDULE, "Schedule…").clicked() {
                                 self.dialog = Some(schedule_of(path, &members, data));
                             }
-                            if ui.button("Select all jobs").clicked() {
+                            if button(ui, icon::SELECT, "Select all jobs").clicked() {
                                 self.selected = members.iter().map(|e| e.path.clone()).collect();
                             }
-                            if ui.button("New job here").clicked() {
+                            if button(ui, icon::NEW, "New job here").clicked() {
                                 requests.push(Request::New(path.clone()));
                             }
-                            if ui.button("History").clicked() {
+                            if button(ui, icon::HISTORY, "History").clicked() {
                                 requests.push(Request::History(Some(format!("{id}/"))));
                             }
                         });
@@ -322,6 +357,7 @@ impl JobList {
                         row.set_selected(self.selected.contains(&e.path));
                         job_row(&mut row, e, &shown[e.path.as_path()], data);
                         let r = row.response();
+                        widgets::row_frame(&r, &look, self.selected.contains(&e.path));
                         if r.double_clicked() {
                             requests.push(Request::Show(e.path.clone()));
                         } else if r.clicked() {
@@ -330,7 +366,9 @@ impl JobList {
                         if r.secondary_clicked() && !self.selected.contains(&e.path) {
                             self.select(e, &order, egui::Modifiers::NONE);
                         }
-                        r.context_menu(|ui| self.menu(ui, e, data, requests));
+                        r.context_menu(|ui| {
+                            self.menu(ui, e, data, state.confirm_run, requests);
+                        });
                     }
                 });
             });
@@ -369,36 +407,45 @@ impl JobList {
         self.anchor = Some(e.path.clone());
     }
 
-    fn menu(&mut self, ui: &mut Ui, e: &JobEntry, data: &Data, requests: &mut Vec<Request>) {
+    fn menu(
+        &mut self,
+        ui: &mut Ui,
+        e: &JobEntry,
+        data: &Data,
+        confirm: bool,
+        requests: &mut Vec<Request>,
+    ) {
         let file = || e.path.clone();
         if self.selected.len() > 1 {
             let jobs = data.tree.jobs.iter();
             let selected: Vec<_> = jobs.filter(|e| self.selected.contains(&e.path)).collect();
-            if ui.button("Run the selected jobs…").clicked() {
+            let can_run = selected.iter().any(|e| e.job.enabled);
+            if button_if(ui, can_run, icon::RUN, "Run the selected jobs").clicked() {
+                self.run(&selected, confirm, requests);
+            }
+            if button(ui, icon::SCHEDULE, "Run with options…").clicked() {
                 self.series(&selected, "Run the selected jobs", false);
             }
-            if ui.button("Delete the selected jobs…").clicked() {
+            ui.separator();
+            if button(ui, icon::DELETE, "Delete the selected jobs…").clicked() {
                 self.dialog = Some(Dialog::Delete(self.selected.iter().cloned().collect()));
             }
             return;
         }
-        if ui.button("Compare").clicked() {
+        if button_if(ui, e.job.enabled, icon::RUN, "Run").clicked() {
+            self.run(&[e], confirm, requests);
+        }
+        if button(ui, icon::COMPARE, "Compare").clicked() {
             requests.push(Request::Compare {
                 file: file(),
                 delete_first: false,
             });
         }
-        if ui
-            .add_enabled(e.job.enabled, egui::Button::new("Run"))
-            .clicked()
-        {
-            self.run(&[e], "", requests);
-        }
         ui.separator();
-        if ui.button("Edit").clicked() {
+        if button(ui, icon::EDIT, "Edit").clicked() {
             requests.push(Request::Edit(file()));
         }
-        if ui.button("Duplicate…").clicked() {
+        if button(ui, icon::COPY, "Duplicate…").clicked() {
             self.dialog = Some(Dialog::Move {
                 file: file(),
                 group: e.group.join("/"),
@@ -407,7 +454,7 @@ impl JobList {
                 error: None,
             });
         }
-        if ui.button("Move or rename…").clicked() {
+        if button(ui, icon::MOVE, "Move or rename…").clicked() {
             self.dialog = Some(Dialog::Move {
                 file: file(),
                 group: e.group.join("/"),
@@ -416,17 +463,17 @@ impl JobList {
                 error: None,
             });
         }
-        if ui.button("Delete…").clicked() {
+        if button(ui, icon::DELETE, "Delete…").clicked() {
             self.dialog = Some(Dialog::Delete(vec![file()]));
         }
         ui.separator();
-        if ui.button("Open source").clicked() {
+        if button(ui, icon::SOURCE, "Open source").clicked() {
             widgets::open(&e.job.source);
         }
-        if ui.button("Open target").clicked() {
+        if button(ui, icon::TARGET, "Open target").clicked() {
             widgets::open(&e.job.target);
         }
-        if ui.button("History").clicked() {
+        if button(ui, icon::HISTORY, "History").clicked() {
             requests.push(Request::History(Some(e.id())));
         }
     }
@@ -468,10 +515,10 @@ fn welcome(ui: &mut Ui, paths: &Paths, requests: &mut Vec<Request>) {
             format!("They are stored in {}", show(&paths.jobs_dir())),
         ));
         ui.add_space(12.0);
-        if ui.button("Import from FreeFileSync…").clicked() {
+        if button(ui, icon::IMPORT, "Import from FreeFileSync…").clicked() {
             requests.push(Request::Import);
         }
-        if ui.button("Create a job").clicked() {
+        if button(ui, icon::NEW, "Create a job").clicked() {
             requests.push(Request::New(Vec::new()));
         }
     });
@@ -642,6 +689,8 @@ fn task_state(ui: &mut Ui, t: &Task) {
         }
         (Phase::Running, None) => {}
         (Phase::Done, _) => match &s.done {
+            // Its plan was shown and closed.
+            Some(Done::Compared) if t.is_discarded() => {}
             Some(Done::Compared) => {
                 cell(ui, "compared");
             }

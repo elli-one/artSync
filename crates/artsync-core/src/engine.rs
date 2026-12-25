@@ -36,6 +36,8 @@ pub enum Start {
         /// The task whose plan the user has seen, and what they decided about it.
         compared: Option<(u64, Choice)>,
     },
+    /// Runs a job without showing the plan before, unless a safety rule is violated.
+    Direct(PathBuf),
     Series(Series),
 }
 
@@ -129,6 +131,17 @@ impl Engine {
                 let t = self.add(&file, false, delete_first, Origin::User, false)?;
                 let started = one(&t);
                 self.spawn(env, vec![(t, Options::Ask(prepared))]);
+                Ok(started)
+            }
+            Start::Direct(file) => {
+                let t = self.add(&file, false, false, Origin::User, false)?;
+                let started = one(&t);
+                let job = &t.job.job;
+                let approved = job
+                    .automation
+                    .approves(&job.hooks)
+                    .then(|| job.hooks.fingerprint());
+                self.spawn(env, vec![(t, Options::Direct { approved })]);
                 Ok(started)
             }
             Start::Series(s) => {
@@ -355,6 +368,43 @@ mod tests {
         assert!(f.copied("a"));
     }
 
+    #[test]
+    fn a_direct_run_only_asks_if_a_rule_is_violated() {
+        let f = Fixture::new();
+        let file = f.job("a", |_| {});
+        let t = f.engine.start(Start::Direct(file)).unwrap().tasks.remove(0);
+        until("done", || !t.is_active());
+        assert!(f.copied("a"));
+
+        // Too many deletions.
+        let file = f.job("b", |_| {});
+        fs::write(f.dir.path().join("b/dst/old"), "old").unwrap();
+        let t = f.engine.start(Start::Direct(file)).unwrap().tasks.remove(0);
+        until("asks", || t.phase() == Phase::Asking);
+        assert!(matches!(t.state().question, Some(Question::Plan)));
+        assert!(!f.copied("b"));
+        // Nobody wants to see the plan any more.
+        t.discard();
+        until("ended", || !t.is_active());
+        assert!(t.state().plan.is_none() && !f.copied("b"));
+
+        // Commands that were not approved, and the same ones approved.
+        let file = f.job("c", |j| j.hooks.pre = vec!["true".into()]);
+        let t = f.engine.start(Start::Direct(file));
+        let t = t.unwrap().tasks.remove(0);
+        until("asks", || t.phase() == Phase::Asking);
+        assert!(matches!(t.state().question, Some(Question::Hooks(_))));
+        t.stop();
+        until("ended", || !t.is_active());
+        let file = f.job("c", |j| {
+            j.hooks.pre = vec!["true".into()];
+            j.automation.approved_commands = Some(j.hooks.fingerprint());
+        });
+        let t = f.engine.start(Start::Direct(file)).unwrap().tasks.remove(0);
+        until("done", || !t.is_active());
+        assert!(f.copied("c"));
+    }
+
     /// Everything through JSON, as between the service and the GUI.
     #[test]
     fn mirror_of_a_task() {
@@ -405,6 +455,7 @@ mod tests {
                 deletions: Some(1),
                 ..crate::Allow::default()
             },
+            delete_first: false,
         }));
         until("done", || !t.is_active());
         m.apply(snapshot(m.known()), None);

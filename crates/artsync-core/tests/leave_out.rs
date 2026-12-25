@@ -90,7 +90,45 @@ fn any_choice_leads_to_a_consistent_result() {
             .filter(|(i, c)| **c && Plan::can_leave_out(i))
             .map(|(i, _)| i.rel_path.clone())
             .collect();
+        let chosen_keys: BTreeSet<_> = p
+            .items
+            .iter()
+            .zip(&chosen)
+            .filter(|(_, c)| **c)
+            .map(|(i, _)| {
+                let key = (i.rel_path.clone(), i.makes_way_for.clone());
+                (key, format!("{:?}", i.action))
+            })
+            .collect();
         p.leave_out(&chosen);
+        if seed % 7 == 0 {
+            // As if this had been decided before comparing.
+            let mut first = p.clone();
+            first.put_deletions_first();
+            let mut other = plan(
+                &job,
+                &PlanOptions {
+                    delete_first: true,
+                    ..opts.clone()
+                },
+            );
+            // The same choice, although the order differs.
+            let key = |i: &artsync_core::PlanItem| (i.rel_path.clone(), i.makes_way_for.clone());
+            let again: Vec<bool> = other
+                .items
+                .iter()
+                .map(|i| chosen_keys.contains(&(key(i), format!("{:?}", i.action))))
+                .collect();
+            other.leave_out(&again);
+            // Something else may write to the disk of the test.
+            other.set_available(first.space.available);
+            assert_eq!(
+                (first.space, &first.summary),
+                (other.space, &other.summary),
+                "seed {seed}"
+            );
+            p = first;
+        }
         let rest = work(&p);
         assert!(rest.is_subset(&all), "seed {seed}");
         left_out += all.len() - rest.len();
