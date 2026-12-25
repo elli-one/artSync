@@ -34,6 +34,8 @@ pub struct JobTree {
     pub jobs: Vec<JobEntry>,
     /// The groups that have a `group.json`.
     pub groups: BTreeMap<Vec<String>, GroupOptions>,
+    /// All groups, also those without jobs.
+    pub folders: BTreeSet<Vec<String>>,
     pub errors: Vec<ConfigError>,
 }
 
@@ -141,20 +143,22 @@ pub fn remove_job(path: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Takes a job that no longer exists out of the order of its group. Without this, only a
+/// Takes a job or group that no longer exists out of the order of the group above. Without this, only a
 /// message about it would remain.
 fn forget(path: &Path) {
-    let (Some(dir), Some(key)) = (path.parent(), path.file_stem()) else {
+    let name = path.file_name().and_then(|n| n.to_str());
+    let (Some(dir), Some(name)) = (path.parent(), name) else {
         return;
     };
+    let key = name.strip_suffix(".json").unwrap_or(name);
     let file = dir.join("group.json");
     let options = fs::read_to_string(&file)
         .ok()
         .and_then(|t| serde_json::from_str::<GroupOptions>(&t).ok());
     let Some(mut options) = options else { return };
     let before = options.order.len();
-    // A subgroup may have the same name.
-    if !dir.join(key).is_dir() {
+    // A job and a subgroup may have the same name.
+    if !dir.join(key).is_dir() && !dir.join(format!("{key}.json")).exists() {
         options.order.retain(|o| key != o.as_str());
     }
     if options.order.len() != before
@@ -328,6 +332,46 @@ impl Default for GroupOptions {
     }
 }
 
+/// Creates a group without jobs, and those above it. Fails if it exists.
+pub fn create_group(root: &Path, group: &[String]) -> Result<(), ConfigError> {
+    let mut path = root.to_owned();
+    path.extend(group);
+    let io = |source| ConfigError::Io {
+        path: path.clone(),
+        source,
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(io)?;
+    }
+    fs::create_dir(&path).map_err(io)
+}
+
+/// Removes a group with its settings. Fails if anything else is in its folder.
+pub fn remove_group(root: &Path, group: &[String]) -> Result<(), ConfigError> {
+    let mut path = root.to_owned();
+    path.extend(group);
+    let io = |source| ConfigError::Io {
+        path: path.clone(),
+        source,
+    };
+    if group.is_empty() {
+        return Err(io(std::io::ErrorKind::InvalidInput.into()));
+    }
+    for e in fs::read_dir(&path).map_err(io)? {
+        if e.map_err(io)?.file_name() != "group.json" {
+            return Err(io(std::io::ErrorKind::DirectoryNotEmpty.into()));
+        }
+    }
+    match fs::remove_file(path.join("group.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+        _ => {}
+    }
+    fs::remove_dir(&path).map_err(io)?;
+    // It may be in the order of the group above.
+    forget(&path);
+    Ok(())
+}
+
 /// Changes the settings of a group in its file as it is now.
 pub fn change_group(
     root: &Path,
@@ -461,6 +505,7 @@ fn walk(dir: &Path, group: &mut Vec<String>, tree: &mut JobTree) {
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
             group.push(name);
+            tree.folders.insert(group.clone());
             walk(&path, group, tree);
             group.pop();
         } else if ft.is_file() && name.ends_with(".json") && !RESERVED.contains(&name.as_str()) {
@@ -498,6 +543,34 @@ mod tests {
         let ids: Vec<_> = tree.jobs.iter().map(JobEntry::id).collect();
         assert_eq!(ids, ["single", "NAS/Fotos/photos"]);
         assert_eq!(tree.errors.len(), 1);
+    }
+
+    #[test]
+    fn groups_without_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = &dir.path().join("jobs");
+        let names = |p: &str| p.split('/').map(str::to_owned).collect::<Vec<_>>();
+        create_group(root, &names("Old disks/2019")).unwrap();
+        assert!(create_group(root, &names("Old disks")).is_err());
+        let tree = load_tree(root);
+        assert!(tree.jobs.is_empty() && tree.errors.is_empty());
+        let folders: Vec<_> = tree.folders.iter().map(|f| f.join("/")).collect();
+        assert_eq!(folders, ["Old disks", "Old disks/2019"]);
+
+        fs::write(root.join("group.json"), r#"{"order": ["Old disks"]}"#).unwrap();
+        change_group(root, &names("Old disks/2019"), |g| g.run_sequential = false).unwrap();
+        // Not empty.
+        assert!(remove_group(root, &names("Old disks")).is_err());
+        let broken = root.join("Old disks/2019/broken.json");
+        fs::write(&broken, "{").unwrap();
+        assert!(remove_group(root, &names("Old disks/2019")).is_err());
+        assert!(root.join("Old disks/2019/group.json").exists());
+        fs::remove_file(broken).unwrap();
+        remove_group(root, &names("Old disks/2019")).unwrap();
+        remove_group(root, &names("Old disks")).unwrap();
+        assert!(remove_group(root, &[]).is_err());
+        let tree = load_tree(root);
+        assert!(tree.folders.is_empty() && tree.errors.is_empty());
     }
 
     #[test]

@@ -361,6 +361,7 @@ fn creating_and_editing_a_job() {
     let (s, t) = (w.path("s"), w.path("t"));
     w.type_into("File name", "new-job");
     w.type_into("Group", "NAS/Photos");
+    assert!(w.sees("The new group NAS/Photos will be created"));
     w.type_into("Name", "My photos");
     w.type_into("Source", s.to_str().unwrap());
     assert!(w.sees("target must be an absolute path"));
@@ -391,6 +392,58 @@ fn creating_and_editing_a_job() {
         job.name
     );
     assert_eq!(job.notes, "from outside");
+}
+
+#[test]
+fn creating_groups() {
+    let mut w = Window::new(|d| {
+        example(d, "B/b", |_| {});
+        example(d, "D/d", |_| {});
+    });
+    w.click("New group");
+    w.type_into("Group name", "Old disks");
+    w.shot("new-group");
+    w.click("Create and add a job");
+    // The editor is open, and the group is already chosen.
+    let (s, t) = (w.path("s"), w.path("t"));
+    w.type_into("File name", "disk-1");
+    w.type_into("Name", "Disk 1");
+    w.type_into("Source", s.to_str().unwrap());
+    w.type_into("Target", t.to_str().unwrap());
+    assert!(!w.sees("will be created"));
+    w.click("Create");
+    assert!(w.job("Old disks/disk-1").exists());
+    w.request(Request::CloseTab);
+
+    // Groups without jobs are shown where they belong.
+    w.click("New group");
+    w.type_into("Group name", "C");
+    w.click("Create");
+    w.h.get_by_label("Old disks").click_secondary();
+    w.h.run_steps(3);
+    w.shot("group-menu");
+    w.click("New group here…");
+    w.type_into("Group name", "2019");
+    w.click("Create");
+    let y = |w: &Window, name: &str| w.h.get_by_label(name).rect().top();
+    let rows = ["B", "C", "D", "Old disks", "Disk 1", "2019"];
+    assert!(rows.map(|r| y(&w, r)).is_sorted(), "{rows:?}");
+    w.shot("empty-groups");
+    assert!(w.path("config/jobs/Old disks/2019").is_dir());
+
+    w.click("New group");
+    w.type_into("Group name", "C");
+    w.click("Create");
+    assert!(w.sees("there is already a group"));
+    w.click("Cancel");
+
+    w.h.get_by_label("C").click_secondary();
+    w.h.run_steps(3);
+    w.click("Delete empty group…");
+    w.h.get_all_by_label("Delete").last().unwrap().click();
+    w.h.run_steps(3);
+    assert!(!w.path("config/jobs/C").exists());
+    assert!(w.h.query_by_label("C").is_none());
 }
 
 #[test]

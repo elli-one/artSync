@@ -89,7 +89,8 @@ devices. Limits of the sandbox:
 command line.
 
 - **Jobs**: all jobs in their groups, with the last run and whether the target is connected.
-  A double click compares; nothing is changed.
+  A double click compares; nothing is changed. **New group** creates a group, if you like
+  together with its first job; empty groups can be deleted in their context menu.
   **Run** starts at once; you are only asked if a safety rule is violated or commands are
   not approved. *Settings* can turn on a confirmation before every run.
 - **Compare**: every planned action, filtered, searched, as a list or a tree. The context menu

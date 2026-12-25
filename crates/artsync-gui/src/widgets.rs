@@ -69,11 +69,12 @@ pub mod icon {
     pub const INCLUDE: Icon = Icon("➕", Tone::Good);
     pub const EXCLUDE: Icon = Icon("🚫", Tone::Bad);
     pub const FOLDER: Icon = Icon("🗀", Tone::Warn);
+    pub const NEW_GROUP: Icon = Icon("📁", Tone::Warn);
 
     #[cfg(test)]
-    pub const ALL: [Icon; 20] = [
+    pub const ALL: [Icon; 21] = [
         COMPARE, RUN, STOP, PAUSE, EDIT, NEW, IMPORT, HISTORY, SETTINGS, COPY, MOVE, DELETE,
-        SOURCE, TARGET, SCHEDULE, SELECT, LEAVE_OUT, INCLUDE, EXCLUDE, FOLDER,
+        SOURCE, TARGET, SCHEDULE, SELECT, LEAVE_OUT, INCLUDE, EXCLUDE, FOLDER, NEW_GROUP,
     ];
 }
 

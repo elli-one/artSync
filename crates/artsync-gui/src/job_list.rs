@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use artsync_config::{
-    JobEntry, OnConnect, Paths, UiState, change_group, create_job, is_valid_name, job_file,
-    move_job, remove_job,
+    JobEntry, OnConnect, Paths, UiState, change_group, create_group, create_job, is_valid_name,
+    job_file, move_job, remove_group, remove_job,
 };
 use artsync_core::engine::Series;
 use artsync_core::format::human_bytes;
@@ -66,6 +66,16 @@ enum Dialog {
         error: Option<String>,
     },
     Delete(Vec<PathBuf>),
+    NewGroup {
+        /// The group in which it is created; empty for none.
+        parent: String,
+        name: String,
+        error: Option<String>,
+    },
+    DeleteGroup {
+        group: Vec<String>,
+        error: Option<String>,
+    },
 }
 
 enum Row<'a> {
@@ -112,8 +122,10 @@ impl JobList {
                     }
                 });
         }
-        if data.tree.jobs.is_empty() {
-            welcome(ui, paths, requests);
+        if data.tree.jobs.is_empty() && data.tree.folders.is_empty() {
+            if welcome(ui, paths, requests) {
+                self.dialog = Some(new_group(&[]));
+            }
         } else {
             self.table(ui, data, tasks, state, requests);
         }
@@ -170,8 +182,14 @@ impl JobList {
                 running.iter().for_each(|t| t.stop());
             }
             ui.separator();
-            if tool(ui, true, icon::NEW, "New").clicked() {
+            if tool(ui, true, icon::NEW, "New job").clicked() {
                 requests.push(Request::New(one.map_or(Vec::new(), |e| e.group.clone())));
+            }
+            if tool(ui, true, icon::NEW_GROUP, "New group")
+                .on_hover_text("Groups keep jobs together, e.g. all jobs of a backup disk")
+                .clicked()
+            {
+                self.dialog = Some(new_group(&[]));
             }
             if tool(ui, one.is_some(), icon::EDIT, "Edit").clicked()
                 && let Some(e) = one
@@ -332,7 +350,8 @@ impl JobList {
                                 .iter()
                                 .filter(|e| e.group.starts_with(path))
                                 .collect();
-                            if button(ui, icon::RUN, "Run group…").clicked() {
+                            let has_jobs = !members.is_empty();
+                            if button_if(ui, has_jobs, icon::RUN, "Run group…").clicked() {
                                 let parallel = data
                                     .tree
                                     .groups
@@ -343,14 +362,29 @@ impl JobList {
                             if button(ui, icon::SCHEDULE, "Schedule…").clicked() {
                                 self.dialog = Some(schedule_of(path, &members, data));
                             }
-                            if button(ui, icon::SELECT, "Select all jobs").clicked() {
+                            if button_if(ui, has_jobs, icon::SELECT, "Select all jobs").clicked() {
                                 self.selected = members.iter().map(|e| e.path.clone()).collect();
                             }
                             if button(ui, icon::NEW, "New job here").clicked() {
                                 requests.push(Request::New(path.clone()));
                             }
+                            if button(ui, icon::NEW_GROUP, "New group here…").clicked() {
+                                self.dialog = Some(new_group(path));
+                            }
                             if button(ui, icon::HISTORY, "History").clicked() {
                                 requests.push(Request::History(Some(format!("{id}/"))));
+                            }
+                            ui.separator();
+                            let is_below =
+                                |f: &Vec<String>| f.len() > path.len() && f.starts_with(path);
+                            let is_empty = !has_jobs && !data.tree.folders.iter().any(is_below);
+                            if button_if(ui, is_empty, icon::DELETE, "Delete empty group…")
+                                .clicked()
+                            {
+                                self.dialog = Some(Dialog::DeleteGroup {
+                                    group: path.clone(),
+                                    error: None,
+                                });
                             }
                         });
                     }
@@ -497,6 +531,10 @@ impl JobList {
                 Dialog::Move { .. } => move_dialog(ui, &mut dialog, data, paths, requests),
                 Dialog::Schedule { .. } => schedule_dialog(ui, &mut dialog, paths, requests),
                 Dialog::Delete(files) => delete_dialog(ui, files, data, requests),
+                Dialog::NewGroup { .. } => new_group_dialog(ui, &mut dialog, data, paths, requests),
+                Dialog::DeleteGroup { group, error } => {
+                    delete_group_dialog(ui, group, error, paths, requests)
+                }
             };
         });
         if !close && !r.should_close() {
@@ -505,7 +543,9 @@ impl JobList {
     }
 }
 
-fn welcome(ui: &mut Ui, paths: &Paths, requests: &mut Vec<Request>) {
+/// Returns whether a group is to be created.
+fn welcome(ui: &mut Ui, paths: &Paths, requests: &mut Vec<Request>) -> bool {
+    let mut group = false;
     ui.add_space(60.0);
     ui.vertical_centered(|ui| {
         ui.heading("There are no jobs yet");
@@ -522,7 +562,15 @@ fn welcome(ui: &mut Ui, paths: &Paths, requests: &mut Vec<Request>) {
         if button(ui, icon::NEW, "Create a job").clicked() {
             requests.push(Request::New(Vec::new()));
         }
+        group = button(ui, icon::NEW_GROUP, "Create a group…").clicked();
     });
+    group
+}
+
+/// All groups as text, and the empty one for jobs without a group.
+pub fn groups(data: &Data) -> BTreeSet<String> {
+    let all = data.tree.folders.iter().map(|f| f.join("/"));
+    all.chain([String::new()]).collect()
 }
 
 /// The rows from top to bottom, without what is in closed groups.
@@ -584,7 +632,33 @@ fn rows<'a>(data: &'a Data, shown: &BTreeMap<&Path, Shown>, state: &UiState) -> 
             out.push(Row::Job(e));
         }
     }
+    for f in &data.tree.folders {
+        let is_empty = !data.tree.jobs.iter().any(|j| j.group.starts_with(f));
+        let closed = |n: usize| state.closed_groups.contains(&f[..n].join("/"));
+        if is_empty && !(1..f.len()).any(closed) {
+            let at = place_of(&out, f);
+            let path = f.clone();
+            out.insert(at, Row::Group { path, jobs: 0 });
+        }
+    }
     out
+}
+
+/// Where a group without jobs belongs: by name among the groups with the same parent.
+fn place_of(rows: &[Row<'_>], group: &[String]) -> usize {
+    let (name, parent) = group.split_last().expect("a group has a name");
+    let is_later = |r: &Row<'_>| match r {
+        Row::Group { path, .. } => path
+            .split_last()
+            .is_some_and(|(n, p)| p == parent && n > name),
+        Row::Job(_) => false,
+    };
+    let is_below_parent = |r: &Row<'_>| match r {
+        Row::Group { path, .. } => path.starts_with(parent),
+        Row::Job(e) => e.group.starts_with(parent),
+    };
+    let end = || rows.iter().rposition(is_below_parent).map_or(0, |i| i + 1);
+    rows.iter().position(is_later).unwrap_or_else(end)
 }
 
 fn job_row(row: &mut egui_extras::TableRow<'_, '_>, e: &JobEntry, s: &Shown, data: &Data) {
@@ -899,8 +973,7 @@ fn move_dialog(
         "Move or rename the job"
     };
     ui.heading(title);
-    let groups: BTreeSet<String> = data.tree.jobs.iter().map(|e| e.group.join("/")).collect();
-    name_and_group(ui, group, key, &groups);
+    name_and_group(ui, group, key, &groups(data));
     if *copy {
         ui.label("The copy is disabled until you enable it in the editor.");
     } else {
@@ -959,7 +1032,7 @@ pub fn name_and_group(
                 .labelled_by(l.id)
                 .on_hover_text("Empty for no group; NAS/Photos is a group within NAS");
             egui::ComboBox::from_id_salt("groups")
-                .selected_text("existing")
+                .selected_text("choose")
                 .show_ui(ui, |ui| {
                     for g in groups {
                         let name = if g.is_empty() { "(no group)" } else { g };
@@ -970,25 +1043,145 @@ pub fn name_and_group(
                 });
         });
         ui.end_row();
+        let typed = parse_group(group).map(|g| g.join("/")).unwrap_or_default();
+        if !typed.is_empty() && !groups.contains(&typed) {
+            ui.label("");
+            let text = format!("The new group {} will be created.", visible(&typed));
+            ui.label(colored(ui, Tone::Info, text));
+            ui.end_row();
+        }
     });
 }
 
-pub fn target_file(paths: &Paths, group: &str, key: &str) -> Result<PathBuf, String> {
-    let groups: Vec<String> = group
-        .split('/')
-        .map(|g| g.trim().to_owned())
-        .filter(|g| !g.is_empty())
-        .collect();
-    let key = key.trim();
-    match groups
-        .iter()
-        .map(String::as_str)
-        .chain([key])
-        .find(|n| !is_valid_name(n))
-    {
+/// `NAS/Photos` as a path of names.
+fn parse_group(text: &str) -> Result<Vec<String>, String> {
+    let names = text.split('/').map(|g| g.trim().to_owned());
+    let names: Vec<String> = names.filter(|g| !g.is_empty()).collect();
+    match names.iter().find(|n| !is_valid_name(n)) {
         Some(n) => Err(format!("{n:?} cannot be used as a name")),
-        None => Ok(job_file(&paths.jobs_dir(), &groups, key)),
+        None => Ok(names),
     }
+}
+
+pub fn target_file(paths: &Paths, group: &str, key: &str) -> Result<PathBuf, String> {
+    let groups = parse_group(group)?;
+    let key = key.trim();
+    if !is_valid_name(key) {
+        return Err(format!("{key:?} cannot be used as a name"));
+    }
+    Ok(job_file(&paths.jobs_dir(), &groups, key))
+}
+
+fn new_group(parent: &[String]) -> Dialog {
+    Dialog::NewGroup {
+        parent: parent.join("/"),
+        name: String::new(),
+        error: None,
+    }
+}
+
+fn new_group_dialog(
+    ui: &mut Ui,
+    d: &mut Dialog,
+    data: &Data,
+    paths: &Paths,
+    requests: &mut Vec<Request>,
+) -> bool {
+    let Dialog::NewGroup {
+        parent,
+        name,
+        error,
+    } = d
+    else {
+        return true;
+    };
+    ui.heading("New group");
+    ui.label("A group keeps jobs together, e.g. all jobs of a backup disk.");
+    ui.add_space(6.0);
+    egui::Grid::new("new-group").num_columns(2).show(ui, |ui| {
+        let l = ui.label("Group name");
+        let r = ui.text_edit_singleline(name).labelled_by(l.id);
+        if ui.memory(|m| m.focused().is_none()) {
+            r.request_focus();
+        }
+        ui.end_row();
+        ui.label("Within");
+        let shown = |g: &str| {
+            if g.is_empty() {
+                "(no group)".into()
+            } else {
+                visible(g)
+            }
+        };
+        egui::ComboBox::from_id_salt("parent")
+            .selected_text(shown(parent))
+            .show_ui(ui, |ui| {
+                for g in groups(data) {
+                    let text = shown(&g);
+                    ui.selectable_value(parent, g, text);
+                }
+            });
+        ui.end_row();
+    });
+    if let Some(e) = error {
+        ui.label(colored(ui, Tone::Bad, visible(e)));
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let can_create = !name.trim().is_empty();
+        let with_job = ui.add_enabled(can_create, egui::Button::new("Create and add a job"));
+        let only = ui.add_enabled(can_create, egui::Button::new("Create"));
+        if with_job.clicked() || only.clicked() {
+            let done = parse_group(&format!("{parent}/{name}")).and_then(|g| {
+                if data.tree.folders.contains(&g) {
+                    return Err("there is already a group with this name".to_owned());
+                }
+                create_group(&paths.jobs_dir(), &g).map_err(|e| e.to_string())?;
+                Ok(g)
+            });
+            match done {
+                Ok(g) => {
+                    requests.push(Request::Refresh);
+                    if with_job.clicked() {
+                        requests.push(Request::New(g));
+                    }
+                    return true;
+                }
+                Err(e) => *error = Some(e),
+            }
+        }
+        ui.button("Cancel").clicked()
+    })
+    .inner
+}
+
+fn delete_group_dialog(
+    ui: &mut Ui,
+    group: &[String],
+    error: &mut Option<String>,
+    paths: &Paths,
+    requests: &mut Vec<Request>,
+) -> bool {
+    ui.heading("Delete the group?");
+    ui.label(visible(&group.join("/")));
+    ui.label("It contains no jobs. Its schedule, if it has one, is deleted, too.");
+    if let Some(e) = error {
+        ui.label(colored(ui, Tone::Bad, visible(e)));
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button("Delete").clicked() {
+            match remove_group(&paths.jobs_dir(), group) {
+                Ok(()) => {
+                    requests.push(Request::Refresh);
+                    return true;
+                }
+                Err(e) => *error = Some(e.to_string()),
+            }
+        }
+        ui.button("Cancel").clicked()
+    })
+    .inner
 }
 
 fn delete_dialog(ui: &mut Ui, files: &[PathBuf], data: &Data, requests: &mut Vec<Request>) -> bool {

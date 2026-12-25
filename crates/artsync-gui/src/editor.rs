@@ -182,7 +182,9 @@ impl Editor {
         }
     }
 
-    pub fn create(group: &[String], groups: BTreeSet<String>) -> Self {
+    pub fn create(group: &[String], mut groups: BTreeSet<String>) -> Self {
+        // It may have been created just now.
+        groups.insert(group.join("/"));
         Self::with(Job::new("", "", ""), group, "", groups)
     }
 

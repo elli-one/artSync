@@ -37,7 +37,7 @@ egui_kittest = { version = "0.38.1", features = ["eframe", "wgpu", "snapshot"] }
 # The package with all programs; built by `packaging/deb.sh`.
 [package.metadata.deb]
 name = "artsync"
-revision = "3"
+revision = "4"
 maintainer = "elli-one <elli-one@users.noreply.github.com>"
 copyright = "2026, elli-one"
 license-file = ["../../LICENSE", "0"]

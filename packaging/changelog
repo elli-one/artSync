@@ -1,3 +1,10 @@
+artsync (0.1.0-4) unstable; urgency=low
+
+  * Groups can be created in the job list, also without jobs, and deleted
+    while they are empty.
+
+ -- elli-one <elli-one@users.noreply.github.com>  Fri, 25 Dec 2026 14:00:00 +0000
+
 artsync (0.1.0-3) unstable; urgency=low
 
   * At most about 256 MiB per copy wait to be written, so that a run does not

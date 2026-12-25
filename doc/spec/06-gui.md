@@ -31,10 +31,12 @@ auf einen Blick sieht, was wann zuletzt gelaufen ist und ob es geklappt hat.
 | Status | idle · scanning · running (Fortschrittsbalken) · paused · error |
 
 - Werkzeugleiste (farbige Symbole über dem Text): **Compare**, **Run** / **Run selected (n)**, **Stop**,
-  **New**, **Edit**, **Delete**, **History**, **Import**, **Settings**. *Run all* gibt es nicht, dafür Strg+A
+  **New job**, **New group**, **Edit**, **Delete**, **History**, **Import**, **Settings**. *Run all* gibt es nicht, dafür Strg+A
 - Doppelklick: Compare (Vorschau), nicht direkt Run
 - Kontextmenü: Run, Compare, Edit, Duplicate, Delete, Move to group, Open source/target
 - Mehrfachauswahl: mehrere Jobs gleichzeitig starten
+- Gruppen: *New group* (auch innerhalb einer Gruppe) legt den Ordner an, auf Wunsch gleich mit dem
+  ersten Job. Gruppen ohne Jobs sind sichtbar; nur solche lassen sich löschen
 - Gruppe ausführen: Jobs der Gruppe nacheinander (oder parallel, falls in `group.json` erlaubt)
 - Statusleiste: Anzahl laufender Jobs, Gesamtrate
 

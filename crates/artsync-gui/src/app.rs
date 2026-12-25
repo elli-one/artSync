@@ -18,7 +18,7 @@ use crate::data::{Data, Watcher};
 use crate::editor::Editor;
 use crate::history_view::HistoryView;
 use crate::import_view::ImportView;
-use crate::job_list::JobList;
+use crate::job_list::{self, JobList};
 use crate::plan_view::PlanView;
 use crate::settings_view::SettingsView;
 use crate::widgets::{Tone, colored};
@@ -135,8 +135,7 @@ impl App {
     }
 
     fn groups(&self) -> BTreeSet<String> {
-        let jobs = self.data.tree.jobs.iter();
-        jobs.map(|e| e.group.join("/")).collect()
+        job_list::groups(&self.data)
     }
 
     /// The task shown for a job file as in the job tree.
