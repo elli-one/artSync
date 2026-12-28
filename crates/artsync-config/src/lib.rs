@@ -3,11 +3,13 @@
 //! Jobs are stored as JSON, one file per job. Folders below the job directory
 //! form groups.
 
+mod appearance;
 mod automation;
 mod job;
 mod settings;
 mod store;
 
+pub use appearance::*;
 pub use automation::*;
 pub use job::*;
 pub use settings::*;

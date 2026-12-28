@@ -1,3 +1,15 @@
+artsync (0.2.0-1) unstable; urgency=low
+
+  * A run in progress never shows 100 %; the end, while the device is still
+    writing, is shown as such.
+  * Columns always fill the window. Before, the status with the progress bar
+    could be outside of it. Groups show the progress of their jobs, too.
+  * Groups can be renamed and have colors; all of their jobs can be enabled or
+    disabled at once. Jobs can have a symbol.
+  * Themes, a clearer settings page, and the version in the header.
+
+ -- elli-one <elli-one@users.noreply.github.com>  Sun, 27 Dec 2026 14:00:00 +0000
+
 artsync (0.1.0-4) unstable; urgency=low
 
   * Groups can be created in the job list, also without jobs, and deleted

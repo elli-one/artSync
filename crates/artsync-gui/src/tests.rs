@@ -59,6 +59,10 @@ impl Window {
         self.h.state()
     }
 
+    fn app_mut(&mut self) -> &mut App {
+        self.h.state_mut()
+    }
+
     fn job(&self, id: &str) -> PathBuf {
         self.path(&format!("config/jobs/{id}.json"))
     }
@@ -88,6 +92,12 @@ impl Window {
     fn click(&mut self, label: &str) {
         self.h.get_by_label(label).click();
         self.h.run_steps(3);
+    }
+
+    fn scroll_to(&mut self, label: &str) {
+        self.h.get_by_label(label).scroll_to_me();
+        // Scrolling is animated.
+        self.h.run_steps(30);
     }
 
     fn click_containing(&mut self, label: &str) {
@@ -708,6 +718,9 @@ fn closing_while_the_device_is_writing() {
         run.syncing.store(on, std::sync::atomic::Ordering::Relaxed);
     };
     set(true);
+    // It looks like a run that is still in progress.
+    let progress = task.progress().unwrap();
+    assert!(progress.is_finishing && progress.percent() < 100);
     w.close();
     assert!(w.app().quitting && !w.sees("Quit artsync?"));
     assert!(task.is_active() && !task.is_stopping());
@@ -715,6 +728,49 @@ fn closing_while_the_device_is_writing() {
     set(false);
     task.stop();
     w.until("the run has ended", |a| !a.tasks[0].is_active());
+}
+
+#[test]
+fn several_runs_have_a_bar_each() {
+    let mut w = Window::new(|d| {
+        for id in ["G/a", "G/b"] {
+            example(d, id, |j| j.behaviour.parallel_copies = 1);
+            let data = d.join("data").join(id.replace('/', "-"));
+            for i in 0..24 {
+                fs::write(data.join(format!("large-{i}")), vec![1; 16 << 20]).unwrap();
+            }
+        }
+        // Both targets are on the same device.
+        let settings = r#"{"queue": {"max_parallel": 2, "per_device": 2}}"#;
+        fs::write(d.join("config/settings.json"), settings).unwrap();
+    });
+    let files = vec![w.job("G/a"), w.job("G/b")];
+    w.request(Request::RunSeries(Series {
+        files,
+        ask: false,
+        approved: std::collections::BTreeMap::new(),
+        parallel: true,
+        origin: Origin::User,
+    }));
+    w.until("both are running", |a| {
+        let running = a.tasks.iter().filter(|t| t.phase() == Phase::Running);
+        running.count() == 2
+    });
+    w.app().tasks.iter().for_each(|t| t.pause(true));
+    w.h.run_steps(2);
+    assert!(w.sees("2 running · "));
+    let bars = w.h.query_all_by_label_contains(" % · paused");
+    assert_eq!(bars.count(), 2);
+    w.shot("two-runs");
+    // The group shows it for its jobs if it is closed.
+    w.click("G");
+    assert!(!w.sees("G-a") && w.sees("2 running · "));
+    w.request(Request::Edit(w.job("G/a")));
+    w.shot("editor-symbol");
+    w.app().tasks.iter().for_each(|t| t.stop());
+    w.until("they have ended", |a| {
+        a.tasks.iter().all(|t| !t.is_active())
+    });
 }
 
 #[test]
@@ -1129,7 +1185,10 @@ fn settings() {
     let mut w = Window::new(|d| example(d, "a", |_| {}));
     w.click("Settings");
     w.shot("settings");
+    w.scroll_to("Keep their logs, too");
+    w.shot("settings-end");
     w.click("Keep their logs, too");
+    w.scroll_to("dark");
     w.click("Show the plan and ask before every run");
     w.click("dark");
     w.click("125 %");
@@ -1145,8 +1204,9 @@ fn settings() {
     assert_eq!(state.look.table_font, 20.0);
     assert!(state.confirm_run);
     // A folder that cannot be used is not saved.
+    w.scroll_to("Folder");
     w.type_into("Folder", "logs");
-    w.click("Appearance");
+    w.click("Successful runs");
     w.h.key_press(egui::Key::Escape);
     w.until("it is refused", |_| true);
     let saved = artsync_config::load_settings(&w.app().paths.settings_file()).unwrap();
@@ -1160,11 +1220,146 @@ fn settings() {
 }
 
 #[test]
+fn changing_a_whole_group() {
+    let mut w = Window::new(|d| {
+        example(d, "G/a", |_| {});
+        example(d, "G/sub/b", |j| j.enabled = false);
+        example(d, "H/c", |_| {});
+    });
+    w.request(series(vec![w.job("G/a")], false));
+    w.until("the run is in the history", |a| a.data.last_runs.len() == 1);
+    let menu = |w: &mut Window, group: &str, item: &str| {
+        w.h.get_by_label(group).click_secondary();
+        w.h.run_steps(3);
+        w.shot("group-menu-all");
+        w.click(item);
+    };
+    let enabled =
+        |w: &Window| ["G/a", "G/sub/b", "H/c"].map(|j| load_job(&w.job(j)).unwrap().enabled);
+    menu(&mut w, "G", "Disable all jobs");
+    assert_eq!(enabled(&w), [false, false, true]);
+    w.until("it is shown", |a| !a.data.tree.jobs[0].job.enabled);
+    menu(&mut w, "G", "Enable all jobs");
+    assert_eq!(enabled(&w), [true, true, true]);
+
+    menu(&mut w, "G", "Colors…");
+    w.click("Background: blue");
+    w.click("Text: orange");
+    w.shot("group-colors");
+    w.click("Save");
+    let g = |n: &str| vec![n.to_owned()];
+    w.until("the colors are read", |a| {
+        a.data
+            .tree
+            .colors(&["G".to_owned(), "sub".to_owned()])
+            .text
+            .is_some()
+    });
+    w.click("G-a");
+    w.h.get_by_label("G-a").click_secondary();
+    w.h.run_steps(3);
+    w.shot("job-menu");
+    w.click("Symbol…");
+    w.click("📷");
+    w.shot("job-symbol");
+    w.click("Save");
+    let icon = load_job(&w.job("G/a")).unwrap().icon.unwrap();
+    assert_eq!(icon.symbol, "📷");
+    w.until("the symbol is read", |a| {
+        a.data.tree.jobs[0].job.icon.is_some()
+    });
+    w.shot("jobs-colors");
+
+    w.app_mut().ui_state.closed_groups.insert("G/sub".into());
+    menu(&mut w, "G", "Rename…");
+    w.type_into("Group name", "X");
+    w.click("Rename");
+    // The text cursor may be at the start or the end.
+    let tree = load_tree(&w.path("config/jobs"));
+    let name = tree.folders.first().unwrap()[0].clone();
+    assert!(name == "GX" || name == "XG", "{name}");
+    assert!(tree.errors.is_empty() && tree.groups.contains_key(&g(&name)));
+    w.until("it is shown", |a| {
+        a.data.tree.folders.contains(&vec![name.clone()])
+    });
+    let file = w.job(&format!("{name}/a"));
+    let run = w.app().data.last_run(&file).expect("the last run is kept");
+    assert_eq!(run.job_id, format!("{name}/a"));
+    assert!(
+        w.app()
+            .ui_state
+            .closed_groups
+            .contains(&format!("{name}/sub"))
+    );
+
+    menu(&mut w, "H", "Collapse all groups");
+    assert!(!w.sees("H-c"));
+    menu(&mut w, "H", "Expand all groups");
+    assert!(w.sees("H-c"));
+}
+
+#[test]
+fn the_columns_fill_the_window() {
+    // Far wider than the window, as it happened with a large font.
+    let mut w = Window::new(|d| {
+        example(d, "a", |_| {});
+        fs::create_dir_all(d.join("config")).unwrap();
+        let state = r#"{"columns": {"jobs": [295, 278, 364, 185, 90, 125, 450]}}"#;
+        fs::write(d.join("config/ui-state.json"), state).unwrap();
+    });
+    let left = |w: &Window, name: &str| w.h.get_by_label(name).rect().left();
+    for width in [900.0, 1280.0, 2200.0] {
+        w.h.set_size(egui::vec2(width, 760.0));
+        w.h.run_steps(4);
+        // The last column has a share of 450 / 1787.
+        let share = (width - left(&w, "Status")) / width;
+        assert!((0.23..0.28).contains(&share), "{width}: {share}");
+        w.shot(&format!("jobs-{width}"));
+    }
+    // Dragging a line: the columns before it stay, the others make way.
+    let (source, target) = (left(&w, "Source"), left(&w, "Target"));
+    let from = egui::pos2(target - 5.0, w.h.get_by_label("Target").rect().center().y);
+    w.h.drag_at(from);
+    w.h.run_steps(2);
+    let to = from + egui::vec2(120.0, 0.0);
+    w.h.hover_at(to);
+    w.h.run_steps(2);
+    w.h.drop_at(to);
+    w.h.run_steps(4);
+    assert_eq!(left(&w, "Source"), source);
+    let moved = left(&w, "Target") - target;
+    assert!((110.0..130.0).contains(&moved), "{moved}");
+    assert!(left(&w, "Status") < 2100.0);
+}
+
+#[test]
+fn themes() {
+    let mut w = Window::new(|d| {
+        example(d, "G/a", |_| {});
+        example(d, "b", |_| {});
+    });
+    w.request(Request::Settings);
+    for (mode, palette) in [("dark", "Nord"), ("light", "Solarized"), ("dark", "Forest")] {
+        w.click(mode);
+        w.click(palette);
+        w.shot(&format!("settings-{palette}"));
+        w.click("Jobs");
+        w.click("b");
+        w.shot(&format!("jobs-{palette}"));
+        w.request(Request::Settings);
+    }
+    let look = &w.app().ui_state.look;
+    assert_eq!(look.palette, artsync_config::Palette::Forest);
+}
+
+#[test]
 fn every_symbol_is_in_the_fonts() {
     let w = Window::new(|_| {});
     let font = egui::FontId::proportional(14.0);
-    for i in crate::widgets::icon::ALL {
-        let has = w.h.ctx.fonts_mut(|f| f.has_glyphs(&font, i.0));
-        assert!(has, "{i:?}");
-    }
+    let buttons = crate::widgets::icon::ALL.map(|i| i.0);
+    let all = buttons.iter().chain(&crate::appearance::SYMBOLS);
+    let missing: Vec<_> = all
+        .filter(|i| !w.h.ctx.fonts_mut(|f| f.has_glyphs(&font, i)))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
 }

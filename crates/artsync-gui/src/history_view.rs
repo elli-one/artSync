@@ -139,7 +139,7 @@ impl HistoryView {
                     }
                 });
             });
-        keep_widths(state, "history", &widths);
+        keep_widths(ui, state, "history", &widths);
         if let Some(i) = clicked {
             self.problems = match &runs[i].log {
                 Some(l) => log::problems(l).map_err(|e| e.to_string()),

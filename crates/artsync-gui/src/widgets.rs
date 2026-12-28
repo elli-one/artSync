@@ -70,11 +70,19 @@ pub mod icon {
     pub const EXCLUDE: Icon = Icon("🚫", Tone::Bad);
     pub const FOLDER: Icon = Icon("🗀", Tone::Warn);
     pub const NEW_GROUP: Icon = Icon("📁", Tone::Warn);
+    pub const ENABLE: Icon = Icon("✔", Tone::Good);
+    pub const DISABLE: Icon = Icon("✖", Tone::Weak);
+    pub const COLORS: Icon = Icon("🎨", Tone::Change);
+    pub const SYMBOL: Icon = Icon("⭐", Tone::Warn);
+    pub const OPEN_ALL: Icon = Icon("⏷", Tone::Weak);
+    pub const CLOSE_ALL: Icon = Icon("⏵", Tone::Weak);
+    pub const LOGS: Icon = Icon("📄", Tone::Info);
 
     #[cfg(test)]
-    pub const ALL: [Icon; 21] = [
+    pub const ALL: [Icon; 28] = [
         COMPARE, RUN, STOP, PAUSE, EDIT, NEW, IMPORT, HISTORY, SETTINGS, COPY, MOVE, DELETE,
-        SOURCE, TARGET, SCHEDULE, SELECT, LEAVE_OUT, INCLUDE, EXCLUDE, FOLDER, NEW_GROUP,
+        SOURCE, TARGET, SCHEDULE, SELECT, LEAVE_OUT, INCLUDE, EXCLUDE, FOLDER, NEW_GROUP, ENABLE,
+        DISABLE, COLORS, SYMBOL, OPEN_ALL, CLOSE_ALL, LOGS,
     ];
 }
 
@@ -200,7 +208,55 @@ pub fn row_frame(row: &Response, look: &Look, is_selected: bool) {
         );
 }
 
-/// A table whose column widths are kept.
+/// The narrowest a column becomes so that the others fit.
+const MIN_COLUMN: f32 = 40.0;
+
+/// Stretches or shrinks columns so that they fill `total`. If the width of `changed` was set by
+/// the user, only those to the right of it make way, as long as that is possible.
+fn fit(widths: &[f32], total: f32, changed: Option<usize>) -> Vec<f32> {
+    let keep = changed.map_or(0, |i| i + 1);
+    let (left, right) = widths.split_at(keep);
+    let rest = total - left.iter().sum::<f32>();
+    if keep > 0 {
+        if right.is_empty() || rest < MIN_COLUMN * right.len() as f32 {
+            return fit(widths, total, None);
+        }
+        return [left, &fit(right, rest, None)].concat();
+    }
+    // Those that would become too narrow get the minimum, the others share what is left.
+    let mut narrow = vec![false; widths.len()];
+    loop {
+        let sum = |narrow: &[bool]| -> f32 {
+            let wide = widths.iter().zip(narrow).filter(|(_, n)| !**n);
+            wide.map(|(w, _)| w.max(1.0)).sum()
+        };
+        let fixed = narrow.iter().filter(|n| **n).count() as f32 * MIN_COLUMN;
+        let factor = (total - fixed).max(0.0) / sum(&narrow).max(1.0);
+        let new = |i: usize| widths[i].max(1.0) * factor;
+        let Some(i) = (0..widths.len()).find(|&i| !narrow[i] && new(i) < MIN_COLUMN) else {
+            let width = |i: usize| if narrow[i] { MIN_COLUMN } else { new(i) };
+            return (0..widths.len()).map(width).collect();
+        };
+        narrow[i] = true;
+    }
+}
+
+/// What is left for the contents of the columns of a table.
+fn width_for_columns(ui: &Ui, columns: usize) -> f32 {
+    let table = &ui.visuals().table;
+    let lines = ui.visuals().table_resize_stroke().width * (columns - 1) as f32;
+    ui.available_rect_before_wrap().width()
+        - 2.0 * table.outer_stroke.width
+        - ui.spacing().scroll.allocated_width()
+        - table.cell_margin.sum().x * columns as f32
+        - lines
+}
+
+fn fitted_id(view: &str) -> egui::Id {
+    egui::Id::unique(("fitted columns", view.to_owned()))
+}
+
+/// A table that is as wide as the window. The proportions of the columns are kept.
 pub fn table<'a>(
     ui: &'a mut Ui,
     state: &UiState,
@@ -212,28 +268,44 @@ pub fn table<'a>(
         .get(view)
         .filter(|w| w.len() == defaults.len());
     let widths = saved.map_or(defaults, Vec::as_slice);
+    let widths = fit(widths, width_for_columns(ui, widths.len()), None);
+    let before: Option<Vec<f32>> = ui.data_mut(|d| {
+        let before = d.get_temp(fitted_id(view));
+        d.insert_temp(fitted_id(view), widths.clone());
+        before
+    });
     let mut t = TableBuilder::new(ui)
         .id_salt(view)
         .striped(!state.look.row_frames)
         .auto_shrink(false)
         .sense(egui::Sense::click())
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
-    for w in widths {
+    if before.is_some_and(|b| b != widths) {
+        // Otherwise, it would keep the widths it had before.
+        t.reset();
+    }
+    for (i, w) in widths.iter().enumerate() {
         t = t.column(
             Column::initial(*w)
                 .at_least(30.0)
                 .clip(true)
-                .resizable(true),
+                // There is nothing to the right of the last one that could make way.
+                .resizable(i + 1 < widths.len()),
         );
     }
     t
 }
 
-pub fn keep_widths(state: &mut UiState, view: &str, widths: &[f32]) {
-    // Whole numbers: the file is only written if something changed.
-    let widths: Vec<f32> = widths.iter().map(|w| w.round()).collect();
-    if state.columns.get(view) != Some(&widths) {
+/// Takes over the widths of the columns if the user has changed them.
+pub fn keep_widths(ui: &Ui, state: &mut UiState, view: &str, widths: &[f32]) {
+    let Some(fitted) = ui.data(|d| d.get_temp::<Vec<f32>>(fitted_id(view))) else {
+        return;
+    };
+    let differs = |(a, b): (&f32, &f32)| (a - b).abs() > 0.5;
+    if let Some(i) = widths.iter().zip(&fitted).position(differs) {
+        let widths = fit(widths, fitted.iter().sum(), Some(i));
         state.columns.insert(view.to_owned(), widths);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -289,4 +361,32 @@ pub fn count(n: usize, what: &str) -> String {
 
 pub fn count_of(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_fill_the_table() {
+        let fills = |w: &[f32], total: f32| (w.iter().sum::<f32>() - total).abs() < 2.0;
+        let fit = |w: &[f32], total, changed| -> Vec<f32> {
+            let w = super::fit(w, total, changed);
+            w.iter().map(|w| w.round()).collect()
+        };
+        let w = [100.0, 200.0, 300.0];
+        assert_eq!(fit(&w, 1200.0, None), [200.0, 400.0, 600.0]);
+        // The first one is not made too narrow.
+        assert_eq!(fit(&w, 190.0, None), [40.0, 60.0, 90.0]);
+        assert_eq!(fit(&w, 50.0, None), [MIN_COLUMN; 3]);
+        // The user has dragged the second one: the first one stays as it is.
+        let new = fit(&[100.0, 400.0, 300.0], 600.0, Some(1));
+        assert_eq!(new, [100.0, 400.0, 100.0]);
+        // Too far.
+        let new = fit(&[100.0, 900.0, 300.0], 600.0, Some(1));
+        assert!(fills(&new, 600.0));
+        assert!(new.iter().all(|w| *w >= MIN_COLUMN));
+        let new = fit(&[100.0, 200.0, 500.0], 600.0, Some(2));
+        assert!(fills(&new, 600.0));
+    }
 }

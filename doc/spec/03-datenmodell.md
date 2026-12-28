@@ -123,7 +123,9 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
   (`order`: Jobs und Untergruppen; was fehlt, folgt alphabetisch, Jobs vor Untergruppen).
   Dazu `run_sequential` (Standard `true`; sonst laufen Jobs mit verschiedenen Ziel-Datenträgern
   gleichzeitig) und `schedule`, der Zeitplan für alle aktivierten Jobs der Gruppe samt
-  Untergruppen.
+  Untergruppen. `background` und `text` färben die Jobs der Gruppe in der Jobliste (`red`, `orange`,
+  `yellow`, `green`, `teal`, `blue`, `purple`, `pink`, `gray`); Untergruppen erben, was sie nicht setzen.
+- `icon` eines Jobs (optional): `{"symbol": "📷", "color": "blue"}`, steht in der Jobliste vor dem Namen.
 - Hat ein Job dieselbe ID wie eine Gruppe, meint `Gruppe/` die Gruppe.
 - Jede Job-Datei trägt `format_version`, damit spätere Formatänderungen migriert werden können.
 

@@ -7,10 +7,11 @@ use artsync_config::{
 };
 use artsync_core::names::{show, visible};
 use artsync_core::session::Env;
-use eframe::egui::{self, DragValue, Slider, Ui};
+use eframe::egui::{self, DragValue, RichText, Slider, Ui};
 
 use crate::app::Request;
-use crate::widgets::{self, FolderDialog, Tone, colored};
+use crate::appearance::{PALETTES, palette_tile};
+use crate::widgets::{self, FolderDialog, Icon, Tone, colored, icon};
 
 pub struct SettingsView {
     settings: Settings,
@@ -50,36 +51,42 @@ impl SettingsView {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                ui.heading("Settings");
-                ui.label(colored(ui, Tone::Weak, "Changes apply at once."));
-                if let Some(e) = &self.error {
-                    ui.label(colored(ui, Tone::Bad, visible(e)));
-                }
-                ui.add_space(6.0);
-                section(ui, "Appearance", |ui| look(ui, &mut state.look));
-                section(ui, "Running jobs", |ui| {
-                    ui.label("Before a run");
-                    ui.checkbox(
-                        &mut state.confirm_run,
-                        "Show the plan and ask before every run",
-                    )
-                    .on_hover_text(
-                        "Otherwise, a job starts at once. You are only asked if a safety rule \
-                             is violated, e.g. too many deletions or not enough space.",
-                    );
-                    ui.end_row();
-                    if !self.is_broken {
-                        self.queue(ui);
+                centered(ui, |ui| {
+                    ui.add_space(8.0);
+                    ui.heading("Settings");
+                    ui.label(colored(ui, Tone::Weak, "Changes apply at once."));
+                    if let Some(e) = &self.error {
+                        ui.label(colored(ui, Tone::Bad, visible(e)));
                     }
-                });
-                if !self.is_broken {
-                    section(ui, "Logs", |ui| self.logs(ui, paths));
-                }
-                ui.label(colored(
-                    ui,
-                    Tone::Weak,
-                    format!("Stored in {}", show(&paths.config_dir)),
-                ));
+                    ui.add_space(6.0);
+                    section(ui, icon::COLORS, "Appearance", |ui| {
+                        look(ui, &mut state.look)
+                    });
+                    section(ui, icon::RUN, "Running jobs", |ui| {
+                        name(
+                            ui,
+                            "Before a run",
+                            "Without this, you are only asked if a safety rule is violated",
+                        );
+                        ui.checkbox(
+                            &mut state.confirm_run,
+                            "Show the plan and ask before every run",
+                        )
+                        .on_hover_text("E.g. too many deletions or not enough space");
+                        ui.end_row();
+                        if !self.is_broken {
+                            self.queue(ui);
+                        }
+                    });
+                    if !self.is_broken {
+                        section(ui, icon::LOGS, "Logs", |ui| self.logs(ui, paths));
+                    }
+                    ui.label(colored(
+                        ui,
+                        Tone::Weak,
+                        format!("Stored in {}", show(&paths.config_dir)),
+                    ));
+                })
             });
         self.save(ui, paths, requests);
     }
@@ -94,17 +101,15 @@ impl SettingsView {
             ),
             (
                 "Jobs per target device",
-                "With a target on the same disk or server. More than one is usually slower.",
+                "On the same disk or server; more than one is usually slower",
                 &mut q.per_device,
             ),
         ] {
-            let l = ui.label(label);
-            ui.add(DragValue::new(value).range(1..=32))
-                .on_hover_text(hint)
-                .labelled_by(l.id);
+            let l = name(ui, label, hint);
+            ui.add(DragValue::new(value).range(1..=32)).labelled_by(l);
             ui.end_row();
         }
-        let l = ui.label("Notifications");
+        let l = name(ui, "Notifications", "For runs of the service");
         let names = [
             (Notifications::Never, "never"),
             (Notifications::Problems, "only problems"),
@@ -120,8 +125,7 @@ impl SettingsView {
                 }
             })
             .response
-            .on_hover_text("For runs of the service")
-            .labelled_by(l.id);
+            .labelled_by(l);
         ui.end_row();
     }
 
@@ -130,14 +134,14 @@ impl SettingsView {
             self.logs_dir = p.to_string_lossy().into_owned();
         }
         let default = paths.logs_dir(&Settings::default());
-        let l = ui.label("Folder");
+        let l = name(ui, "Folder", "");
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.logs_dir)
                     .hint_text(show(&default))
                     .desired_width(320.0),
             )
-            .labelled_by(l.id);
+            .labelled_by(l);
             if ui.button("Browse…").clicked() {
                 let start = paths.logs_dir(&self.settings);
                 self.browse.open(&start, ui.ctx());
@@ -150,13 +154,12 @@ impl SettingsView {
         let logs = &mut self.settings.logs;
         let dir = self.logs_dir.trim();
         logs.dir = (!dir.is_empty()).then(|| PathBuf::from(dir));
-        ui.label("Successful runs");
+        name(ui, "Successful runs", "");
         ui.checkbox(&mut logs.keep_successful, "Keep their logs, too");
         ui.end_row();
-        let l = ui.label("Delete logs after");
+        let l = name(ui, "Delete logs after", "0 keeps them forever");
         ui.add(DragValue::new(&mut logs.keep_days).suffix(" days"))
-            .on_hover_text("0 keeps them forever")
-            .labelled_by(l.id);
+            .labelled_by(l);
         ui.end_row();
     }
 
@@ -196,25 +199,59 @@ impl SettingsView {
     }
 }
 
-fn section(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) {
+/// The part in the middle: long lines are hard to read, and settings far from their names, too.
+fn centered(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    const WIDTH: f32 = 760.0;
+    let mut rect = ui.available_rect_before_wrap();
+    let width = rect.width().min(WIDTH);
+    rect.min.x += ((rect.width() - width) / 2.0).round();
+    rect.max.x = rect.min.x + width;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), contents);
+}
+
+fn section(ui: &mut Ui, icon: Icon, title: &str, contents: impl FnOnce(&mut Ui)) {
     egui::Frame::group(ui.style())
-        .inner_margin(12.0)
-        .corner_radius(6.0)
+        .fill(ui.visuals().faint_bg_color)
+        .inner_margin(16.0)
+        .corner_radius(10.0)
         .show(ui, |ui| {
-            ui.set_width(ui.available_width().min(680.0));
-            ui.strong(title);
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(icon.text(ui).size(18.0));
+                ui.label(RichText::new(title).strong().size(16.0));
+            });
+            ui.separator();
             ui.add_space(4.0);
             egui::Grid::new(title)
                 .num_columns(2)
-                .min_col_width(170.0)
-                .spacing([12.0, 8.0])
+                .min_col_width(NAMES)
+                .max_col_width(ui.available_width() - NAMES)
+                .spacing([20.0, 14.0])
                 .show(ui, contents);
         });
-    ui.add_space(8.0);
+    ui.add_space(12.0);
+}
+
+/// Width of the names of the settings.
+const NAMES: f32 = 230.0;
+
+/// The name of a setting, with an explanation below.
+fn name(ui: &mut Ui, text: &str, hint: &str) -> egui::Id {
+    ui.vertical(|ui| {
+        ui.set_width(NAMES);
+        ui.spacing_mut().item_spacing.y = 1.0;
+        let l = ui.label(text);
+        if !hint.is_empty() {
+            let hint = colored(ui, Tone::Weak, hint).small();
+            ui.add(egui::Label::new(hint).wrap());
+        }
+        l.id
+    })
+    .inner
 }
 
 fn look(ui: &mut Ui, look: &mut Look) {
-    ui.label("Colors");
+    name(ui, "Brightness", "");
     ui.horizontal(|ui| {
         for (v, text) in [
             (Theme::System, "like the system"),
@@ -225,20 +262,32 @@ fn look(ui: &mut Ui, look: &mut Look) {
         }
     });
     ui.end_row();
-    let l = ui.label("Font size of the tables");
+    name(ui, "Theme", "Each has a light and a dark version");
+    // The row has to be as high as the tiles.
+    ui.vertical(|ui| {
+        ui.horizontal_top(|ui| {
+            for (p, text) in PALETTES {
+                if palette_tile(ui, p, text, look.palette == p).clicked() {
+                    look.palette = p;
+                }
+            }
+        });
+    });
+    ui.end_row();
+    let l = name(ui, "Font size of the tables", "");
     ui.add(Slider::new(&mut look.table_font, Look::TABLE_FONT).step_by(0.5))
-        .labelled_by(l.id);
+        .labelled_by(l);
     ui.end_row();
-    let l = ui.label("Height of the rows");
+    let l = name(ui, "Height of the rows", "Added to the height of the text");
     ui.add(Slider::new(&mut look.row_space, Look::ROW_SPACE).step_by(1.0))
-        .on_hover_text("Added to the height of the text")
-        .labelled_by(l.id);
+        .labelled_by(l);
     ui.end_row();
-    ui.label("Rows");
+    name(ui, "Rows", "");
     ui.checkbox(&mut look.row_frames, "Draw a frame around each row");
     ui.end_row();
-    ui.label("Size of everything");
+    name(ui, "Size of everything", "");
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
         // Not a slider: it would move away under the pointer.
         for z in [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0] {
             ui.selectable_value(&mut look.zoom, z, format!("{:.0} %", z * 100.0));

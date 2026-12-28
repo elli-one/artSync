@@ -14,6 +14,7 @@ use artsync_core::task::{Choice, Done, Notify, Phase, Task};
 use artsync_daemon::client::{Client, ServiceState};
 use eframe::egui::{self, RichText, Ui};
 
+use crate::appearance;
 use crate::data::{Data, Watcher};
 use crate::editor::Editor;
 use crate::history_view::HistoryView;
@@ -334,6 +335,25 @@ impl App {
         }
     }
 
+    /// The tabs, and on the right the version.
+    fn header(&mut self, ui: &mut Ui) {
+        const VERSION: &str = concat!("artsync ", env!("CARGO_PKG_VERSION"));
+        ui.horizontal_top(|ui| {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let text = ui
+                .painter()
+                .layout_no_wrap(VERSION.into(), font, egui::Color32::GRAY);
+            let width = ui.available_width() - text.size().x - 2.0 * ui.spacing().item_spacing.x;
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                self.tab_bar(ui);
+            });
+            // In line with the tabs.
+            let size = egui::vec2(text.size().x, ui.spacing().interact_size.y);
+            ui.add_sized(size, egui::Label::new(colored(ui, Tone::Weak, VERSION)));
+        });
+    }
+
     fn tab_bar(&mut self, ui: &mut Ui) {
         let mut close = None;
         ui.horizontal_wrapped(|ui| {
@@ -552,6 +572,9 @@ impl App {
             Theme::Light => egui::ThemePreference::Light,
             Theme::Dark => egui::ThemePreference::Dark,
         });
+        for (theme, dark) in [(egui::Theme::Dark, true), (egui::Theme::Light, false)] {
+            ctx.set_visuals_of(theme, appearance::visuals(look.palette, dark));
+        }
         ctx.set_zoom_factor(look.zoom);
         self.look = Some(look.clone());
     }
@@ -572,7 +595,7 @@ impl App {
         if self.active_tasks().next().is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
+        egui::Panel::top("tabs").show(ui, |ui| self.header(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let mut requests = Vec::new();
         let has_service = self.client.is_connected();

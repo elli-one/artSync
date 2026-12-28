@@ -3,19 +3,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use artsync_config::{
-    JobEntry, OnConnect, Paths, UiState, change_group, create_group, create_job, is_valid_name,
-    job_file, move_job, remove_group, remove_job,
+    Color, GroupColors, Job, JobEntry, JobIcon, OnConnect, Paths, UiState, change_group,
+    create_group, create_job, is_valid_name, job_file, load_job, move_job, remove_group,
+    remove_job, rename_group, save_job,
 };
 use artsync_core::engine::Series;
 use artsync_core::format::human_bytes;
+use artsync_core::history;
 use artsync_core::names::{show, visible};
 use artsync_core::task::{Done, Origin, Phase, Task};
 use eframe::egui::{self, RichText, Ui};
 
 use crate::app::{App, Request};
+use crate::appearance::{color_picker, icon_picker, icon_text, rgb, row_fill};
 use crate::data::{Data, TargetState};
 use crate::schedule_form::ScheduleForm;
 use crate::widgets::{
@@ -76,6 +78,21 @@ enum Dialog {
         group: Vec<String>,
         error: Option<String>,
     },
+    RenameGroup {
+        group: Vec<String>,
+        name: String,
+        error: Option<String>,
+    },
+    Colors {
+        group: Vec<String>,
+        background: Option<Color>,
+        text: Option<Color>,
+        error: Option<String>,
+    },
+    Icon {
+        files: Vec<PathBuf>,
+        icon: Option<JobIcon>,
+    },
 }
 
 enum Row<'a> {
@@ -129,7 +146,7 @@ impl JobList {
         } else {
             self.table(ui, data, tasks, state, requests);
         }
-        self.dialogs(ui.ctx(), data, paths, requests);
+        self.dialogs(ui.ctx(), data, tasks, paths, state, requests);
     }
 
     fn toolbar(
@@ -293,6 +310,8 @@ impl JobList {
             .collect();
         let mut widths = Vec::new();
         let mut toggle = None;
+        let mut closed_groups = None;
+        let dark = ui.visuals().dark_mode;
         let mut sort = None;
         let look = state.look.clone();
         let row_height = widgets::table_style(ui, &look);
@@ -324,21 +343,30 @@ impl JobList {
                     Row::Group { path, jobs } => {
                         let id = path.join("/");
                         let is_closed = state.closed_groups.contains(&id);
+                        let colors = data.tree.colors(path);
+                        let mut background = None;
                         row.col(|ui| {
+                            background = Some(reserve_background(ui));
                             ui.add_space((path.len() as f32 - 1.0) * 16.0);
                             let arrow = if is_closed { "⏵" } else { "⏷" };
                             let name = path.last().map_or("", String::as_str);
                             ui.label(arrow);
                             ui.label(icon::FOLDER.text(ui));
-                            cell(ui, RichText::new(visible(name)).strong());
+                            let mut name = RichText::new(visible(name)).strong();
+                            if let Some(c) = colors.text {
+                                name = name.color(rgb(c, dark));
+                            }
+                            cell(ui, name);
                         });
                         row.col(|ui| {
                             cell(ui, colored(ui, Tone::Weak, widgets::count(*jobs, "job")));
                         });
-                        for _ in 2..COLUMNS.len() {
+                        for _ in 3..COLUMNS.len() {
                             row.col(|_| {});
                         }
+                        row.col(|ui| group_state(ui, path, data, &shown));
                         let r = row.response();
+                        paint_background(background, &r, colors, dark, false);
                         widgets::row_frame(&r, &look, false);
                         if r.clicked() {
                             toggle = Some(id.clone());
@@ -375,6 +403,40 @@ impl JobList {
                                 requests.push(Request::History(Some(format!("{id}/"))));
                             }
                             ui.separator();
+                            let is_on = |on: bool| members.iter().any(|e| e.job.enabled == on);
+                            for (on, icon, text) in [
+                                (true, icon::ENABLE, "Enable all jobs"),
+                                (false, icon::DISABLE, "Disable all jobs"),
+                            ] {
+                                if button_if(ui, is_on(!on), icon, text).clicked() {
+                                    enable(&members, on, requests);
+                                }
+                            }
+                            ui.separator();
+                            if button(ui, icon::OPEN_ALL, "Expand all groups").clicked() {
+                                closed_groups = Some(BTreeSet::new());
+                            }
+                            if button(ui, icon::CLOSE_ALL, "Collapse all groups").clicked() {
+                                let all = data.tree.folders.iter().map(|f| f.join("/"));
+                                closed_groups = Some(all.collect());
+                            }
+                            ui.separator();
+                            if button(ui, icon::COLORS, "Colors…").clicked() {
+                                let own = data.tree.groups.get(path);
+                                self.dialog = Some(Dialog::Colors {
+                                    group: path.clone(),
+                                    background: own.and_then(|g| g.background),
+                                    text: own.and_then(|g| g.text),
+                                    error: None,
+                                });
+                            }
+                            if button(ui, icon::EDIT, "Rename…").clicked() {
+                                self.dialog = Some(Dialog::RenameGroup {
+                                    group: path.clone(),
+                                    name: path.last().cloned().unwrap_or_default(),
+                                    error: None,
+                                });
+                            }
                             let is_below =
                                 |f: &Vec<String>| f.len() > path.len() && f.starts_with(path);
                             let is_empty = !has_jobs && !data.tree.folders.iter().any(is_below);
@@ -389,10 +451,14 @@ impl JobList {
                         });
                     }
                     Row::Job(e) => {
-                        row.set_selected(self.selected.contains(&e.path));
-                        job_row(&mut row, e, &shown[e.path.as_path()], data);
+                        let is_selected = self.selected.contains(&e.path);
+                        row.set_selected(is_selected);
+                        let colors = data.tree.colors(&e.group);
+                        let background =
+                            job_row(&mut row, e, &shown[e.path.as_path()], data, colors);
                         let r = row.response();
-                        widgets::row_frame(&r, &look, self.selected.contains(&e.path));
+                        paint_background(background, &r, colors, dark, is_selected);
+                        widgets::row_frame(&r, &look, is_selected);
                         if r.double_clicked() {
                             requests.push(Request::Show(e.path.clone()));
                         } else if r.clicked() {
@@ -407,11 +473,14 @@ impl JobList {
                     }
                 });
             });
-        keep_widths(state, "jobs", &widths);
+        keep_widths(ui, state, "jobs", &widths);
         if let Some(id) = toggle
             && !state.closed_groups.remove(&id)
         {
             state.closed_groups.insert(id);
+        }
+        if let Some(c) = closed_groups {
+            state.closed_groups = c;
         }
         if let Some(name) = sort {
             // Ascending, descending, order of the groups.
@@ -462,6 +531,20 @@ impl JobList {
                 self.series(&selected, "Run the selected jobs", false);
             }
             ui.separator();
+            let is_on = |on: bool| selected.iter().any(|e| e.job.enabled == on);
+            if button_if(ui, is_on(false), icon::ENABLE, "Enable the selected jobs").clicked() {
+                enable(&selected, true, requests);
+            }
+            if button_if(ui, is_on(true), icon::DISABLE, "Disable the selected jobs").clicked() {
+                enable(&selected, false, requests);
+            }
+            if button(ui, icon::SYMBOL, "Symbol…").clicked() {
+                self.dialog = Some(Dialog::Icon {
+                    files: selected.iter().map(|e| e.path.clone()).collect(),
+                    icon: e.job.icon.clone(),
+                });
+            }
+            ui.separator();
             if button(ui, icon::DELETE, "Delete the selected jobs…").clicked() {
                 self.dialog = Some(Dialog::Delete(self.selected.iter().cloned().collect()));
             }
@@ -479,6 +562,20 @@ impl JobList {
         ui.separator();
         if button(ui, icon::EDIT, "Edit").clicked() {
             requests.push(Request::Edit(file()));
+        }
+        let (icon, text) = if e.job.enabled {
+            (icon::DISABLE, "Disable")
+        } else {
+            (icon::ENABLE, "Enable")
+        };
+        if button(ui, icon, text).clicked() {
+            enable(&[e], !e.job.enabled, requests);
+        }
+        if button(ui, icon::SYMBOL, "Symbol…").clicked() {
+            self.dialog = Some(Dialog::Icon {
+                files: vec![file()],
+                icon: e.job.icon.clone(),
+            });
         }
         if button(ui, icon::COPY, "Duplicate…").clicked() {
             self.dialog = Some(Dialog::Move {
@@ -517,7 +614,9 @@ impl JobList {
         &mut self,
         ctx: &egui::Context,
         data: &Data,
+        tasks: &[Arc<Task>],
         paths: &Paths,
+        state: &mut UiState,
         requests: &mut Vec<Request>,
     ) {
         let Some(mut dialog) = self.dialog.take() else {
@@ -535,6 +634,11 @@ impl JobList {
                 Dialog::DeleteGroup { group, error } => {
                     delete_group_dialog(ui, group, error, paths, requests)
                 }
+                Dialog::RenameGroup { .. } => {
+                    rename_group_dialog(ui, &mut dialog, tasks, paths, state, requests)
+                }
+                Dialog::Colors { .. } => colors_dialog(ui, &mut dialog, paths, requests),
+                Dialog::Icon { files, icon } => icon_dialog(ui, files, icon, requests),
             };
         });
         if !close && !r.should_close() {
@@ -661,9 +765,113 @@ fn place_of(rows: &[Row<'_>], group: &[String]) -> usize {
     rows.iter().position(is_later).unwrap_or_else(end)
 }
 
-fn job_row(row: &mut egui_extras::TableRow<'_, '_>, e: &JobEntry, s: &Shown, data: &Data) {
+/// Enables or disables jobs in their files as they are now.
+fn enable(jobs: &[&JobEntry], on: bool, requests: &mut Vec<Request>) {
+    let files = jobs.iter().filter(|e| e.job.enabled != on);
+    change_jobs(files.map(|e| e.path.as_path()), requests, |j| {
+        j.enabled = on;
+    });
+}
+
+fn change_jobs<'a>(
+    files: impl Iterator<Item = &'a Path>,
+    requests: &mut Vec<Request>,
+    change: impl Fn(&mut Job),
+) {
+    let mut errors = Vec::new();
+    for f in files {
+        let changed = load_job(f).and_then(|mut job| {
+            change(&mut job);
+            save_job(f, &job)
+        });
+        errors.extend(changed.err().map(|e| e.to_string()));
+    }
+    if !errors.is_empty() {
+        requests.push(Request::Error(errors.join("\n")));
+    }
+    requests.push(Request::Refresh);
+}
+
+/// A place in the first cell for the background, which has to be below the text. The size of
+/// the row is only known at its end.
+fn reserve_background(ui: &Ui) -> (egui::Painter, egui::layers::ShapeIdx) {
+    let idx = ui.painter().add(egui::Shape::Noop);
+    (ui.painter().clone(), idx)
+}
+
+fn paint_background(
+    reserved: Option<(egui::Painter, egui::layers::ShapeIdx)>,
+    row: &egui::Response,
+    colors: GroupColors,
+    dark: bool,
+    is_selected: bool,
+) {
+    if let Some(c) = colors.background
+        && let Some((mut painter, idx)) = reserved
+        && !is_selected
+        && !row.hovered()
+    {
+        let rect = row.rect.shrink2(egui::vec2(1.0, 1.5));
+        let shape = egui::Shape::rect_filled(rect, 5.0, row_fill(c, dark));
+        // Not only the first cell, to which the painter belongs.
+        painter.set_clip_rect(row.interact_rect);
+        painter.set(idx, shape);
+    }
+}
+
+/// What the jobs of a group are doing, also if they are not shown.
+fn group_state(ui: &mut Ui, group: &[String], data: &Data, shown: &BTreeMap<&Path, Shown>) {
+    let members = data.tree.jobs.iter().filter(|e| e.group.starts_with(group));
+    let active: Vec<_> = members
+        .filter_map(|e| shown[e.path.as_path()].task.as_ref())
+        .filter(|t| t.is_active())
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    if active.iter().any(|t| t.phase() == Phase::Asking) {
+        cell(ui, colored(ui, Tone::Warn, "waiting for you"));
+        return;
+    }
+    let running = active.iter().filter(|t| t.phase() == Phase::Running);
+    let running: Vec<f32> = running
+        .filter_map(|t| t.progress())
+        .map(|p| p.fraction())
+        .collect();
+    if running.is_empty() {
+        cell(ui, format!("{} in progress", active.len()));
+        return;
+    }
+    let mean = running.iter().sum::<f32>() / running.len() as f32;
+    let text = format!(
+        "{} running · {:.0} %",
+        running.len(),
+        (mean * 100.0).floor()
+    );
+    ui.add(egui::ProgressBar::new(mean).text(text));
+}
+
+/// Returns the place for the background.
+fn job_row(
+    row: &mut egui_extras::TableRow<'_, '_>,
+    e: &JobEntry,
+    s: &Shown,
+    data: &Data,
+    colors: GroupColors,
+) -> Option<(egui::Painter, egui::layers::ShapeIdx)> {
+    let mut background = None;
+    // Disabled jobs stay weak.
+    let color = colors.text.filter(|_| e.job.enabled);
     row.col(|ui| {
+        background = Some(reserve_background(ui));
         ui.add_space(e.group.len() as f32 * 16.0 + 4.0);
+        if let Some(i) = &e.job.icon {
+            ui.label(icon_text(ui, i, color));
+        }
+        if let Some(c) = color {
+            let c = rgb(c, ui.visuals().dark_mode);
+            ui.visuals_mut().override_text_color = Some(c);
+        }
         let name = visible(&e.job.name);
         if e.job.enabled {
             cell(ui, name);
@@ -724,6 +932,7 @@ fn job_row(row: &mut egui_extras::TableRow<'_, '_>, e: &JobEntry, s: &Shown, dat
             task_state(ui, t);
         }
     });
+    background
 }
 
 /// What a task is doing, in one line.
@@ -748,21 +957,29 @@ fn task_state(ui: &mut Ui, t: &Task) {
         (Phase::Asking, _) => {
             cell(ui, colored(ui, Tone::Warn, "waiting for you"));
         }
-        (Phase::Running, _) if s.paused.is_some() => {
+        (Phase::Running, progress) if s.paused.is_some() => {
             let full = s.paused != Some(artsync_core::exec::PauseReason::User);
             let text = if full {
                 "paused (target full)"
             } else {
                 "paused"
             };
-            cell(ui, colored(ui, Tone::Warn, text));
+            match progress {
+                Some(p) => {
+                    let text = format!("{} % · {text}", p.percent());
+                    let text = colored(ui, Tone::Warn, text);
+                    ui.add(egui::ProgressBar::new(p.fraction()).text(text));
+                }
+                None => {
+                    cell(ui, colored(ui, Tone::Warn, text));
+                }
+            }
         }
         (Phase::Running, Some(p)) => {
-            let is_syncing = (s.run.as_ref()).is_some_and(|r| r.syncing.load(Ordering::Relaxed));
-            let text = if is_syncing {
+            let text = if p.is_finishing {
                 "writing to the device".to_owned()
             } else {
-                format!("{}/s", human_bytes(p.rate as u64))
+                format!("{} % · {}/s", p.percent(), human_bytes(p.rate as u64))
             };
             ui.add(egui::ProgressBar::new(p.fraction()).text(text));
         }
@@ -1178,6 +1395,170 @@ fn delete_group_dialog(
                 }
                 Err(e) => *error = Some(e.to_string()),
             }
+        }
+        ui.button("Cancel").clicked()
+    })
+    .inner
+}
+
+fn rename_group_dialog(
+    ui: &mut Ui,
+    d: &mut Dialog,
+    tasks: &[Arc<Task>],
+    paths: &Paths,
+    state: &mut UiState,
+    requests: &mut Vec<Request>,
+) -> bool {
+    let Dialog::RenameGroup { group, name, error } = d else {
+        return true;
+    };
+    ui.heading("Rename the group");
+    ui.label("Its jobs, their history and its schedule are kept.");
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let l = ui.label("Group name");
+        let r = ui.text_edit_singleline(name).labelled_by(l.id);
+        if ui.memory(|m| m.focused().is_none()) {
+            r.request_focus();
+        }
+    });
+    if let Some(e) = error {
+        ui.label(colored(ui, Tone::Bad, visible(e)));
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button("Rename").clicked() {
+            match rename(paths, group, name.trim(), tasks, state) {
+                Ok(warning) => {
+                    requests.extend(warning.map(Request::Error));
+                    requests.push(Request::Refresh);
+                    return true;
+                }
+                Err(e) => *error = Some(e),
+            }
+        }
+        ui.button("Cancel").clicked()
+    })
+    .inner
+}
+
+/// Renames a group everywhere. Returns what did not work afterwards.
+fn rename(
+    paths: &Paths,
+    group: &[String],
+    name: &str,
+    tasks: &[Arc<Task>],
+    state: &mut UiState,
+) -> Result<Option<String>, String> {
+    if !is_valid_name(name) {
+        return Err(format!("{name:?} cannot be used as a name"));
+    }
+    let folder = |g: &[String]| {
+        let mut p = paths.jobs_dir();
+        p.extend(g);
+        std::fs::canonicalize(&p).unwrap_or(p)
+    };
+    let from = folder(group);
+    // The history of a run refers to the job file.
+    let is_busy = |t: &Arc<Task>| t.is_active() && t.job.file.starts_with(&from);
+    if tasks.iter().any(is_busy) {
+        return Err("a job of the group is in progress".into());
+    }
+    let renamed = rename_group(&paths.jobs_dir(), group, name).map_err(|e| e.to_string())?;
+    let (old, new) = (group.join("/"), renamed.join("/"));
+    let id = |i: &str| match i.strip_prefix(&old) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{new}{rest}"),
+        _ => i.to_owned(),
+    };
+    state.closed_groups = state.closed_groups.iter().map(|g| id(g)).collect();
+    let hidden = std::mem::take(&mut state.hidden);
+    state.hidden = hidden.into_iter().map(|(j, h)| (id(&j), h)).collect();
+    let history = history::rename_group(
+        &paths.history_file(),
+        (&from, &old),
+        (&folder(&renamed), &new),
+    );
+    Ok(history.err().map(|e| {
+        format!("The group was renamed, but its earlier runs keep the old name in the history: {e}")
+    }))
+}
+
+fn colors_dialog(ui: &mut Ui, d: &mut Dialog, paths: &Paths, requests: &mut Vec<Request>) -> bool {
+    let Dialog::Colors {
+        group,
+        background,
+        text,
+        error,
+    } = d
+    else {
+        return true;
+    };
+    ui.heading(format!("Colors of the group {}", visible(&group.join("/"))));
+    ui.label("For all jobs of the group, also in groups within it that have no own colors.");
+    ui.add_space(6.0);
+    egui::Grid::new("colors")
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| {
+            ui.label("Background");
+            color_picker(ui, "Background", "none", background);
+            ui.end_row();
+            ui.label("Text");
+            color_picker(ui, "Text", "none", text);
+            ui.end_row();
+            ui.label("Example");
+            let dark = ui.visuals().dark_mode;
+            let fill = background.map_or(egui::Color32::TRANSPARENT, |c| row_fill(c, dark));
+            egui::Frame::group(ui.style()).fill(fill).show(ui, |ui| {
+                let mut example = RichText::new("Name of a job");
+                if let Some(c) = text {
+                    example = example.color(rgb(*c, dark));
+                }
+                ui.label(example);
+            });
+            ui.end_row();
+        });
+    if let Some(e) = error {
+        ui.label(colored(ui, Tone::Bad, visible(e)));
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button("Save").clicked() {
+            let saved = change_group(&paths.jobs_dir(), group, |g| {
+                g.background = *background;
+                g.text = *text;
+            });
+            match saved {
+                Ok(()) => {
+                    requests.push(Request::Refresh);
+                    return true;
+                }
+                Err(e) => *error = Some(e.to_string()),
+            }
+        }
+        ui.button("Cancel").clicked()
+    })
+    .inner
+}
+
+fn icon_dialog(
+    ui: &mut Ui,
+    files: &[PathBuf],
+    icon: &mut Option<JobIcon>,
+    requests: &mut Vec<Request>,
+) -> bool {
+    ui.heading(match files.len() {
+        1 => "Symbol of the job".to_owned(),
+        n => format!("Symbol of {n} jobs"),
+    });
+    icon_picker(ui, icon);
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button("Save").clicked() {
+            change_jobs(files.iter().map(PathBuf::as_path), requests, |j| {
+                j.icon.clone_from(icon);
+            });
+            return true;
         }
         ui.button("Cancel").clicked()
     })

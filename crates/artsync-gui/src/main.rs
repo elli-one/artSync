@@ -2,6 +2,7 @@
 //! copied or deleted; everything goes through `artsync_core::session`.
 
 mod app;
+mod appearance;
 mod data;
 mod editor;
 mod history_view;

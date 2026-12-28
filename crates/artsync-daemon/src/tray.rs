@@ -49,7 +49,11 @@ impl Shown {
                 Phase::Scanning => "comparing".into(),
                 Phase::Asking => "waits for you".into(),
                 Phase::Running => t.progress().map_or("running".into(), |p| {
-                    format!("{} %", (p.fraction() * 100.0) as u32)
+                    if p.is_finishing {
+                        "finishing".into()
+                    } else {
+                        format!("{} %", p.percent())
+                    }
                 }),
             };
             s.asks |= phase == Phase::Asking;

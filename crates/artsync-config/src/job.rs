@@ -2,7 +2,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Automation, FORMAT_VERSION, OnConnect};
+use crate::{Automation, FORMAT_VERSION, JobIcon, OnConnect};
 
 /// A mirror job: source → target with all its settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +35,8 @@ pub struct Job {
     pub logs: JobLogOptions,
     #[serde(default)]
     pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<JobIcon>,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default)]
@@ -363,6 +365,7 @@ impl Job {
             automation: Automation::default(),
             logs: JobLogOptions::default(),
             notes: String::new(),
+            icon: None,
             enabled: true,
             imported_from: None,
         }

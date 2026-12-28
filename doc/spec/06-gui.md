@@ -131,7 +131,17 @@ jederzeit über *Import…* erreichbar.
   *Only delete* lässt alles andere aus. Beides nicht, wenn Löschungen zurückgestellt sind.
 - **Tab schließen:** Ein Vergleich oder ein Lauf, der auf eine Antwort wartet, endet sofort, der Plan
   wird freigegeben (auch im Dienst). Werden schon Dateien kopiert, läuft der Job in der Jobliste weiter.
-- **Settings:** Farben, Schriftgröße und Zeilenhöhe der Tabellen, Rahmen um die Zeilen, Größe von allem
+- **Fortschritt:** Ein laufender Job zeigt höchstens 99 %. Sind alle Einträge fertig, steht dort, dass
+  noch auf das Gerät gewartet wird. Jeder Job hat in der Spalte *Status* einen eigenen Balken, die
+  Gruppe den Mittelwert ihrer laufenden Jobs, auch zugeklappt.
+- **Spaltenbreiten:** Tabellen sind immer so breit wie das Fenster; gespeichert werden die Verhältnisse.
+  Beim Ziehen machen die Spalten rechts davon Platz.
+- **Gruppen** (Kontextmenü): alle Jobs ein- oder ausschalten, alle Gruppen auf- oder zuklappen, *Colors…*,
+  *Rename…*. Umbenennen nimmt Historie, Reihenfolge und Zeitplan mit und geht nicht, solange ein Job
+  der Gruppe läuft.
+- **Symbol** je Job (Kontextmenü, auch Mehrfachauswahl, und Editor): Auswahl aus den Zeichen der
+  mitgelieferten Schriften, keine Bilddateien.
+- **Settings:** Farbthema (Standard, Slate, Nord, Solarized, Forest, je hell und dunkel), Schriftgröße und Zeilenhöhe der Tabellen, Rahmen um die Zeilen, Größe von allem
   (`look` in `ui-state.json`); parallele Jobs, Benachrichtigungen, Logs (`settings.json`). Änderungen
   gelten sofort.
 - **Grafik:** fest OpenGL (`glow`), rund 10 MB Grafikspeicher. Mit `wgpu` wären es über 200 MB. Meldungen

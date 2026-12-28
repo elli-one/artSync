@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ConfigError, Job, Paths, Schedule, Settings};
+use crate::{Color, ConfigError, GroupColors, Job, Paths, Schedule, Settings};
 
 /// A loaded job together with its position in the group hierarchy.
 #[derive(Debug, Clone)]
@@ -37,6 +37,20 @@ pub struct JobTree {
     /// All groups, also those without jobs.
     pub folders: BTreeSet<Vec<String>>,
     pub errors: Vec<ConfigError>,
+}
+
+impl JobTree {
+    /// The colors of a group. Whatever it does not set is that of the group above.
+    pub fn colors(&self, group: &[String]) -> GroupColors {
+        let mut c = GroupColors::default();
+        for n in 1..=group.len() {
+            if let Some(o) = self.groups.get(&group[..n]) {
+                c.background = o.background.or(c.background);
+                c.text = o.text.or(c.text);
+            }
+        }
+        c
+    }
 }
 
 /// Files in the job directory that are not jobs.
@@ -206,11 +220,24 @@ pub enum Theme {
     Dark,
 }
 
+/// The colors of the window, each in a light and a dark version.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Palette {
+    #[default]
+    Standard,
+    Slate,
+    Nord,
+    Solarized,
+    Forest,
+}
+
 /// Appearance of the GUI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Look {
     pub theme: Theme,
+    pub palette: Palette,
     /// Size of everything; 1 is normal.
     pub zoom: f32,
     pub table_font: f32,
@@ -240,6 +267,7 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             theme: Theme::System,
+            palette: Palette::Standard,
             zoom: 1.0,
             table_font: 14.0,
             row_space: 12.0,
@@ -315,6 +343,11 @@ pub struct GroupOptions {
     /// When all jobs of the group run, including those in subgroups.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Schedule>,
+    /// Colors of the jobs in the job list, including those in subgroups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<Color>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -328,6 +361,8 @@ impl Default for GroupOptions {
             order: Vec::new(),
             run_sequential: true,
             schedule: None,
+            background: None,
+            text: None,
         }
     }
 }
@@ -344,6 +379,44 @@ pub fn create_group(root: &Path, group: &[String]) -> Result<(), ConfigError> {
         fs::create_dir_all(dir).map_err(io)?;
     }
     fs::create_dir(&path).map_err(io)
+}
+
+/// Gives a group another name within the same group above. Returns its new path.
+pub fn rename_group(root: &Path, group: &[String], name: &str) -> Result<Vec<String>, ConfigError> {
+    let mut from = root.to_owned();
+    from.extend(group);
+    let io = |source: std::io::Error| ConfigError::Io {
+        path: from.clone(),
+        source,
+    };
+    let Some((old, parent)) = group.split_last().filter(|_| is_valid_name(name)) else {
+        return Err(io(std::io::ErrorKind::InvalidInput.into()));
+    };
+    let renamed = [parent, &[name.to_owned()]].concat();
+    if name == old {
+        return Ok(renamed);
+    }
+    let to = from.with_file_name(name);
+    // An empty folder would be replaced.
+    if to.symlink_metadata().is_ok() {
+        return Err(ConfigError::Io {
+            path: to,
+            source: std::io::ErrorKind::AlreadyExists.into(),
+        });
+    }
+    fs::rename(&from, &to).map_err(io)?;
+    // It keeps its place in the order of the group above. If there is a job with the old name,
+    // the entry stays for that one.
+    let options = from.with_file_name("group.json");
+    let has_job = from.with_file_name(format!("{old}.json")).exists();
+    if options.exists() && !has_job {
+        change_group(root, parent, |o| {
+            for entry in o.order.iter_mut().filter(|e| *e == old) {
+                name.clone_into(entry);
+            }
+        })?;
+    }
+    Ok(renamed)
 }
 
 /// Removes a group with its settings. Fails if anything else is in its folder.
@@ -571,6 +644,40 @@ mod tests {
         assert!(remove_group(root, &[]).is_err());
         let tree = load_tree(root);
         assert!(tree.folders.is_empty() && tree.errors.is_empty());
+    }
+
+    #[test]
+    fn renaming_a_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for f in ["a/x", "b/sub/y", "c/z"] {
+            save_job(&root.join(format!("{f}.json")), &Job::new(f, "/a", "/b")).unwrap();
+        }
+        fs::write(root.join("group.json"), r#"{"order": ["c", "b", "a"]}"#).unwrap();
+        let b = ["b".to_owned()];
+        change_group(root, &b, |g| {
+            g.text = Some(Color::Red);
+            g.background = Some(Color::Blue);
+        })
+        .unwrap();
+        let sub = ["new".to_owned(), "sub".to_owned()];
+        fs::create_dir(root.join("empty")).unwrap();
+        for taken in ["a", "empty", "", "x/y", ".."] {
+            assert!(rename_group(root, &b, taken).is_err(), "{taken}");
+        }
+        assert_eq!(rename_group(root, &b, "new").unwrap(), sub[..1]);
+        change_group(root, &sub, |g| g.text = Some(Color::Green)).unwrap();
+        let tree = load_tree(root);
+        let ids: Vec<_> = tree.jobs.iter().map(JobEntry::id).collect();
+        assert_eq!(ids, ["c/z", "new/sub/y", "a/x"]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        // Colors apply to subgroups, too.
+        let c = tree.colors(&sub);
+        assert_eq!(
+            (c.background, c.text),
+            (Some(Color::Blue), Some(Color::Green))
+        );
+        assert_eq!(tree.colors(&["a".to_owned()]), GroupColors::default());
     }
 
     #[test]

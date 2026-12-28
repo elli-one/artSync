@@ -17,6 +17,7 @@ use artsync_core::storage::ScanThreads;
 use eframe::egui::{self, Ui};
 
 use crate::app::Request;
+use crate::appearance::{icon_picker, icon_text};
 use crate::job_list::{name_and_group, target_file};
 use crate::schedule_form::ScheduleForm;
 use crate::widgets::{FolderDialog, Tone, colored};
@@ -383,6 +384,17 @@ impl Editor {
                 ui.checkbox(&mut self.job.enabled, "Enabled");
                 ui.end_row();
                 lines(ui, "Notes", &mut self.job.notes, 2);
+                ui.label("Symbol");
+                ui.horizontal(|ui| {
+                    let current = match &self.job.icon {
+                        Some(i) => icon_text(ui, i, None).size(18.0),
+                        None => colored(ui, Tone::Weak, "none"),
+                    };
+                    ui.menu_button(current, |ui| icon_picker(ui, &mut self.job.icon))
+                        .response
+                        .on_hover_text("Shown in front of the name in the job list");
+                });
+                ui.end_row();
             });
             if let Some(f) = &self.job.imported_from {
                 ui.label(colored(

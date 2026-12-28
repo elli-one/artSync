@@ -273,7 +273,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "artsync-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "artsync-config",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "artsync-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "artsync-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "artsync-config",
  "bitflags 2.13.2",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "artsync-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "artsync-config",
  "artsync-core",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "artsync-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "artsync-config",
  "artsync-core",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "artsync-import-ffs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "artsync-config",
  "artsync-core",

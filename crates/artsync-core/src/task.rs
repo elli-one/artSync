@@ -194,9 +194,13 @@ pub struct Progress {
     /// Bytes per second.
     pub rate: f64,
     pub current: PathBuf,
+    /// All entries are done, but the run is not: the device is still writing, or the result
+    /// is being stored.
+    pub is_finishing: bool,
 }
 
 impl Progress {
+    /// Never 1: a run that is complete is no longer in progress.
     pub fn fraction(&self) -> f32 {
         let part = |a: u64, b: u64| if b == 0 { 1.0 } else { a as f64 / b as f64 };
         // Small files take time, too, which the bytes do not show.
@@ -206,7 +210,11 @@ impl Progress {
         } else {
             0.8 * part(self.bytes, self.bytes_total) + 0.2 * items
         };
-        f.clamp(0.0, 1.0) as f32
+        f.clamp(0.0, 0.99) as f32
+    }
+
+    pub fn percent(&self) -> u32 {
+        (self.fraction() * 100.0) as u32
     }
 
     pub fn left(&self) -> Option<Duration> {
@@ -354,9 +362,12 @@ impl Task {
         if is_paused {
             s.rate = Rate::default();
         }
+        let items = run.items_done.load(Ordering::Relaxed);
+        let items_total = plan.items.len() as u64 - sum.skip.count - sum.conflict.count;
         Some(Progress {
-            items: run.items_done.load(Ordering::Relaxed),
-            items_total: plan.items.len() as u64 - sum.skip.count - sum.conflict.count,
+            items,
+            items_total,
+            is_finishing: items >= items_total || run.syncing.load(Ordering::Relaxed),
             bytes,
             bytes_total: sum.copy_new.bytes + sum.overwrite.bytes,
             rate: s.rate.add(bytes),
@@ -918,5 +929,31 @@ impl Task {
         self.finish(Done::Failed(
             "the connection to the service was lost; the history shows how the run ended".into(),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_in_progress_is_never_complete() {
+        let mut p = Progress {
+            items: 10,
+            items_total: 10,
+            bytes: 500,
+            bytes_total: 500,
+            rate: 0.0,
+            current: PathBuf::new(),
+            is_finishing: true,
+        };
+        assert_eq!(p.percent(), 99);
+        // Files that have grown since the comparison.
+        p.bytes = 900;
+        assert_eq!(p.percent(), 99);
+        (p.items, p.bytes) = (5, 250);
+        assert_eq!(p.percent(), 50);
+        (p.items_total, p.bytes_total) = (0, 0);
+        assert_eq!(p.percent(), 99);
     }
 }

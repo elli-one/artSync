@@ -424,7 +424,12 @@ impl PlanView {
                             ));
                         });
                 }
-                ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
+                let label = if p.is_finishing {
+                    "finishing …".to_owned()
+                } else {
+                    format!("{} %", p.percent())
+                };
+                ui.add(egui::ProgressBar::new(p.fraction()).text(label));
                 let mut text = format!(
                     "{} of {} entries  ·  {} of {}",
                     p.items,
@@ -446,9 +451,7 @@ impl PlanView {
                     .is_some_and(|r| r.verifying.load(Ordering::Relaxed))
                 {
                     text += "  ·  comparing the copy with the source";
-                } else if p.items >= p.items_total
-                    || (s.run.as_ref()).is_some_and(|r| r.syncing.load(Ordering::Relaxed))
-                {
+                } else if p.is_finishing {
                     text += "  ·  waiting until everything is written to the device";
                 } else {
                     text += &format!("  ·  {}/s", human_bytes(p.rate as u64));
@@ -838,7 +841,7 @@ impl PlanView {
                     });
                 });
             });
-        keep_widths(state, "plan", &widths);
+        keep_widths(ui, state, "plan", &widths);
         if let Some((index, m)) = click {
             self.select(index, m);
         }
