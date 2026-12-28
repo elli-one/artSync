@@ -10,3 +10,9 @@
 
 # Personal notes
 /probleme.txt
+
+# Results of cargo-mutants
+/mutants.out*/
+
+# Screenshot of another program (contains local paths), kept local only
+/backupSyncPro-ui.png
