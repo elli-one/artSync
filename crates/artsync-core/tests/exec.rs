@@ -8,7 +8,9 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
-use artsync_config::{DeleteMode, FsyncMode, Job, OnTargetFull, SlowTarget, TargetDevice};
+use artsync_config::{
+    DeleteMode, FsyncMode, Job, OnTargetFull, OwnerMode, SlowTarget, SymlinkMode, TargetDevice,
+};
 use artsync_core::exec::{AbortReason, Event, PauseReason};
 use artsync_core::plan::{PlanError, SafetyWarning};
 use artsync_core::scan::ScanControl;
@@ -269,6 +271,40 @@ fn other_directories_than_the_scanned_ones_are_refused() {
 }
 
 #[test]
+fn a_plan_of_another_job_is_refused() {
+    let mut f = Fixture::new();
+    write(&f.src("a"), "x", T0);
+    write(&f.dst("old"), "x", T0);
+    let plan = f.plan();
+    let other = f.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    // One different directory is enough.
+    let job = f.job.clone();
+    f.job.source = other.clone();
+    assert!(f.refused(&plan, &Allow::default()).contains("another job"));
+    f.job = job.clone();
+    f.job.target = other;
+    assert!(f.refused(&plan, &Allow::default()).contains("another job"));
+    assert_eq!(names(&job.target), ["old"]);
+}
+
+#[test]
+fn a_version_directory_that_is_not_mounted_is_refused() {
+    let mut f = Fixture::new();
+    write(&f.src("a"), "x", T0);
+    write(&f.dst("old"), "x", T0);
+    f.job.delete.version_dir = "/media/user/artsync-test-not-mounted/v".into();
+    f.job.delete.mode = DeleteMode::Versioned;
+    let reasons = f.refused(&f.plan(), &Allow::default());
+    assert!(reasons.contains("version directory"), "{reasons}");
+    assert!(reasons.contains("not mounted"), "{reasons}");
+    // It does not matter if nothing is put there.
+    f.job.delete.mode = DeleteMode::Delete;
+    assert_eq!(f.execute(&f.plan()).status(), RunStatus::Success);
+    assert_eq!(f.target(), ["a"]);
+}
+
+#[test]
 fn many_deletions_need_the_right_number() {
     let mut f = Fixture::new();
     f.job.safety.max_delete_percent = 20;
@@ -415,6 +451,45 @@ fn changes_after_planning_are_respected() {
 }
 
 #[test]
+fn a_file_that_became_something_else_is_not_copied() {
+    let f = Fixture::new();
+    for name in ["fifo", "link"] {
+        write(&f.src(name), "x", T0);
+    }
+    let plan = f.plan();
+    let secret = f.dir.path().join("secret");
+    write(&secret, "outside of the source", T0);
+    for name in ["fifo", "link"] {
+        fs::remove_file(f.src(name)).unwrap();
+    }
+    symlink(&secret, f.src("link")).unwrap();
+    // Opening it must not wait for somebody who writes to it.
+    let ok = Command::new("mkfifo").arg(f.src("fifo")).status();
+    assert!(ok.unwrap().success());
+    let r = f.execute(&plan);
+    assert_eq!(r.status(), RunStatus::Failed);
+    assert_eq!(r.failures.len(), 2, "{r:?}");
+    assert!(f.target().is_empty(), "{:?}", f.target());
+}
+
+#[test]
+fn retrying_ends() {
+    if is_root() {
+        return;
+    }
+    let mut f = Fixture::new();
+    f.job.behaviour.retry = 3;
+    f.job.behaviour.retry_delay_s = 0;
+    write(&f.src("locked"), "x", T0);
+    write(&f.src("other"), "x", T0);
+    chmod(&f.src("locked"), 0);
+    let r = f.execute(&f.plan());
+    assert_eq!(r.status(), RunStatus::Failed);
+    assert_eq!(r.failures.len(), 1, "{r:?}");
+    assert_eq!(f.target(), ["other"]);
+}
+
+#[test]
 fn read_only_directories_can_be_changed_and_stay_read_only() {
     let f = Fixture::new();
     write(&f.src("ro/new"), "x", T0);
@@ -476,6 +551,81 @@ fn cancelling_in_the_middle_of_a_file_keeps_the_old_version() {
     assert_eq!(f.execute(&f.plan()).status(), RunStatus::Success);
     assert_eq!(f.target(), ["big", "later"]);
     assert!(fs::read(f.dst("big")).unwrap() == big);
+}
+
+#[test]
+fn a_file_that_changes_while_it_is_copied_is_copied_again() {
+    let mut f = Fixture::new();
+    f.job.behaviour.parallel_copies = 1;
+    let len = 200 << 20;
+    write(&f.src("big"), vec![7u8; len], T0);
+    let plan = f.plan();
+    let control = RunControl::default();
+    let r = std::thread::scope(|s| {
+        s.spawn(|| {
+            while control.bytes_done.load(Ordering::Relaxed) == 0 {
+                std::hint::spin_loop();
+            }
+            control.pause.store(true, Ordering::Relaxed);
+        });
+        execute(&plan, &f.job, &Allow::default(), &control, &|e| {
+            if matches!(e, Event::Paused(_)) {
+                // The size stays the same, and the time is within the tolerance.
+                let file = File::options().write(true).open(f.src("big")).unwrap();
+                file.write_all_at(b"changed", 0).unwrap();
+                set_mtime(&f.src("big"), T0 + 1);
+                control.pause.store(false, Ordering::Relaxed);
+            }
+        })
+        .unwrap()
+    });
+    if r.warnings.is_empty() && fs::read(f.dst("big")).unwrap().starts_with(b"\x07") {
+        let shared = File::create(f.dir.path().join("clone")).unwrap();
+        if rustix::fs::ioctl_ficlone(&shared, File::open(f.src("big")).unwrap()).is_ok() {
+            eprintln!("skipped: the filesystem shares data instead of copying it");
+            return;
+        }
+    }
+    assert_eq!(r.status(), RunStatus::Warnings, "{r:?}");
+    assert!(r.warnings[0].message.contains("changed while"), "{r:?}");
+    // Neither the tolerance nor a time shift by whole hours may hide the difference.
+    let time = fs::metadata(f.dst("big")).unwrap().mtime();
+    assert_eq!(T0 as i64 - time, 36 * 3600 + 1800);
+
+    let r = f.execute(&f.plan());
+    assert_eq!((r.status(), r.verified), (RunStatus::Success, 0), "{r:?}");
+    assert!(fs::read(f.dst("big")).unwrap() == fs::read(f.src("big")).unwrap());
+    assert!(!f.plan().summary.has_changes());
+}
+
+#[test]
+fn directories_are_read_only_again_after_cancelling() {
+    let mut f = Fixture::new();
+    f.job.behaviour.parallel_copies = 1;
+    write(&f.src("a-old/file"), "x", T0);
+    write(&f.src("b-new/file"), "x", T0);
+    fs::create_dir(f.dst("a-old")).unwrap();
+    for p in [f.src("a-old"), f.src("b-new"), f.dst("a-old")] {
+        chmod(&p, 0o555);
+    }
+    let plan = f.plan();
+    let control = RunControl::default();
+    let r = execute(&plan, &f.job, &Allow::default(), &control, &|e| {
+        if matches!(e, Event::Done(i) if i.kind == Kind::File) {
+            control.cancel.store(true, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    let modes = [mode(&f.dst("a-old")), mode(&f.dst("b-new"))];
+    let found = f.target();
+    // The temporary directory could not be removed otherwise.
+    for p in ["a-old", "b-new"] {
+        chmod(&f.src(p), 0o755);
+        chmod(&f.dst(p), 0o755);
+    }
+    assert_eq!(r.aborted, Some(AbortReason::Cancelled));
+    assert_eq!(found, ["a-old", "a-old/file", "b-new"]);
+    assert_eq!(modes, [0o555, 0o555]);
 }
 
 #[test]
@@ -631,6 +781,81 @@ fn metadata_options() {
     let r = f.execute(&f.plan());
     assert_eq!(r.done.update_meta.count, 2, "{r:?}");
     assert_eq!(mode(&f.dst("a")), 0o640);
+}
+
+#[test]
+fn permissions_of_directories() {
+    for times in [true, false] {
+        let mut f = Fixture::new();
+        f.job.metadata.times = times;
+        write(&f.src("there/a"), "x", T0);
+        write(&f.dst("there/a"), "x", T0);
+        write(&f.src("new/a"), "x", T0);
+        chmod(&f.src("there"), 0o750);
+        chmod(&f.dst("there"), 0o705);
+        // Needs write access until the file is in it.
+        chmod(&f.src("new"), 0o550);
+        let r = f.execute(&f.plan());
+        let modes = [mode(&f.dst("there")), mode(&f.dst("new"))];
+        // The temporary directory could not be removed otherwise.
+        chmod(&f.src("new"), 0o755);
+        chmod(&f.dst("new"), 0o755);
+        assert_eq!(r.status(), RunStatus::Success, "{r:?}");
+        assert_eq!(modes, [0o750, 0o550], "times: {times}");
+    }
+}
+
+#[test]
+fn owners_that_cannot_be_set() {
+    let foreign = Path::new("/etc/passwd");
+    if is_root() || fs::metadata(foreign).unwrap().uid() != 0 {
+        eprintln!("skipped: needs a file of another user");
+        return;
+    }
+    for owner in [OwnerMode::Never, OwnerMode::IfPossible, OwnerMode::Always] {
+        let mut f = Fixture::new();
+        f.job.metadata.owner = owner;
+        write(&f.src("mine"), "x", T0);
+        let r = f.execute(&f.plan());
+        assert_eq!(r.status(), RunStatus::Success, "{r:?}");
+        assert!(!r.owner_skipped);
+
+        // The only way to a file of somebody else in the source without being root.
+        f.job.behaviour.symlinks = SymlinkMode::Follow;
+        symlink(foreign, f.src("foreign")).unwrap();
+        let r = f.execute(&f.plan());
+        assert_eq!(r.owner_skipped, owner == OwnerMode::IfPossible, "{owner:?}");
+        if owner == OwnerMode::Always {
+            assert_eq!(r.status(), RunStatus::Failed);
+            assert_eq!(r.failures.len(), 1, "{r:?}");
+            assert!(r.failures[0].message.contains("setting the owner"));
+        } else {
+            assert_eq!(r.status(), RunStatus::Success, "{r:?}");
+        }
+        // The contents are copied in any case.
+        assert!(fs::read(f.dst("foreign")).unwrap() == fs::read(foreign).unwrap());
+    }
+}
+
+#[test]
+fn own_groups_are_kept() {
+    let mine = rustix::process::getegid();
+    let groups = rustix::process::getgroups().unwrap();
+    let Some(group) = groups.into_iter().find(|g| *g != mine) else {
+        eprintln!("skipped: the user is only in one group");
+        return;
+    };
+    let group = group.as_raw();
+    for owner in [OwnerMode::Never, OwnerMode::IfPossible, OwnerMode::Always] {
+        let mut f = Fixture::new();
+        f.job.metadata.owner = owner;
+        write(&f.src("a"), "x", T0);
+        std::os::unix::fs::chown(f.src("a"), None, Some(group)).unwrap();
+        let r = f.execute(&f.plan());
+        assert_eq!(r.status(), RunStatus::Success, "{r:?}");
+        let kept = fs::metadata(f.dst("a")).unwrap().gid() == group;
+        assert_eq!(kept, owner != OwnerMode::Never, "{owner:?}");
+    }
 }
 
 #[test]
@@ -938,7 +1163,10 @@ fn entries_that_are_skipped_are_not_touched() {
     let mut plan = f.plan();
     let left_out = |i: &artsync_core::PlanItem| i.rel_path == Path::new("same-size");
     plan.leave_out(&plan.items.iter().map(left_out).collect::<Vec<_>>());
-    f.execute(&plan);
+    let r = f.execute(&plan);
+    // The user has to decide about the conflict, so this is not a success.
+    assert_eq!((r.failures.len(), r.conflicts), (0, 1), "{r:?}");
+    assert_eq!(r.status(), RunStatus::Failed);
     for name in ["same-size", "conflict"] {
         assert_eq!(fs::metadata(f.dst(name)).unwrap().mtime(), T0 as i64);
     }
