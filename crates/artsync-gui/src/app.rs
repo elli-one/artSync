@@ -17,6 +17,7 @@ use eframe::egui::{self, RichText, Ui};
 use crate::appearance;
 use crate::data::{Data, Watcher};
 use crate::editor::Editor;
+use crate::gpu_fallback;
 use crate::history_view::HistoryView;
 use crate::import_view::ImportView;
 use crate::job_list::{self, JobList};
@@ -83,6 +84,8 @@ pub struct App {
     pub quit: Arc<AtomicBool>,
     ask_quit: bool,
     pub quitting: bool,
+    /// The graphics driver does not work, see `gpu_fallback`. Until the user closes the hint.
+    pub shows_gpu_hint: bool,
     /// What the program waits for after the window was closed.
     pub finishing: Arc<Mutex<Vec<Arc<Task>>>>,
 }
@@ -123,6 +126,7 @@ impl App {
             quit,
             ask_quit: false,
             quitting: false,
+            shows_gpu_hint: false,
             finishing: Arc::default(),
         }
     }
@@ -351,6 +355,15 @@ impl App {
             // In line with the tabs.
             let size = egui::vec2(text.size().x, ui.spacing().interact_size.y);
             ui.add_sized(size, egui::Label::new(colored(ui, Tone::Weak, VERSION)));
+        });
+    }
+
+    fn gpu_hint(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(colored(ui, Tone::Warn, gpu_fallback::HINT));
+            if ui.button("Schließen").clicked() {
+                self.shows_gpu_hint = false;
+            }
         });
     }
 
@@ -596,6 +609,9 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         egui::Panel::top("tabs").show(ui, |ui| self.header(ui));
+        if self.shows_gpu_hint {
+            egui::Panel::top("gpu_hint").show(ui, |ui| self.gpu_hint(ui));
+        }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let mut requests = Vec::new();
         let has_service = self.client.is_connected();

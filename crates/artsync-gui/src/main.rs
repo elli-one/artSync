@@ -5,6 +5,7 @@ mod app;
 mod appearance;
 mod data;
 mod editor;
+mod gpu_fallback;
 mod history_view;
 mod import_view;
 mod job_list;
@@ -61,11 +62,19 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let quit = Arc::new(AtomicBool::new(false));
             watch_signals(&quit, &cc.egui_ctx)?;
-            let app = App::new(paths, &cc.egui_ctx, quit);
+            let mut app = App::new(paths, &cc.egui_ctx, quit);
+            app.shows_gpu_hint = gpu_fallback::is_active();
             let _ = f.set(Arc::clone(&app.finishing));
             Ok(Box::new(app))
         }),
     );
+    // Nothing has been started yet if there is no `App`.
+    if let Err(e) = &result
+        && finishing.get().is_none()
+        && gpu_fallback::is_graphics_error(e)
+    {
+        gpu_fallback::restart(e);
+    }
     // The window is closed, but the device is still writing: the result belongs in the history.
     let rest = (finishing.get())
         .and_then(|f| f.lock().ok().map(|f| f.clone()))

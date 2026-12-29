@@ -1363,3 +1363,14 @@ fn every_symbol_is_in_the_fonts() {
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
 }
+
+#[test]
+fn hint_about_the_graphics_driver_can_be_closed() {
+    let mut w = Window::new(|_| ());
+    assert!(!w.sees("Grafiktreiber"));
+    w.app_mut().shows_gpu_hint = true;
+    w.h.run_steps(2);
+    assert!(w.sees("Bitte den Rechner neu starten"));
+    w.click("Schließen");
+    assert!(!w.sees("Grafiktreiber"));
+}

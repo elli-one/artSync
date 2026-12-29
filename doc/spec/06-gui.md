@@ -146,6 +146,10 @@ jederzeit über *Import…* erreichbar.
   gelten sofort.
 - **Grafik:** fest OpenGL (`glow`), rund 10 MB Grafikspeicher. Mit `wgpu` wären es über 200 MB. Meldungen
   eines Laufs lösen höchstens alle 50 ms ein neues Bild aus.
+- **Grafiktreiber ausgefallen** (NVIDIA-Update ohne Neustart): Der OpenGL-Kontext lässt sich nicht
+  anlegen. Das Programm startet sich dann einmal selbst neu und zeichnet mit Mesa auf der CPU
+  (`gpu_fallback.rs`); eine schließbare Zeile oben bittet auf Deutsch um den Neustart des Rechners. Geht auch
+  das nicht, erscheint eine Meldung.
 - **Dienst:** Die Statusleiste zeigt, ob er läuft, und warnt, wenn Jobs von selbst starten sollen und
   er fehlt. Läuft er, bleiben seine Läufe beim Schließen des Fensters bestehen.
 - **Automatic start** (Editor): Zeitplan, Verhalten beim Einstecken, Freigabe der Befehle. Die
