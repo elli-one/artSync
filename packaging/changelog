@@ -1,3 +1,11 @@
+artsync (0.2.0-2) unstable; urgency=low
+
+  * The window opens although the graphics driver does not work, for example
+    after an update of the NVIDIA driver without a restart. It then draws
+    without the graphics card and asks to restart the computer.
+
+ -- elli-one <elli-one@users.noreply.github.com>  Tue, 29 Dec 2026 21:42:09 +0000
+
 artsync (0.2.0-1) unstable; urgency=low
 
   * A run in progress never shows 100 %; the end, while the device is still
