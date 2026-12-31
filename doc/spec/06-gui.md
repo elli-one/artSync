@@ -165,6 +165,12 @@ jederzeit über *Import…* erreichbar.
 - **Gruppen** (Kontextmenü): alle Jobs ein- oder ausschalten, alle Gruppen auf- oder zuklappen, *Colors…*,
   *Rename…*. Umbenennen nimmt Historie, Reihenfolge und Zeitplan mit und geht nicht, solange ein Job
   der Gruppe läuft.
+- **Veraltete Sicherungen:** Liegt der letzte erfolgreiche Lauf (auch mit Warnungen) länger als n Tage
+  zurück, zeigt *Last run* sein Alter in der Warnfarbe („⚠ 9 days ago“), ab der doppelten Zeit in Rot;
+  Zeitpunkt und Dauer des letzten Laufs stehen im Tooltip. Schlägt ein Job seitdem fehl, steht dort
+  „⚠ success 11 days ago“. Die Gruppe zeigt die Anzahl („⚠ 3 outdated“), auch zugeklappt. Deaktivierte
+  Jobs zählen nicht. n steht in den Settings (Standard 7, 0 = nie) und kann je Gruppe anders sein
+  (*Outdated backups…*); Untergruppen erben es.
 - **Symbol** je Job (Kontextmenü, auch Mehrfachauswahl, und Editor): Auswahl aus den Zeichen der
   mitgelieferten Schriften, keine Bilddateien.
 - **Settings:** Farbthema (Standard, Slate, Nord, Solarized, Forest, je hell und dunkel), Schriftgröße und Zeilenhöhe der Tabellen, Rahmen um die Zeilen, Größe von allem

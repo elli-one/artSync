@@ -1223,6 +1223,100 @@ fn settings() {
     w.shot("plan-dark");
 }
 
+/// A line in the history, as if the job had run that many days ago.
+fn past_run(dir: &Path, id: &str, days: i64, status: &str) {
+    let paths = paths(dir);
+    let file = fs::canonicalize(paths.jobs_dir().join(format!("{id}.json"))).unwrap();
+    let started = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * days + 1);
+    let line = format!(
+        r#"{{"job_file":{file:?},"job_id":"{id}","job_name":"{id}","source":"/s","target":"/t","source_device":null,"target_device":null,"started":"{started}","duration_ms":5000,"status":"{status}","reason":null,"created_dirs":0,"copied":3,"overwritten":0,"deleted":0,"bytes":7,"errors":0,"warnings":0}}"#
+    );
+    fs::create_dir_all(&paths.state_dir).unwrap();
+    let mut text = fs::read_to_string(paths.history_file()).unwrap_or_default();
+    text += &(line + "\n");
+    fs::write(paths.history_file(), text).unwrap();
+}
+
+#[test]
+fn outdated_backups_are_marked() {
+    let mut w = Window::new(|d| {
+        for id in ["Daily/fresh", "Daily/old", "Daily/older", "Daily/failing"] {
+            example(d, id, |_| {});
+        }
+        example(d, "Daily/off", |j| j.enabled = false);
+        example(d, "Monthly/sub/photos", |_| {});
+        example(d, "new", |_| {});
+        past_run(d, "Daily/fresh", 2, "success");
+        past_run(d, "Daily/old", 9, "warnings");
+        past_run(d, "Daily/older", 23, "success");
+        // Runs every day, but does not succeed.
+        past_run(d, "Daily/failing", 11, "success");
+        past_run(d, "Daily/failing", 0, "failed");
+        past_run(d, "Daily/off", 50, "success");
+        past_run(d, "Monthly/sub/photos", 20, "success");
+    });
+    w.shot("outdated");
+    for text in [
+        "⚠ 3 outdated",
+        "⚠ 9 days ago",
+        "⚠ 23 days ago",
+        "⚠ success 11 days ago",
+        "⚠ 20 days ago",
+        "⚠ never",
+    ] {
+        assert!(w.sees(text), "{text}");
+    }
+    // Neither recent nor disabled ones.
+    assert!(!w.sees("2 days ago") && !w.sees("50 days ago"));
+    assert_eq!(w.h.query_all_by_label("⚠ 1 outdated").count(), 2);
+    let days = |w: &Window, group: &str| {
+        let tree = load_tree(&w.path("config/jobs"));
+        assert!(tree.errors.is_empty());
+        let group = tree.groups.get(&[group.to_owned()][..]);
+        group.and_then(|g| g.outdated_days)
+    };
+    let dialog = |w: &mut Window, group: &str| {
+        w.h.get_by_label(group).click_secondary();
+        w.h.run_steps(3);
+        w.click("Outdated backups…");
+    };
+
+    // Also applies to the group within it.
+    dialog(&mut w, "Monthly");
+    assert!(w.sees("as in the settings (after 7 days)"));
+    w.shot("outdated-dialog");
+    w.click("never");
+    w.click("Save");
+    assert_eq!(days(&w, "Monthly"), Some(0));
+    w.until("it is shown", |a| {
+        a.data.tree.groups.contains_key(&["Monthly".to_owned()][..])
+    });
+    assert!(!w.sees("20 days ago") && !w.sees("1 outdated"));
+    assert!(w.sees("3 outdated"));
+
+    // The groups that are closed show it, too.
+    w.click("Daily");
+    assert!(w.sees("3 outdated") && !w.sees("9 days ago"));
+    w.click("Daily");
+
+    // The setting for all others.
+    let settings = artsync_config::Settings {
+        outdated_days: 10,
+        ..Default::default()
+    };
+    artsync_config::save_settings(&w.app().paths.settings_file(), &settings).unwrap();
+    w.until("the setting is read", |a| {
+        let env = a.data.env.as_ref();
+        env.is_some_and(|e| e.settings.outdated_days == 10)
+    });
+    assert!(w.sees("2 outdated") && !w.sees("9 days ago"));
+
+    dialog(&mut w, "Monthly");
+    w.click("as in the settings (after 10 days)");
+    w.click("Save");
+    assert_eq!(days(&w, "Monthly"), None);
+}
+
 #[test]
 fn changing_a_whole_group() {
     let mut w = Window::new(|d| {

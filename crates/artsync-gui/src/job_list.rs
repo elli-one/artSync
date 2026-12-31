@@ -18,7 +18,7 @@ use eframe::egui::{self, RichText, Ui};
 
 use crate::app::{App, Request};
 use crate::appearance::{bold, color_picker, icon_picker, icon_text, rgb, row_fill};
-use crate::data::{Data, TargetState};
+use crate::data::{Data, Outdated, TargetState};
 use crate::layout::{self, Page, button, button_if, card, field, list, primary, push, row};
 use crate::schedule_form::ScheduleForm;
 use crate::widgets::{
@@ -90,10 +90,27 @@ enum Dialog {
         text: Option<Color>,
         error: Option<String>,
     },
+    Outdated {
+        group: Vec<String>,
+        choice: Limit,
+        /// For `Limit::Own`.
+        days: u32,
+        /// What applies without a setting of the group.
+        inherited: Option<u32>,
+        error: Option<String>,
+    },
     Icon {
         files: Vec<PathBuf>,
         icon: Option<JobIcon>,
     },
+}
+
+/// When the backups of a group are outdated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    Inherited,
+    Own,
+    Never,
 }
 
 enum Row<'a> {
@@ -105,6 +122,7 @@ enum Row<'a> {
 struct Shown {
     task: Option<Arc<Task>>,
     last: Option<(jiff::Timestamp, u64, String)>,
+    outdated: Option<Outdated>,
 }
 
 impl JobList {
@@ -274,6 +292,7 @@ impl JobList {
         state: &mut UiState,
         requests: &mut Vec<Request>,
     ) {
+        let now = jiff::Timestamp::now();
         let shown: BTreeMap<&Path, Shown> = data
             .tree
             .jobs
@@ -283,7 +302,12 @@ impl JobList {
                     .last_run(&e.path)
                     .map(|r| (r.started, r.duration_ms, r.status.to_string()));
                 let task = App::task(tasks, &e.path);
-                (e.path.as_path(), Shown { task, last })
+                let shown = Shown {
+                    task,
+                    last,
+                    outdated: data.outdated(e, now),
+                };
+                (e.path.as_path(), shown)
             })
             .collect();
         let rows = rows(data, &shown, state);
@@ -347,8 +371,12 @@ impl JobList {
                         row.col(|ui| {
                             cell(ui, colored(ui, Tone::Weak, widgets::count(*jobs, "job")));
                         });
-                        for _ in 3..COLUMNS.len() {
-                            row.col(|_| {});
+                        for name in &COLUMNS[2..COLUMNS.len() - 1] {
+                            row.col(|ui| {
+                                if *name == "Last run" {
+                                    group_outdated(ui, path, data, &shown);
+                                }
+                            });
                         }
                         row.col(|ui| group_state(ui, path, data, &shown));
                         let r = row.response();
@@ -416,6 +444,9 @@ impl JobList {
                                     text: own.and_then(|g| g.text),
                                     error: None,
                                 });
+                            }
+                            if menu_item(ui, icon::OUTDATED, "Outdated backups…").clicked() {
+                                self.dialog = Some(outdated_of(path, data));
                             }
                             if menu_item(ui, icon::EDIT, "Rename…").clicked() {
                                 self.dialog = Some(Dialog::RenameGroup {
@@ -624,6 +655,7 @@ impl JobList {
                     rename_group_dialog(ui, &mut dialog, tasks, paths, state, requests)
                 }
                 Dialog::Colors { .. } => colors_dialog(ui, &mut dialog, paths, requests),
+                Dialog::Outdated { .. } => outdated_dialog(ui, &mut dialog, paths, requests),
                 Dialog::Icon { files, icon } => icon_dialog(ui, files, icon, requests),
             };
         });
@@ -850,6 +882,71 @@ fn group_state(ui: &mut Ui, group: &[String], data: &Data, shown: &BTreeMap<&Pat
     ui.add(egui::ProgressBar::new(mean).text(text));
 }
 
+fn outdated_tone(o: Outdated) -> Tone {
+    if o.is_long { Tone::Bad } else { Tone::Warn }
+}
+
+fn days(n: i64) -> String {
+    widgets::count(usize::try_from(n).unwrap_or(0), "day")
+}
+
+/// How many jobs of a group are outdated, also if they are not shown.
+fn group_outdated(ui: &mut Ui, group: &[String], data: &Data, shown: &BTreeMap<&Path, Shown>) {
+    let members = data.tree.jobs.iter().filter(|e| e.group.starts_with(group));
+    let outdated: Vec<_> = members
+        .filter_map(|e| Some((e, shown[e.path.as_path()].outdated?)))
+        .collect();
+    if outdated.is_empty() {
+        return;
+    }
+    let is_long = outdated.iter().any(|(_, o)| o.is_long);
+    let tone = if is_long { Tone::Bad } else { Tone::Warn };
+    let text = format!("⚠ {} outdated", outdated.len());
+    cell(ui, colored(ui, tone, text)).on_hover_ui(|ui| {
+        const MOST: usize = 12;
+        for (e, o) in outdated.iter().take(MOST) {
+            let age = o
+                .days
+                .map_or("never".into(), |n| format!("{} ago", days(n)));
+            ui.label(format!("{}: {age}", visible(&e.job.name)));
+        }
+        if outdated.len() > MOST {
+            ui.label(format!("and {} more", outdated.len() - MOST));
+        }
+    });
+}
+
+/// The last run, or how long ago the last successful one was if that is too long.
+fn last_run(ui: &mut Ui, s: &Shown) {
+    let last = s.last.as_ref().map(|(t, ms, status)| {
+        let took = duration(std::time::Duration::from_millis(*ms));
+        (format!("{}  ({took})", when(*t)), status)
+    });
+    let Some(o) = s.outdated else {
+        match last {
+            Some((text, _)) => cell(ui, text),
+            None => cell(ui, colored(ui, Tone::Weak, "never")),
+        };
+        return;
+    };
+    let is_good = |status: &str| status == "success" || status == "warnings";
+    let text = match (o.days, &last) {
+        (Some(n), Some((_, status))) if !is_good(status) => {
+            format!("⚠ success {} ago", days(n))
+        }
+        (Some(n), _) => format!("⚠ {} ago", days(n)),
+        (None, Some(_)) => "⚠ never successful".into(),
+        (None, None) => "⚠ never".into(),
+    };
+    let limit = days(o.limit.into());
+    cell(ui, colored(ui, outdated_tone(o), text)).on_hover_ui(|ui| {
+        if let Some((text, status)) = &last {
+            ui.label(format!("Last run: {text}, {status}"));
+        }
+        ui.label(format!("There should be a successful run every {limit}."));
+    });
+}
+
 /// Returns the place for the background.
 fn job_row(
     row: &mut egui_extras::TableRow<'_, '_>,
@@ -892,15 +989,7 @@ fn job_row(
         }
         cell(ui, show(&e.job.target));
     });
-    row.col(|ui| match &s.last {
-        Some((t, ms, _)) => {
-            let took = duration(std::time::Duration::from_millis(*ms));
-            cell(ui, format!("{}  ({took})", when(*t)));
-        }
-        None => {
-            cell(ui, colored(ui, Tone::Weak, "never"));
-        }
-    });
+    row.col(|ui| last_run(ui, s));
     row.col(|ui| {
         if let Some((_, _, status)) = &s.last {
             let text = format!("{} {status}", status_icon(status));
@@ -1512,6 +1601,90 @@ fn colors_dialog(ui: &mut Ui, d: &mut Dialog, paths: &Paths, requests: &mut Vec<
                 g.text = *text;
             });
             match saved {
+                Ok(()) => {
+                    requests.push(Request::Refresh);
+                    return true;
+                }
+                Err(e) => *error = Some(e.to_string()),
+            }
+        }
+        push(ui, "Cancel").clicked()
+    })
+    .inner
+}
+
+fn outdated_of(group: &[String], data: &Data) -> Dialog {
+    let default = data.env.as_ref().map(|e| e.settings.clone());
+    let default = default.unwrap_or_default().outdated_days;
+    let parent = &group[..group.len() - 1];
+    let inherited = data.tree.outdated_days(parent, default);
+    let own = data.tree.groups.get(group).and_then(|g| g.outdated_days);
+    Dialog::Outdated {
+        group: group.to_vec(),
+        choice: match own {
+            None => Limit::Inherited,
+            Some(0) => Limit::Never,
+            Some(_) => Limit::Own,
+        },
+        days: own.filter(|&n| n > 0).or(inherited).unwrap_or(7),
+        inherited,
+        error: None,
+    }
+}
+
+fn outdated_dialog(
+    ui: &mut Ui,
+    d: &mut Dialog,
+    paths: &Paths,
+    requests: &mut Vec<Request>,
+) -> bool {
+    let Dialog::Outdated {
+        group,
+        choice,
+        days: own,
+        inherited,
+        error,
+    } = d
+    else {
+        return true;
+    };
+    let name = visible(&group.join("/"));
+    layout::title(ui, format!("Outdated backups in the group {name}"));
+    ui.label(
+        "Jobs without a successful run for a longer time are marked in the job list. This also \
+         applies to groups within it that have no own number.",
+    );
+    ui.add_space(6.0);
+    let above = inherited.map_or("never".into(), |n| format!("after {}", days(n.into())));
+    let origin = if group.len() == 1 {
+        "as in the settings"
+    } else {
+        "like the group above"
+    };
+    row(ui, "Warn", "", |ui, _| {
+        ui.radio_value(choice, Limit::Inherited, format!("{origin} ({above})"));
+        ui.horizontal(|ui| {
+            ui.radio_value(choice, Limit::Own, "after");
+            let range = 1..=crate::settings_view::MAX_DAYS;
+            let r = ui.add(egui::DragValue::new(own).range(range).suffix(" days"));
+            if r.changed() {
+                *choice = Limit::Own;
+            }
+        });
+        ui.radio_value(choice, Limit::Never, "never");
+    });
+    if let Some(e) = error {
+        ui.label(colored(ui, Tone::Bad, visible(e)));
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if primary(ui, true, None, "Save").clicked() {
+            let value = match choice {
+                Limit::Inherited => None,
+                Limit::Own => Some(*own),
+                Limit::Never => Some(0),
+            };
+            match change_group(&paths.jobs_dir(), group, |g| g.outdated_days = value) {
                 Ok(()) => {
                     requests.push(Request::Refresh);
                     return true;

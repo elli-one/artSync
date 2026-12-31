@@ -12,6 +12,18 @@ pub struct Settings {
     pub logs: LogSettings,
     pub queue: QueueSettings,
     pub notifications: Notifications,
+    /// Jobs without a successful run for more days are marked as outdated; 0 = never. Groups
+    /// can have their own number. Not written without need, so that older versions can still
+    /// read the file.
+    #[serde(skip_serializing_if = "is_default_outdated")]
+    pub outdated_days: u32,
+}
+
+const OUTDATED_DAYS: u32 = 7;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_outdated(n: &u32) -> bool {
+    *n == OUTDATED_DAYS
 }
 
 impl Default for Settings {
@@ -21,6 +33,7 @@ impl Default for Settings {
             logs: LogSettings::default(),
             queue: QueueSettings::default(),
             notifications: Notifications::default(),
+            outdated_days: OUTDATED_DAYS,
         }
     }
 }

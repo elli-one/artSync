@@ -17,6 +17,9 @@ use crate::layout::{
 };
 use crate::widgets::{self, FolderDialog, Tone, icon};
 
+/// Of the time after which a backup is outdated.
+pub const MAX_DAYS: u32 = 3650;
+
 pub struct SettingsView {
     settings: Settings,
     /// As in the file.
@@ -79,6 +82,15 @@ impl SettingsView {
                     }
                 });
                 if !self.is_broken {
+                    section(ui, "Outdated backups", |ui| {
+                        let hint = "Without a successful run; 0 never warns. \
+                                    Groups can have their own number";
+                        row(ui, "Warn after", hint, |ui, id| {
+                            let days = &mut self.settings.outdated_days;
+                            ui.add(DragValue::new(days).range(0..=MAX_DAYS).suffix(" days"))
+                                .labelled_by(id);
+                        });
+                    });
                     section(ui, "Logs", |ui| self.logs(ui, paths));
                 }
                 let place = show(&paths.config_dir);

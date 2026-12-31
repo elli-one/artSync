@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use artsync_config::{
-    JobTree, OnConnect, Paths, Schedule, config_signature, load_settings, load_tree,
+    JobEntry, JobTree, OnConnect, Paths, Schedule, config_signature, load_settings, load_tree,
 };
+use artsync_core::RunStatus;
 use artsync_core::history::{self, Record};
 use artsync_core::mounts::{Mounts, target_problem};
 use artsync_core::schedule::{Handled, group_key};
@@ -36,6 +37,8 @@ pub struct Data {
     pub tree: JobTree,
     /// By canonical path of the job file.
     pub last_runs: HashMap<PathBuf, Record>,
+    /// When the last run started that copied everything. By canonical path of the job file.
+    pub last_good: HashMap<PathBuf, jiff::Timestamp>,
     /// By path of the job file as in `tree`.
     pub targets: HashMap<PathBuf, TargetState>,
     /// By path of the job file as in `tree`.
@@ -60,10 +63,14 @@ impl Data {
         let env = load_settings(&paths.settings_file())
             .map_err(|e| e.to_string())
             .and_then(|s| Env::new(paths.clone(), s));
-        let (last_runs, history_error) = match history::last_runs(&paths.history_file()) {
+        let (runs, history_error) = match history::all_runs(&paths.history_file()) {
             Ok(r) => (r, None),
-            Err(e) => (HashMap::new(), Some(format!("reading the history: {e}"))),
+            Err(e) => (Vec::new(), Some(format!("reading the history: {e}"))),
         };
+        let is_good = |r: &&Record| matches!(r.status, RunStatus::Success | RunStatus::Warnings);
+        let good = runs.iter().filter(is_good);
+        let last_good = good.map(|r| (r.job_file.clone(), r.started)).collect();
+        let last_runs = runs.into_iter().map(|r| (r.job_file.clone(), r)).collect();
         let (env, error) = match env {
             Ok(e) => (Some(e), history_error),
             Err(e) => (None, Some(e)),
@@ -72,6 +79,7 @@ impl Data {
             next_runs: next_runs(paths, &tree),
             tree,
             last_runs,
+            last_good,
             targets,
             env,
             error,
@@ -89,9 +97,49 @@ impl Data {
     }
 
     pub fn last_run(&self, file: &Path) -> Option<&Record> {
-        self.last_runs
-            .get(file)
-            .or_else(|| self.last_runs.get(&std::fs::canonicalize(file).ok()?))
+        of_job(&self.last_runs, file)
+    }
+
+    /// `None` if the last backup of a job is recent enough, or nobody wants to know.
+    pub fn outdated(&self, e: &JobEntry, now: jiff::Timestamp) -> Option<Outdated> {
+        let default = self.env.as_ref().map(|e| e.settings.clone());
+        let default = default.unwrap_or_default().outdated_days;
+        let limit = self.tree.outdated_days(&e.group, default)?;
+        if !e.job.enabled {
+            return None;
+        }
+        let good = of_job(&self.last_good, &e.path);
+        Outdated::new(good.map(|t| now.duration_since(*t)), limit)
+    }
+}
+
+fn of_job<'a, T>(all: &'a HashMap<PathBuf, T>, file: &Path) -> Option<&'a T> {
+    all.get(file)
+        .or_else(|| all.get(&std::fs::canonicalize(file).ok()?))
+}
+
+/// The last successful run of a job was too long ago.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outdated {
+    /// Since the last successful run; `None` if there was none.
+    pub days: Option<i64>,
+    /// More than twice as long as allowed.
+    pub is_long: bool,
+    /// The number of days that is allowed.
+    pub limit: u32,
+}
+
+impl Outdated {
+    fn new(age: Option<jiff::SignedDuration>, limit: u32) -> Option<Self> {
+        let allowed = jiff::SignedDuration::from_hours(24 * i64::from(limit));
+        if age.is_some_and(|a| a <= allowed) {
+            return None;
+        }
+        Some(Self {
+            days: age.map(|a| a.as_hours() / 24),
+            is_long: age.is_some_and(|a| a > allowed + allowed),
+            limit,
+        })
     }
 }
 
@@ -184,4 +232,25 @@ fn signature(paths: &Paths) -> u64 {
     // The next runs also change with time.
     (jiff::Timestamp::now().as_second() / 60).hash(&mut h);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_outdated() {
+        let hours = |h| Some(jiff::SignedDuration::from_hours(h));
+        let of = |h: i64| Outdated::new(hours(h), 7).map(|o| (o.days.unwrap(), o.is_long));
+        assert_eq!(of(0), None);
+        // The clock was wrong.
+        assert_eq!(of(-500), None);
+        assert_eq!(of(7 * 24), None);
+        assert_eq!(of(7 * 24 + 1), Some((7, false)));
+        assert_eq!(of(14 * 24), Some((14, false)));
+        assert_eq!(of(14 * 24 + 1), Some((14, true)));
+        let never = Outdated::new(None, 7).unwrap();
+        assert_eq!((never.days, never.is_long), (None, false));
+        assert!(Outdated::new(hours(1), u32::MAX).is_none());
+    }
 }

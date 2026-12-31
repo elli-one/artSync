@@ -93,7 +93,9 @@ that is compared, run or edited gets a tab of its own below them.
   A double click compares; nothing is changed. **New group** creates a group, if you like
   together with its first job; empty groups can be deleted in their context menu. There, you can
   also rename a group, give it colors, and enable or disable all of its jobs. Jobs can have a
-  symbol.
+  symbol. Jobs without a successful run for more than 7 days are marked in *Last run*, in red after
+  twice as long; groups show how many there are. *Settings* and the context menu of a group
+  (**Outdated backups…**) change the number of days.
   **Run** starts at once; you are only asked if a safety rule is violated or commands are
   not approved. *Settings* can turn on a confirmation before every run.
 - **Compare**: every planned action, filtered, searched, as a list or a tree. The context menu

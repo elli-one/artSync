@@ -97,12 +97,13 @@ pub mod icon {
     pub const OPEN_ALL: Icon = Icon("⏷", Tone::Weak);
     pub const CLOSE_ALL: Icon = Icon("⏵", Tone::Weak);
     pub const LOGS: Icon = Icon("📄", Tone::Info);
+    pub const OUTDATED: Icon = Icon("⚠", Tone::Warn);
 
     #[cfg(test)]
-    pub const ALL: [Icon; 27] = [
+    pub const ALL: [Icon; 28] = [
         COMPARE, RUN, STOP, PAUSE, EDIT, NEW, IMPORT, HISTORY, COPY, MOVE, DELETE, SOURCE, TARGET,
         SCHEDULE, SELECT, LEAVE_OUT, INCLUDE, EXCLUDE, FOLDER, NEW_GROUP, ENABLE, DISABLE, COLORS,
-        SYMBOL, OPEN_ALL, CLOSE_ALL, LOGS,
+        SYMBOL, OPEN_ALL, CLOSE_ALL, LOGS, OUTDATED,
     ];
 }
 

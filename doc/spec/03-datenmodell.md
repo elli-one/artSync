@@ -125,6 +125,7 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
   gleichzeitig) und `schedule`, der Zeitplan für alle aktivierten Jobs der Gruppe samt
   Untergruppen. `background` und `text` färben die Jobs der Gruppe in der Jobliste (`red`, `orange`,
   `yellow`, `green`, `teal`, `blue`, `purple`, `pink`, `gray`); Untergruppen erben, was sie nicht setzen.
+  `outdated_days` ersetzt für die Gruppe samt Untergruppen die globale Einstellung (`0` = nie).
 - `icon` eines Jobs (optional): `{"symbol": "📷", "color": "blue"}`, steht in der Jobliste vor dem Namen.
 - Hat ein Job dieselbe ID wie eine Gruppe, meint `Gruppe/` die Gruppe.
 - Jede Job-Datei trägt `format_version`, damit spätere Formatänderungen migriert werden können.
@@ -140,11 +141,13 @@ in der die FreeFileSync-Jobs heute liegen, siehe 09).
     "keep_days": 90
   },
   "queue": { "max_parallel": 4, "per_device": 1 },
-  "notifications": "problems"
+  "notifications": "problems",
+  "outdated_days": 7
 }
 ```
 
-`notifications`: `never`, `problems` (Standard) oder `all`.
+`notifications`: `never`, `problems` (Standard) oder `all`. `outdated_days`: nach so vielen Tagen ohne
+erfolgreichen Lauf gilt ein Job als veraltet (`0` = nie); der Standardwert wird nicht geschrieben.
 
 ## Automatischer Start (`automation` im Job)
 

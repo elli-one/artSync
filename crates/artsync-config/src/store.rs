@@ -51,6 +51,16 @@ impl JobTree {
         }
         c
     }
+
+    /// After how many days without a successful run the jobs of a group are outdated. The
+    /// closest group that sets it decides, otherwise `default`. `None` = never.
+    pub fn outdated_days(&self, group: &[String], default: u32) -> Option<u32> {
+        let own = (1..=group.len()).rev().find_map(|n| {
+            let options = self.groups.get(&group[..n])?;
+            options.outdated_days
+        });
+        Some(own.unwrap_or(default)).filter(|&n| n > 0)
+    }
 }
 
 /// Files in the job directory that are not jobs.
@@ -348,6 +358,9 @@ pub struct GroupOptions {
     pub background: Option<Color>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<Color>,
+    /// Instead of the global setting, including subgroups; 0 = never.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outdated_days: Option<u32>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -363,6 +376,7 @@ impl Default for GroupOptions {
             schedule: None,
             background: None,
             text: None,
+            outdated_days: None,
         }
     }
 }
@@ -678,6 +692,34 @@ mod tests {
             (Some(Color::Blue), Some(Color::Green))
         );
         assert_eq!(tree.colors(&["a".to_owned()]), GroupColors::default());
+    }
+
+    #[test]
+    fn when_a_group_is_outdated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let g = |p: &str| -> Vec<String> { p.split('/').map(str::to_owned).collect() };
+        create_group(root, &g("a/b/c")).unwrap();
+        create_group(root, &g("off")).unwrap();
+        change_group(root, &g("a"), |o| o.outdated_days = Some(30)).unwrap();
+        change_group(root, &g("a/b/c"), |o| o.outdated_days = Some(1)).unwrap();
+        change_group(root, &g("off"), |o| o.outdated_days = Some(0)).unwrap();
+        let tree = load_tree(root);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        for (group, days) in [
+            (vec![], Some(7)),
+            (g("other"), Some(7)),
+            (g("a"), Some(30)),
+            (g("a/b"), Some(30)),
+            (g("a/b/c"), Some(1)),
+            (g("off"), None),
+        ] {
+            assert_eq!(tree.outdated_days(&group, 7), days, "{group:?}");
+        }
+        assert_eq!(tree.outdated_days(&[], 0), None);
+        // Older versions do not know the setting.
+        let text = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!text.contains("outdated"), "{text}");
     }
 
     #[test]
