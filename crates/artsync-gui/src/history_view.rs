@@ -9,8 +9,11 @@ use artsync_core::session::Env;
 use eframe::egui::{self, Ui};
 
 use crate::app::Request;
+use crate::appearance::bold;
+use crate::layout::{Page, button, card, empty, field, filling_card, heading, message};
 use crate::widgets::{
-    self, Tone, cell, colored, duration, keep_widths, status_icon, status_tone, when,
+    self, Tone, cell, colored, column_name, duration, icon, keep_widths, status_icon, status_tone,
+    when,
 };
 
 const COLUMNS: [&str; 7] = [
@@ -62,19 +65,57 @@ impl HistoryView {
     }
 
     pub fn show(&mut self, ui: &mut Ui, state: &mut UiState, _requests: &mut Vec<Request>) {
-        ui.horizontal(|ui| {
-            let l = ui.label("Job or group");
-            ui.add(egui::TextEdit::singleline(&mut self.job).desired_width(280.0))
-                .labelled_by(l.id);
-            ui.checkbox(&mut self.only_problems, "Only runs with problems");
-            if ui.button("Read again").clicked() {
-                self.load();
-            }
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let l = ui.label(colored(ui, Tone::Weak, "Job or group"));
+                let width = 280.0_f32.min(ui.available_width() - 30.0);
+                ui.add(field(&mut self.job).desired_width(width))
+                    .labelled_by(l.id);
+                ui.checkbox(&mut self.only_problems, "Only runs with problems");
+                if button(ui, icon::HISTORY, "Read again").clicked() {
+                    self.load();
+                }
+            });
         });
+        // Below each other if there is not enough space for a part that can be resized.
+        if ui.available_height() < 380.0 {
+            Page::show(ui, |ui, page| {
+                page.rest(ui, 170.0, |ui| self.list(ui, state));
+                card(ui, |ui| self.selected(ui));
+            });
+            return;
+        }
+        let height = ui.available_height();
+        egui::Panel::bottom("run")
+            .resizable(true)
+            .default_size(210.0)
+            .size_range(90.0..=height - 200.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                top: 8,
+                ..Default::default()
+            }))
+            .show(ui, |ui| filling_card(ui, |ui| self.selected(ui)));
+        filling_card(ui, |ui| self.list(ui, state));
+    }
+
+    fn selected(&self, ui: &mut Ui) {
+        heading(ui, "Selected run");
+        let run = self.selected.zip(self.runs.as_ref().ok());
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| match run.and_then(|(i, r)| r.get(i)) {
+                Some(r) => details(ui, r, &self.problems),
+                None => empty(ui, "Select a run to see what went wrong in it."),
+            });
+    }
+
+    fn list(&mut self, ui: &mut Ui, state: &mut UiState) {
+        heading(ui, "Runs");
         let runs = match &self.runs {
             Ok(r) => r,
             Err(e) => {
-                ui.label(colored(ui, Tone::Bad, visible(e)));
+                message(ui, Tone::Bad, visible(e));
                 return;
             }
         };
@@ -92,23 +133,10 @@ impl HistoryView {
             .map(|(i, _)| i)
             .collect();
         if shown.is_empty() {
-            ui.label("No runs found.");
+            empty(ui, "No runs found.");
             return;
         }
         let mut clicked = None;
-        egui::Panel::bottom("run")
-            .resizable(true)
-            .default_size(190.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| match self.selected.and_then(|i| runs.get(i)) {
-                        Some(r) => details(ui, r, &self.problems),
-                        None => {
-                            ui.label("Select a run to see what went wrong in it.");
-                        }
-                    });
-            });
         let look = state.look.clone();
         let height = widgets::table_style(ui, &look);
         let mut widths = Vec::new();
@@ -116,7 +144,7 @@ impl HistoryView {
             .header(height, |mut h| {
                 for c in COLUMNS {
                     h.col(|ui| {
-                        ui.strong(c);
+                        column_name(ui, &look, c);
                     });
                 }
             })
@@ -179,11 +207,15 @@ fn run_row(row: &mut egui_extras::TableRow<'_, '_>, r: &Run) {
 }
 
 fn details(ui: &mut Ui, r: &Run, problems: &Result<Vec<LoggedProblem>, String>) {
-    ui.horizontal(|ui| {
-        ui.strong(format!("{}  {}", when(r.started), visible(&r.job_id)));
+    ui.horizontal_wrapped(|ui| {
+        let title = format!("{}  {}", when(r.started), visible(&r.job_id));
+        ui.label(egui::RichText::new(title).font(bold(14.0)));
         match &r.log {
             Some(l) => {
-                if ui.button("Open log").on_hover_text(show(l)).clicked() {
+                if button(ui, icon::LOGS, "Open log")
+                    .on_hover_text(show(l))
+                    .clicked()
+                {
                     widgets::open(l);
                 }
             }

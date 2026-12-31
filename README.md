@@ -86,7 +86,8 @@ devices. Limits of the sandbox:
 ## Graphical interface
 
 `target/release/artsync-gui` uses the same job files, safety rules, history and logs as the
-command line.
+command line. **Jobs**, **History**, **Import** and **Settings** are at the top right. Every job
+that is compared, run or edited gets a tab of its own below them.
 
 - **Jobs**: all jobs in their groups, with the last run and whether the target is connected.
   A double click compares; nothing is changed. **New group** creates a group, if you like
@@ -102,7 +103,10 @@ command line.
 - **Run**: progress, pause, stop. If the target is full, the run waits until there is space.
   Several jobs or groups run one after the other, or at the same time if their target devices
   are different, optionally without questions; a job that violates a safety rule is then not executed.
-- **Edit**, **History** and **Import** (from FreeFileSync, with a preview).
+- **Edit**: all options of a job on one page.
+- **History**: past runs, their errors and logs. **Import**: jobs of FreeFileSync, with a preview.
+- **Settings**: five color themes, each light and dark, sizes, parallel jobs, notifications, logs.
+  Changes apply at once.
 
 Without the background service, closing the window ends runs properly after asking. With it, they
 go on. The layout is stored in
@@ -396,3 +400,6 @@ If the log cannot be created, the run does not start.
 
 Code, comments, identifiers, commit messages and the user interface are in English.
 The specification in `doc/spec/` is currently written in German.
+
+The window contains the fonts Noto Sans and Noto Serif, which are licensed under the SIL Open Font
+License (`crates/artsync-gui/assets/OFL.txt`).

@@ -9,7 +9,11 @@ use artsync_import_ffs::{Import, Level, Outcome, read_dir, save_report, write_re
 use eframe::egui::{self, Ui};
 
 use crate::app::Request;
-use crate::widgets::{self, FolderDialog, Tone, colored};
+use crate::appearance::bold;
+use crate::layout::{
+    Page, button, button_if, empty, field, heading, message, note, primary, row, section,
+};
+use crate::widgets::{self, FolderDialog, Tone, colored, icon};
 
 type Read = (PathBuf, Result<Import, String>);
 
@@ -34,50 +38,61 @@ impl ImportView {
             self.read(ui.ctx());
         }
         self.receive(paths);
-        ui.heading("Import from FreeFileSync");
-        ui.label(
-            "Reads all .ffs_gui and .ffs_batch files in a folder; subfolders become groups. \
-             The files of FreeFileSync are only read.",
-        );
-        ui.horizontal(|ui| {
-            let l = ui.label("Folder");
-            let r = ui
-                .add(egui::TextEdit::singleline(&mut self.folder).desired_width(420.0))
-                .labelled_by(l.id);
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Browse…").clicked() {
-                self.dialog.open(self.folder.as_ref(), ui.ctx());
-            }
-            let has_folder = !self.folder.trim().is_empty();
-            if ui
-                .add_enabled(has_folder, egui::Button::new("Preview"))
-                .clicked()
-                || (enter && has_folder)
-            {
-                self.read(ui.ctx());
-            }
-            if self.reading.is_some() {
-                ui.spinner();
-            }
+        section(ui, "Import from FreeFileSync", |ui| {
+            note(
+                ui,
+                "Reads all .ffs_gui and .ffs_batch files in a folder; subfolders become groups. \
+                 The files of FreeFileSync are only read.",
+            );
+            row(ui, "Folder", "", |ui, id| {
+                let r = ui.add(field(&mut self.folder)).labelled_by(id);
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal_wrapped(|ui| {
+                    if button(ui, icon::FOLDER, "Browse…").clicked() {
+                        self.dialog.open(self.folder.as_ref(), ui.ctx());
+                    }
+                    let has_folder = !self.folder.trim().is_empty();
+                    if button_if(ui, has_folder, icon::COMPARE, "Preview").clicked()
+                        || (enter && has_folder)
+                    {
+                        self.read(ui.ctx());
+                    }
+                    if self.reading.is_some() {
+                        ui.spinner();
+                    }
+                });
+            });
         });
-        ui.separator();
+        let mut write = false;
+        Page::show(ui, |ui, page| {
+            page.rest(ui, 160.0, |ui| {
+                heading(ui, "Found jobs");
+                write = self.found(ui);
+            });
+        });
+        if write {
+            self.write(paths);
+            requests.push(Request::Refresh);
+        }
+    }
+
+    /// Returns whether to import them.
+    fn found(&mut self, ui: &mut Ui) -> bool {
         let Some((root, result)) = &self.import else {
-            return;
+            empty(ui, "Choose a folder to see what would be imported.");
+            return false;
         };
         let import = match result {
             Ok(i) => i,
             Err(e) => {
-                ui.label(colored(
-                    ui,
-                    Tone::Bad,
-                    format!("{}: {}", show(root), visible(e)),
-                ));
-                return;
+                let text = format!("{}: {}", show(root), visible(e));
+                message(ui, Tone::Bad, text);
+                return false;
             }
         };
         if import.jobs.is_empty() && import.failures.is_empty() {
-            ui.label("No FreeFileSync jobs were found there.");
-            return;
+            empty(ui, "No FreeFileSync jobs were found there.");
+            return false;
         }
         let count = |o: Outcome| self.outcomes.iter().filter(|r| **r == Ok(o)).count();
         let (new, differ) = (
@@ -86,14 +101,18 @@ impl ImportView {
         );
         let mut write = false;
         if self.done {
-            ui.strong(format!(
+            let text = format!(
                 "Done: {new} new, {} overwritten, {} kept.",
                 count(Outcome::Overwritten),
                 count(Outcome::Kept)
-            ));
+            );
+            ui.label(egui::RichText::new(text).font(bold(14.0)));
             ui.horizontal(|ui| match &self.report {
                 Some(Ok(p)) => {
-                    if ui.button("Open report").on_hover_text(show(p)).clicked() {
+                    if button(ui, icon::LOGS, "Open report")
+                        .on_hover_text(show(p))
+                        .clicked()
+                    {
                         widgets::open(p);
                     }
                 }
@@ -104,10 +123,10 @@ impl ImportView {
                 None => {}
             });
         } else {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let n = new + if self.overwrite { differ } else { 0 };
                 let label = format!("Import {}", widgets::count(n, "job"));
-                write = ui.add_enabled(n > 0, egui::Button::new(label)).clicked();
+                write = primary(ui, n > 0, Some(icon::IMPORT), &label).clicked();
                 if differ > 0 {
                     let text = format!("Replace {differ} existing jobs that differ");
                     ui.checkbox(&mut self.overwrite, text);
@@ -130,7 +149,7 @@ impl ImportView {
                         Err(_) => ("failed", Tone::Bad),
                     };
                     ui.horizontal(|ui| {
-                        ui.strong(visible(&j.id()));
+                        ui.label(egui::RichText::new(visible(&j.id())).font(bold(13.5)));
                         ui.label(colored(ui, tone, label));
                         if !j.job.enabled {
                             ui.label(colored(ui, Tone::Warn, "disabled"));
@@ -151,10 +170,7 @@ impl ImportView {
                     });
                 }
             });
-        if write {
-            self.write(paths);
-            requests.push(Request::Refresh);
-        }
+        write
     }
 
     fn read(&mut self, ctx: &egui::Context) {

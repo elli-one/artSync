@@ -7,11 +7,15 @@ use artsync_config::{
 };
 use artsync_core::names::{show, visible};
 use artsync_core::session::Env;
-use eframe::egui::{self, DragValue, RichText, Slider, Ui};
+use eframe::egui::{self, DragValue, Slider, Ui};
 
 use crate::app::Request;
-use crate::appearance::{PALETTES, palette_tile};
-use crate::widgets::{self, FolderDialog, Icon, Tone, colored, icon};
+use crate::appearance::{PALETTES, palette_tile, skin};
+use crate::layout::{
+    button, choice, field, message, note, push, row, scroll, section, toggle_value, two_columns,
+    unnamed,
+};
+use crate::widgets::{self, FolderDialog, Tone, icon};
 
 pub struct SettingsView {
     settings: Settings,
@@ -48,46 +52,39 @@ impl SettingsView {
         state: &mut UiState,
         requests: &mut Vec<Request>,
     ) {
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                centered(ui, |ui| {
-                    ui.add_space(8.0);
-                    ui.heading("Settings");
-                    ui.label(colored(ui, Tone::Weak, "Changes apply at once."));
-                    if let Some(e) = &self.error {
-                        ui.label(colored(ui, Tone::Bad, visible(e)));
-                    }
-                    ui.add_space(6.0);
-                    section(ui, icon::COLORS, "Appearance", |ui| {
-                        look(ui, &mut state.look)
-                    });
-                    section(ui, icon::RUN, "Running jobs", |ui| {
-                        name(
-                            ui,
-                            "Before a run",
-                            "Without this, you are only asked if a safety rule is violated",
-                        );
-                        ui.checkbox(
-                            &mut state.confirm_run,
-                            "Show the plan and ask before every run",
-                        )
-                        .on_hover_text("E.g. too many deletions or not enough space");
-                        ui.end_row();
-                        if !self.is_broken {
-                            self.queue(ui);
-                        }
-                    });
-                    if !self.is_broken {
-                        section(ui, icon::LOGS, "Logs", |ui| self.logs(ui, paths));
-                    }
-                    ui.label(colored(
+        scroll(ui, |ui| {
+            if let Some(e) = &self.error {
+                section(ui, "Problem", |ui| message(ui, Tone::Bad, visible(e)));
+            }
+            two_columns(ui, |ui, side| {
+                if side == 0 {
+                    section(ui, "Appearance", |ui| look(ui, &mut state.look));
+                    return;
+                }
+                section(ui, "Running jobs", |ui| {
+                    row(
                         ui,
-                        Tone::Weak,
-                        format!("Stored in {}", show(&paths.config_dir)),
-                    ));
-                })
+                        "Before a run",
+                        "Without this, you are only asked if a safety rule is violated",
+                        |ui, _| {
+                            ui.checkbox(
+                                &mut state.confirm_run,
+                                "Show the plan and ask before every run",
+                            )
+                            .on_hover_text("E.g. too many deletions or not enough space");
+                        },
+                    );
+                    if !self.is_broken {
+                        self.queue(ui);
+                    }
+                });
+                if !self.is_broken {
+                    section(ui, "Logs", |ui| self.logs(ui, paths));
+                }
+                let place = show(&paths.config_dir);
+                note(ui, &format!("Changes apply at once. Stored in {place}"));
             });
+        });
         self.save(ui, paths, requests);
     }
 
@@ -105,28 +102,21 @@ impl SettingsView {
                 &mut q.per_device,
             ),
         ] {
-            let l = name(ui, label, hint);
-            ui.add(DragValue::new(value).range(1..=32)).labelled_by(l);
-            ui.end_row();
+            row(ui, label, hint, |ui, id| {
+                ui.add(DragValue::new(value).range(1..=32)).labelled_by(id);
+            });
         }
-        let l = name(ui, "Notifications", "For runs of the service");
-        let names = [
-            (Notifications::Never, "never"),
-            (Notifications::Problems, "only problems"),
-            (Notifications::All, "all runs"),
-        ];
-        let n = &mut self.settings.notifications;
-        let current = names.iter().find(|(v, _)| v == n).map_or("", |(_, t)| t);
-        egui::ComboBox::from_id_salt("notifications")
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                for (v, text) in names {
-                    ui.selectable_value(n, v, text);
-                }
-            })
-            .response
-            .labelled_by(l);
-        ui.end_row();
+        choice(
+            ui,
+            "Notifications",
+            "For runs of the service",
+            &mut self.settings.notifications,
+            &[
+                (Notifications::Never, "never"),
+                (Notifications::Problems, "only problems"),
+                (Notifications::All, "all runs"),
+            ],
+        );
     }
 
     fn logs(&mut self, ui: &mut Ui, paths: &Paths) {
@@ -134,33 +124,29 @@ impl SettingsView {
             self.logs_dir = p.to_string_lossy().into_owned();
         }
         let default = paths.logs_dir(&Settings::default());
-        let l = name(ui, "Folder", "");
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.logs_dir)
-                    .hint_text(show(&default))
-                    .desired_width(320.0),
-            )
-            .labelled_by(l);
-            if ui.button("Browse…").clicked() {
-                let start = paths.logs_dir(&self.settings);
-                self.browse.open(&start, ui.ctx());
-            }
-            if ui.button("Open").clicked() {
-                widgets::open(&paths.logs_dir(&self.settings));
-            }
+        row(ui, "Folder", "", |ui, id| {
+            ui.add(field(&mut self.logs_dir).hint_text(show(&default)))
+                .labelled_by(id);
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, icon::FOLDER, "Browse…").clicked() {
+                    let start = paths.logs_dir(&self.settings);
+                    self.browse.open(&start, ui.ctx());
+                }
+                if button(ui, icon::LOGS, "Open").clicked() {
+                    widgets::open(&paths.logs_dir(&self.settings));
+                }
+            });
         });
-        ui.end_row();
         let logs = &mut self.settings.logs;
         let dir = self.logs_dir.trim();
         logs.dir = (!dir.is_empty()).then(|| PathBuf::from(dir));
-        name(ui, "Successful runs", "");
-        ui.checkbox(&mut logs.keep_successful, "Keep their logs, too");
-        ui.end_row();
-        let l = name(ui, "Delete logs after", "0 keeps them forever");
-        ui.add(DragValue::new(&mut logs.keep_days).suffix(" days"))
-            .labelled_by(l);
-        ui.end_row();
+        row(ui, "Successful runs", "", |ui, _| {
+            ui.checkbox(&mut logs.keep_successful, "Keep their logs, too");
+        });
+        row(ui, "Delete logs after", "0 keeps them forever", |ui, id| {
+            ui.add(DragValue::new(&mut logs.keep_days).suffix(" days"))
+                .labelled_by(id);
+        });
     }
 
     /// Not with every pixel or letter.
@@ -199,73 +185,22 @@ impl SettingsView {
     }
 }
 
-/// The part in the middle: long lines are hard to read, and settings far from their names, too.
-fn centered(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
-    const WIDTH: f32 = 760.0;
-    let mut rect = ui.available_rect_before_wrap();
-    let width = rect.width().min(WIDTH);
-    rect.min.x += ((rect.width() - width) / 2.0).round();
-    rect.max.x = rect.min.x + width;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), contents);
-}
-
-fn section(ui: &mut Ui, icon: Icon, title: &str, contents: impl FnOnce(&mut Ui)) {
-    egui::Frame::group(ui.style())
-        .fill(ui.visuals().faint_bg_color)
-        .inner_margin(16.0)
-        .corner_radius(10.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(icon.text(ui).size(18.0));
-                ui.label(RichText::new(title).strong().size(16.0));
-            });
-            ui.separator();
-            ui.add_space(4.0);
-            egui::Grid::new(title)
-                .num_columns(2)
-                .min_col_width(NAMES)
-                .max_col_width(ui.available_width() - NAMES)
-                .spacing([20.0, 14.0])
-                .show(ui, contents);
-        });
-    ui.add_space(12.0);
-}
-
-/// Width of the names of the settings.
-const NAMES: f32 = 230.0;
-
-/// The name of a setting, with an explanation below.
-fn name(ui: &mut Ui, text: &str, hint: &str) -> egui::Id {
-    ui.vertical(|ui| {
-        ui.set_width(NAMES);
-        ui.spacing_mut().item_spacing.y = 1.0;
-        let l = ui.label(text);
-        if !hint.is_empty() {
-            let hint = colored(ui, Tone::Weak, hint).small();
-            ui.add(egui::Label::new(hint).wrap());
-        }
-        l.id
-    })
-    .inner
-}
-
 fn look(ui: &mut Ui, look: &mut Look) {
-    name(ui, "Brightness", "");
-    ui.horizontal(|ui| {
-        for (v, text) in [
-            (Theme::System, "like the system"),
-            (Theme::Light, "light"),
-            (Theme::Dark, "dark"),
-        ] {
-            ui.selectable_value(&mut look.theme, v, text);
-        }
+    row(ui, "Brightness", "", |ui, _| {
+        ui.horizontal_wrapped(|ui| {
+            for (v, text) in [
+                (Theme::System, "like the system"),
+                (Theme::Light, "light"),
+                (Theme::Dark, "dark"),
+            ] {
+                toggle_value(ui, &mut look.theme, v, text);
+            }
+        });
     });
-    ui.end_row();
-    name(ui, "Theme", "Each has a light and a dark version");
-    // The row has to be as high as the tiles.
-    ui.vertical(|ui| {
-        ui.horizontal_top(|ui| {
+    let hint = "Each has a light and a dark version";
+    row(ui, "Theme", hint, |ui, _| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
             for (p, text) in PALETTES {
                 if palette_tile(ui, p, text, look.palette == p).clicked() {
                     look.palette = p;
@@ -273,30 +208,39 @@ fn look(ui: &mut Ui, look: &mut Look) {
             }
         });
     });
-    ui.end_row();
-    let l = name(ui, "Font size of the tables", "");
-    ui.add(Slider::new(&mut look.table_font, Look::TABLE_FONT).step_by(0.5))
-        .labelled_by(l);
-    ui.end_row();
-    let l = name(ui, "Height of the rows", "Added to the height of the text");
-    ui.add(Slider::new(&mut look.row_space, Look::ROW_SPACE).step_by(1.0))
-        .labelled_by(l);
-    ui.end_row();
-    name(ui, "Rows", "");
-    ui.checkbox(&mut look.row_frames, "Draw a frame around each row");
-    ui.end_row();
-    name(ui, "Size of everything", "");
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        // Not a slider: it would move away under the pointer.
-        for z in [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0] {
-            ui.selectable_value(&mut look.zoom, z, format!("{:.0} %", z * 100.0));
+    row(ui, "Font size of the tables", "", |ui, id| {
+        slider_colors(ui);
+        ui.add(Slider::new(&mut look.table_font, Look::TABLE_FONT).step_by(0.5))
+            .labelled_by(id);
+    });
+    let hint = "Added to the height of the text";
+    row(ui, "Height of the rows", hint, |ui, id| {
+        slider_colors(ui);
+        ui.add(Slider::new(&mut look.row_space, Look::ROW_SPACE).step_by(1.0))
+            .labelled_by(id);
+    });
+    row(ui, "Rows", "", |ui, _| {
+        ui.checkbox(&mut look.row_frames, "Draw a frame around each row");
+    });
+    row(ui, "Size of everything", "", |ui, _| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 6.0);
+            // Not a slider: it would move away under the pointer.
+            for z in [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0] {
+                let text = format!("{:.0} %", z * 100.0);
+                toggle_value(ui, &mut look.zoom, z, &text);
+            }
+        });
+    });
+    unnamed(ui, |ui| {
+        if push(ui, "Reset the appearance").clicked() {
+            *look = Look::default();
         }
     });
-    ui.end_row();
-    ui.label("");
-    if ui.button("Reset the appearance").clicked() {
-        *look = Look::default();
-    }
-    ui.end_row();
+}
+
+/// The rail is as light as the card in the light themes.
+fn slider_colors(ui: &mut Ui) {
+    let line = skin(ui).frame;
+    ui.visuals_mut().widgets.inactive.bg_fill = line;
 }

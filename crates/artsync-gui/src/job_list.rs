@@ -17,12 +17,13 @@ use artsync_core::task::{Done, Origin, Phase, Task};
 use eframe::egui::{self, RichText, Ui};
 
 use crate::app::{App, Request};
-use crate::appearance::{color_picker, icon_picker, icon_text, rgb, row_fill};
+use crate::appearance::{bold, color_picker, icon_picker, icon_text, rgb, row_fill};
 use crate::data::{Data, TargetState};
+use crate::layout::{self, Page, button, button_if, card, field, list, primary, push, row};
 use crate::schedule_form::ScheduleForm;
 use crate::widgets::{
-    self, Tone, button, button_if, cell, colored, duration, icon, keep_widths, status_icon,
-    status_tone, tool, when,
+    self, Tone, cell, colored, column_name, duration, icon, keep_widths, menu_item, menu_item_if,
+    status_icon, status_tone, when,
 };
 
 const COLUMNS: [&str; 7] = [
@@ -126,26 +127,21 @@ impl JobList {
         {
             self.selected = data.tree.jobs.iter().map(|e| e.path.clone()).collect();
         }
-        self.toolbar(ui, data, tasks, state, requests);
-        ui.separator();
-        if !data.tree.errors.is_empty() {
-            let n = data.tree.errors.len();
-            let title = colored(ui, Tone::Bad, format!("⚠ {n} files cannot be used"));
-            egui::CollapsingHeader::new(title)
-                .id_salt("broken")
-                .show(ui, |ui| {
-                    for e in &data.tree.errors {
-                        ui.label(visible(&e.to_string()));
-                    }
-                });
-        }
-        if data.tree.jobs.is_empty() && data.tree.folders.is_empty() {
-            if welcome(ui, paths, requests) {
-                self.dialog = Some(new_group(&[]));
+        Page::show(ui, |ui, page| {
+            card(ui, |ui| self.toolbar(ui, data, tasks, state, requests));
+            if !data.tree.errors.is_empty() {
+                card(ui, |ui| broken(ui, data));
             }
-        } else {
-            self.table(ui, data, tasks, state, requests);
-        }
+            page.rest(ui, 200.0, |ui| {
+                if data.tree.jobs.is_empty() && data.tree.folders.is_empty() {
+                    if welcome(ui, paths, requests) {
+                        self.dialog = Some(new_group(&[]));
+                    }
+                } else {
+                    self.table(ui, data, tasks, state, requests);
+                }
+            });
+        });
         self.dialogs(ui.ctx(), data, tasks, paths, state, requests);
     }
 
@@ -173,8 +169,18 @@ impl JobList {
             .filter(|t| t.is_active())
             .collect();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            if tool(ui, one.is_some(), icon::COMPARE, "Compare")
+            let can_run = selected.iter().any(|e| e.job.enabled) && running.is_empty();
+            let label = match selected.len() {
+                0 | 1 => "Run".to_owned(),
+                n => format!("Run selected ({n})"),
+            };
+            if primary(ui, can_run, Some(icon::RUN), &label)
+                .on_hover_text("Runs the selected jobs. Select several with Ctrl, Shift or Ctrl+A.")
+                .clicked()
+            {
+                self.run(&selected, state.confirm_run, requests);
+            }
+            if button_if(ui, one.is_some(), icon::COMPARE, "Compare")
                 .on_hover_text("Show what a run would do; changes nothing")
                 .clicked()
                 && let Some(e) = one
@@ -184,47 +190,27 @@ impl JobList {
                     delete_first: false,
                 });
             }
-            let can_run = selected.iter().any(|e| e.job.enabled) && running.is_empty();
-            let label = match selected.len() {
-                0 | 1 => "Run".to_owned(),
-                n => format!("Run selected ({n})"),
-            };
-            if tool(ui, can_run, icon::RUN, &label)
-                .on_hover_text("Runs the selected jobs. Select several with Ctrl, Shift or Ctrl+A.")
-                .clicked()
-            {
-                self.run(&selected, state.confirm_run, requests);
-            }
-            if tool(ui, !running.is_empty(), icon::STOP, "Stop").clicked() {
+            if button_if(ui, !running.is_empty(), icon::STOP, "Stop").clicked() {
                 running.iter().for_each(|t| t.stop());
             }
-            ui.separator();
-            if tool(ui, true, icon::NEW, "New job").clicked() {
-                requests.push(Request::New(one.map_or(Vec::new(), |e| e.group.clone())));
-            }
-            if tool(ui, true, icon::NEW_GROUP, "New group")
-                .on_hover_text("Groups keep jobs together, e.g. all jobs of a backup disk")
-                .clicked()
-            {
-                self.dialog = Some(new_group(&[]));
-            }
-            if tool(ui, one.is_some(), icon::EDIT, "Edit").clicked()
+            ui.add_space(12.0);
+            if button_if(ui, one.is_some(), icon::EDIT, "Edit").clicked()
                 && let Some(e) = one
             {
                 requests.push(Request::Edit(e.path.clone()));
             }
-            if tool(ui, !selected.is_empty(), icon::DELETE, "Delete").clicked() {
+            if button_if(ui, !selected.is_empty(), icon::DELETE, "Delete").clicked() {
                 self.dialog = Some(Dialog::Delete(self.selected.iter().cloned().collect()));
             }
-            ui.separator();
-            if tool(ui, true, icon::HISTORY, "History").clicked() {
-                requests.push(Request::History(one.map(JobEntry::id)));
+            ui.add_space(12.0);
+            if button(ui, icon::NEW, "New job").clicked() {
+                requests.push(Request::New(one.map_or(Vec::new(), |e| e.group.clone())));
             }
-            if tool(ui, true, icon::IMPORT, "Import").clicked() {
-                requests.push(Request::Import);
-            }
-            if tool(ui, true, icon::SETTINGS, "Settings").clicked() {
-                requests.push(Request::Settings);
+            if button(ui, icon::NEW_GROUP, "New group")
+                .on_hover_text("Groups keep jobs together, e.g. all jobs of a backup disk")
+                .clicked()
+            {
+                self.dialog = Some(new_group(&[]));
             }
         });
     }
@@ -330,7 +316,7 @@ impl JobList {
                             }
                             _ => "",
                         };
-                        ui.strong(format!("{name}{arrow}"));
+                        column_name(ui, &look, format!("{name}{arrow}"));
                     });
                     if r.clicked() {
                         sort = Some(name);
@@ -352,7 +338,7 @@ impl JobList {
                             let name = path.last().map_or("", String::as_str);
                             ui.label(arrow);
                             ui.label(icon::FOLDER.text(ui));
-                            let mut name = RichText::new(visible(name)).strong();
+                            let mut name = RichText::new(visible(name)).font(bold(look.table_font));
                             if let Some(c) = colors.text {
                                 name = name.color(rgb(c, dark));
                             }
@@ -379,7 +365,7 @@ impl JobList {
                                 .filter(|e| e.group.starts_with(path))
                                 .collect();
                             let has_jobs = !members.is_empty();
-                            if button_if(ui, has_jobs, icon::RUN, "Run group…").clicked() {
+                            if menu_item_if(ui, has_jobs, icon::RUN, "Run group…").clicked() {
                                 let parallel = data
                                     .tree
                                     .groups
@@ -387,19 +373,20 @@ impl JobList {
                                     .is_some_and(|g| !g.run_sequential);
                                 self.series(&members, &format!("Run the group {id}"), parallel);
                             }
-                            if button(ui, icon::SCHEDULE, "Schedule…").clicked() {
+                            if menu_item(ui, icon::SCHEDULE, "Schedule…").clicked() {
                                 self.dialog = Some(schedule_of(path, &members, data));
                             }
-                            if button_if(ui, has_jobs, icon::SELECT, "Select all jobs").clicked() {
+                            if menu_item_if(ui, has_jobs, icon::SELECT, "Select all jobs").clicked()
+                            {
                                 self.selected = members.iter().map(|e| e.path.clone()).collect();
                             }
-                            if button(ui, icon::NEW, "New job here").clicked() {
+                            if menu_item(ui, icon::NEW, "New job here").clicked() {
                                 requests.push(Request::New(path.clone()));
                             }
-                            if button(ui, icon::NEW_GROUP, "New group here…").clicked() {
+                            if menu_item(ui, icon::NEW_GROUP, "New group here…").clicked() {
                                 self.dialog = Some(new_group(path));
                             }
-                            if button(ui, icon::HISTORY, "History").clicked() {
+                            if menu_item(ui, icon::HISTORY, "History").clicked() {
                                 requests.push(Request::History(Some(format!("{id}/"))));
                             }
                             ui.separator();
@@ -408,20 +395,20 @@ impl JobList {
                                 (true, icon::ENABLE, "Enable all jobs"),
                                 (false, icon::DISABLE, "Disable all jobs"),
                             ] {
-                                if button_if(ui, is_on(!on), icon, text).clicked() {
+                                if menu_item_if(ui, is_on(!on), icon, text).clicked() {
                                     enable(&members, on, requests);
                                 }
                             }
                             ui.separator();
-                            if button(ui, icon::OPEN_ALL, "Expand all groups").clicked() {
+                            if menu_item(ui, icon::OPEN_ALL, "Expand all groups").clicked() {
                                 closed_groups = Some(BTreeSet::new());
                             }
-                            if button(ui, icon::CLOSE_ALL, "Collapse all groups").clicked() {
+                            if menu_item(ui, icon::CLOSE_ALL, "Collapse all groups").clicked() {
                                 let all = data.tree.folders.iter().map(|f| f.join("/"));
                                 closed_groups = Some(all.collect());
                             }
                             ui.separator();
-                            if button(ui, icon::COLORS, "Colors…").clicked() {
+                            if menu_item(ui, icon::COLORS, "Colors…").clicked() {
                                 let own = data.tree.groups.get(path);
                                 self.dialog = Some(Dialog::Colors {
                                     group: path.clone(),
@@ -430,7 +417,7 @@ impl JobList {
                                     error: None,
                                 });
                             }
-                            if button(ui, icon::EDIT, "Rename…").clicked() {
+                            if menu_item(ui, icon::EDIT, "Rename…").clicked() {
                                 self.dialog = Some(Dialog::RenameGroup {
                                     group: path.clone(),
                                     name: path.last().cloned().unwrap_or_default(),
@@ -440,7 +427,7 @@ impl JobList {
                             let is_below =
                                 |f: &Vec<String>| f.len() > path.len() && f.starts_with(path);
                             let is_empty = !has_jobs && !data.tree.folders.iter().any(is_below);
-                            if button_if(ui, is_empty, icon::DELETE, "Delete empty group…")
+                            if menu_item_if(ui, is_empty, icon::DELETE, "Delete empty group…")
                                 .clicked()
                             {
                                 self.dialog = Some(Dialog::DeleteGroup {
@@ -524,43 +511,43 @@ impl JobList {
             let jobs = data.tree.jobs.iter();
             let selected: Vec<_> = jobs.filter(|e| self.selected.contains(&e.path)).collect();
             let can_run = selected.iter().any(|e| e.job.enabled);
-            if button_if(ui, can_run, icon::RUN, "Run the selected jobs").clicked() {
+            if menu_item_if(ui, can_run, icon::RUN, "Run the selected jobs").clicked() {
                 self.run(&selected, confirm, requests);
             }
-            if button(ui, icon::SCHEDULE, "Run with options…").clicked() {
+            if menu_item(ui, icon::SCHEDULE, "Run with options…").clicked() {
                 self.series(&selected, "Run the selected jobs", false);
             }
             ui.separator();
             let is_on = |on: bool| selected.iter().any(|e| e.job.enabled == on);
-            if button_if(ui, is_on(false), icon::ENABLE, "Enable the selected jobs").clicked() {
+            if menu_item_if(ui, is_on(false), icon::ENABLE, "Enable the selected jobs").clicked() {
                 enable(&selected, true, requests);
             }
-            if button_if(ui, is_on(true), icon::DISABLE, "Disable the selected jobs").clicked() {
+            if menu_item_if(ui, is_on(true), icon::DISABLE, "Disable the selected jobs").clicked() {
                 enable(&selected, false, requests);
             }
-            if button(ui, icon::SYMBOL, "Symbol…").clicked() {
+            if menu_item(ui, icon::SYMBOL, "Symbol…").clicked() {
                 self.dialog = Some(Dialog::Icon {
                     files: selected.iter().map(|e| e.path.clone()).collect(),
                     icon: e.job.icon.clone(),
                 });
             }
             ui.separator();
-            if button(ui, icon::DELETE, "Delete the selected jobs…").clicked() {
+            if menu_item(ui, icon::DELETE, "Delete the selected jobs…").clicked() {
                 self.dialog = Some(Dialog::Delete(self.selected.iter().cloned().collect()));
             }
             return;
         }
-        if button_if(ui, e.job.enabled, icon::RUN, "Run").clicked() {
+        if menu_item_if(ui, e.job.enabled, icon::RUN, "Run").clicked() {
             self.run(&[e], confirm, requests);
         }
-        if button(ui, icon::COMPARE, "Compare").clicked() {
+        if menu_item(ui, icon::COMPARE, "Compare").clicked() {
             requests.push(Request::Compare {
                 file: file(),
                 delete_first: false,
             });
         }
         ui.separator();
-        if button(ui, icon::EDIT, "Edit").clicked() {
+        if menu_item(ui, icon::EDIT, "Edit").clicked() {
             requests.push(Request::Edit(file()));
         }
         let (icon, text) = if e.job.enabled {
@@ -568,16 +555,16 @@ impl JobList {
         } else {
             (icon::ENABLE, "Enable")
         };
-        if button(ui, icon, text).clicked() {
+        if menu_item(ui, icon, text).clicked() {
             enable(&[e], !e.job.enabled, requests);
         }
-        if button(ui, icon::SYMBOL, "Symbol…").clicked() {
+        if menu_item(ui, icon::SYMBOL, "Symbol…").clicked() {
             self.dialog = Some(Dialog::Icon {
                 files: vec![file()],
                 icon: e.job.icon.clone(),
             });
         }
-        if button(ui, icon::COPY, "Duplicate…").clicked() {
+        if menu_item(ui, icon::COPY, "Duplicate…").clicked() {
             self.dialog = Some(Dialog::Move {
                 file: file(),
                 group: e.group.join("/"),
@@ -586,7 +573,7 @@ impl JobList {
                 error: None,
             });
         }
-        if button(ui, icon::MOVE, "Move or rename…").clicked() {
+        if menu_item(ui, icon::MOVE, "Move or rename…").clicked() {
             self.dialog = Some(Dialog::Move {
                 file: file(),
                 group: e.group.join("/"),
@@ -595,17 +582,17 @@ impl JobList {
                 error: None,
             });
         }
-        if button(ui, icon::DELETE, "Delete…").clicked() {
+        if menu_item(ui, icon::DELETE, "Delete…").clicked() {
             self.dialog = Some(Dialog::Delete(vec![file()]));
         }
         ui.separator();
-        if button(ui, icon::SOURCE, "Open source").clicked() {
+        if menu_item(ui, icon::SOURCE, "Open source").clicked() {
             widgets::open(&e.job.source);
         }
-        if button(ui, icon::TARGET, "Open target").clicked() {
+        if menu_item(ui, icon::TARGET, "Open target").clicked() {
             widgets::open(&e.job.target);
         }
-        if button(ui, icon::HISTORY, "History").clicked() {
+        if menu_item(ui, icon::HISTORY, "History").clicked() {
             requests.push(Request::History(Some(e.id())));
         }
     }
@@ -623,8 +610,7 @@ impl JobList {
             return;
         };
         let mut close = false;
-        let r = egui::Modal::new(egui::Id::unique("jobs-dialog")).show(ctx, |ui| {
-            ui.set_width(500.0);
+        let r = layout::dialog(ctx, "jobs-dialog", 520.0, |ui| {
             close = match &mut dialog {
                 Dialog::Series { .. } => series_dialog(ui, &mut dialog, requests),
                 Dialog::Move { .. } => move_dialog(ui, &mut dialog, data, paths, requests),
@@ -650,15 +636,12 @@ impl JobList {
 /// Returns whether a group is to be created.
 fn welcome(ui: &mut Ui, paths: &Paths, requests: &mut Vec<Request>) -> bool {
     let mut group = false;
-    ui.add_space(60.0);
+    ui.add_space((ui.available_height() * 0.25).min(120.0));
     ui.vertical_centered(|ui| {
-        ui.heading("There are no jobs yet");
+        layout::title(ui, "There are no jobs yet");
         ui.label("A job mirrors a source folder to a target folder.");
-        ui.label(colored(
-            ui,
-            Tone::Weak,
-            format!("They are stored in {}", show(&paths.jobs_dir())),
-        ));
+        let place = show(&paths.jobs_dir());
+        layout::note(ui, &format!("They are stored in {place}"));
         ui.add_space(12.0);
         if button(ui, icon::IMPORT, "Import from FreeFileSync…").clicked() {
             requests.push(Request::Import);
@@ -669,6 +652,22 @@ fn welcome(ui: &mut Ui, paths: &Paths, requests: &mut Vec<Request>) -> bool {
         group = button(ui, icon::NEW_GROUP, "Create a group…").clicked();
     });
     group
+}
+
+/// Files that cannot be shown as jobs.
+fn broken(ui: &mut Ui, data: &Data) {
+    let n = data.tree.errors.len();
+    let title = colored(ui, Tone::Bad, format!("⚠ {n} files cannot be used"));
+    egui::CollapsingHeader::new(title)
+        .id_salt("broken")
+        .show(ui, |ui| {
+            let list = egui::ScrollArea::vertical().max_height(130.0);
+            list.show(ui, |ui| {
+                for e in &data.tree.errors {
+                    ui.label(visible(&e.to_string()));
+                }
+            });
+        });
 }
 
 /// All groups as text, and the empty one for jobs without a group.
@@ -1020,7 +1019,7 @@ fn series_dialog(ui: &mut Ui, d: &mut Dialog, requests: &mut Vec<Request>) -> bo
     else {
         return true;
     };
-    ui.heading(visible(title));
+    layout::title(ui, visible(title));
     let mut text = format!("{}.", widgets::count(files.len(), "job"));
     if *disabled > 0 {
         text += &format!(" {disabled} are disabled and skipped.");
@@ -1063,8 +1062,7 @@ fn series_dialog(ui: &mut Ui, d: &mut Dialog, requests: &mut Vec<Request>) -> bo
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        let start = ui.add_enabled(!files.is_empty(), egui::Button::new("▶ Start"));
-        if start.clicked() {
+        if primary(ui, !files.is_empty(), Some(icon::RUN), "Start").clicked() {
             requests.push(Request::RunSeries(Series {
                 files: files.clone(),
                 ask: *ask,
@@ -1078,7 +1076,7 @@ fn series_dialog(ui: &mut Ui, d: &mut Dialog, requests: &mut Vec<Request>) -> bo
             }));
             return true;
         }
-        ui.button("Cancel").clicked()
+        push(ui, "Cancel").clicked()
     })
     .inner
 }
@@ -1113,19 +1111,16 @@ fn schedule_dialog(
     else {
         return true;
     };
-    ui.heading(format!(
-        "Schedule of the group {}",
-        visible(&group.join("/"))
-    ));
+    layout::title(
+        ui,
+        format!("Schedule of the group {}", visible(&group.join("/"))),
+    );
     ui.label(
         "All enabled jobs of the group run without asking. A job that violates a safety rule \
          is not executed.",
     );
     ui.add_space(6.0);
-    egui::Grid::new("group-schedule")
-        .num_columns(2)
-        .spacing([12.0, 6.0])
-        .show(ui, |ui| form.show(ui));
+    form.show(ui);
     let mut parallel = !*sequential;
     ui.checkbox(
         &mut parallel,
@@ -1146,7 +1141,7 @@ fn schedule_dialog(
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        let save = ui.add_enabled(schedule.is_ok(), egui::Button::new("Save"));
+        let save = primary(ui, schedule.is_ok(), None, "Save");
         if save.clicked()
             && let Ok(schedule) = schedule
         {
@@ -1162,7 +1157,7 @@ fn schedule_dialog(
                 Err(e) => *error = Some(e.to_string()),
             }
         }
-        ui.button("Cancel").clicked()
+        push(ui, "Cancel").clicked()
     })
     .inner
 }
@@ -1189,7 +1184,7 @@ fn move_dialog(
     } else {
         "Move or rename the job"
     };
-    ui.heading(title);
+    layout::title(ui, title);
     name_and_group(ui, group, key, &groups(data));
     if *copy {
         ui.label("The copy is disabled until you enable it in the editor.");
@@ -1202,7 +1197,7 @@ fn move_dialog(
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let label = if *copy { "Duplicate" } else { "Move" };
-        if ui.button(label).clicked() {
+        if primary(ui, true, None, label).clicked() {
             let done = target_file(paths, group, key).and_then(|to| {
                 if *copy {
                     let e = data.tree.jobs.iter().find(|e| e.path == *file);
@@ -1227,7 +1222,7 @@ fn move_dialog(
                 Err(e) => *error = Some(e),
             }
         }
-        ui.button("Cancel").clicked()
+        push(ui, "Cancel").clicked()
     })
     .inner
 }
@@ -1239,33 +1234,27 @@ pub fn name_and_group(
     key: &mut String,
     groups: &BTreeSet<String>,
 ) {
-    egui::Grid::new("location").num_columns(2).show(ui, |ui| {
-        let l = ui.label("File name");
-        ui.text_edit_singleline(key).labelled_by(l.id);
-        ui.end_row();
-        let l = ui.label("Group");
+    layout::text(ui, "File name", key, "");
+    row(ui, "Group", "", |ui, id| {
         ui.horizontal(|ui| {
-            ui.text_edit_singleline(group)
-                .labelled_by(l.id)
+            const CHOOSE: f32 = 100.0;
+            let width = layout::field_width(ui, CHOOSE);
+            ui.add(field(group).desired_width(width))
+                .labelled_by(id)
                 .on_hover_text("Empty for no group; NAS/Photos is a group within NAS");
-            egui::ComboBox::from_id_salt("groups")
-                .selected_text("choose")
-                .show_ui(ui, |ui| {
-                    for g in groups {
-                        let name = if g.is_empty() { "(no group)" } else { g };
-                        if ui.selectable_label(g == group, visible(name)).clicked() {
-                            group.clone_from(g);
-                        }
+            list(ui, "groups", "choose", CHOOSE).show_ui(ui, |ui| {
+                for g in groups {
+                    let name = if g.is_empty() { "(no group)" } else { g };
+                    if ui.selectable_label(g == group, visible(name)).clicked() {
+                        group.clone_from(g);
                     }
-                });
+                }
+            });
         });
-        ui.end_row();
         let typed = parse_group(group).map(|g| g.join("/")).unwrap_or_default();
         if !typed.is_empty() && !groups.contains(&typed) {
-            ui.label("");
             let text = format!("The new group {} will be created.", visible(&typed));
             ui.label(colored(ui, Tone::Info, text));
-            ui.end_row();
         }
     });
 }
@@ -1297,6 +1286,14 @@ fn new_group(parent: &[String]) -> Dialog {
     }
 }
 
+/// The field in which to type first.
+fn group_name(ui: &mut Ui, name: &mut String) {
+    let r = layout::text(ui, "Group name", name, "");
+    if ui.memory(|m| m.focused().is_none()) {
+        r.request_focus();
+    }
+}
+
 fn new_group_dialog(
     ui: &mut Ui,
     d: &mut Dialog,
@@ -1312,33 +1309,27 @@ fn new_group_dialog(
     else {
         return true;
     };
-    ui.heading("New group");
+    layout::title(ui, "New group");
     ui.label("A group keeps jobs together, e.g. all jobs of a backup disk.");
     ui.add_space(6.0);
-    egui::Grid::new("new-group").num_columns(2).show(ui, |ui| {
-        let l = ui.label("Group name");
-        let r = ui.text_edit_singleline(name).labelled_by(l.id);
-        if ui.memory(|m| m.focused().is_none()) {
-            r.request_focus();
+    group_name(ui, name);
+    let shown = |g: &str| {
+        if g.is_empty() {
+            "(no group)".into()
+        } else {
+            visible(g)
         }
-        ui.end_row();
-        ui.label("Within");
-        let shown = |g: &str| {
-            if g.is_empty() {
-                "(no group)".into()
-            } else {
-                visible(g)
-            }
-        };
-        egui::ComboBox::from_id_salt("parent")
-            .selected_text(shown(parent))
+    };
+    row(ui, "Within", "", |ui, id| {
+        list(ui, "parent", shown(parent), 300.0)
             .show_ui(ui, |ui| {
                 for g in groups(data) {
                     let text = shown(&g);
                     ui.selectable_value(parent, g, text);
                 }
-            });
-        ui.end_row();
+            })
+            .response
+            .labelled_by(id);
     });
     if let Some(e) = error {
         ui.label(colored(ui, Tone::Bad, visible(e)));
@@ -1346,8 +1337,8 @@ fn new_group_dialog(
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let can_create = !name.trim().is_empty();
-        let with_job = ui.add_enabled(can_create, egui::Button::new("Create and add a job"));
-        let only = ui.add_enabled(can_create, egui::Button::new("Create"));
+        let with_job = primary(ui, can_create, None, "Create and add a job");
+        let only = layout::push_if(ui, can_create, "Create");
         if with_job.clicked() || only.clicked() {
             let done = parse_group(&format!("{parent}/{name}")).and_then(|g| {
                 if data.tree.folders.contains(&g) {
@@ -1367,7 +1358,7 @@ fn new_group_dialog(
                 Err(e) => *error = Some(e),
             }
         }
-        ui.button("Cancel").clicked()
+        push(ui, "Cancel").clicked()
     })
     .inner
 }
@@ -1379,7 +1370,7 @@ fn delete_group_dialog(
     paths: &Paths,
     requests: &mut Vec<Request>,
 ) -> bool {
-    ui.heading("Delete the group?");
+    layout::title(ui, "Delete the group?");
     ui.label(visible(&group.join("/")));
     ui.label("It contains no jobs. Its schedule, if it has one, is deleted, too.");
     if let Some(e) = error {
@@ -1387,7 +1378,7 @@ fn delete_group_dialog(
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui.button("Delete").clicked() {
+        if primary(ui, true, None, "Delete").clicked() {
             match remove_group(&paths.jobs_dir(), group) {
                 Ok(()) => {
                     requests.push(Request::Refresh);
@@ -1396,7 +1387,7 @@ fn delete_group_dialog(
                 Err(e) => *error = Some(e.to_string()),
             }
         }
-        ui.button("Cancel").clicked()
+        push(ui, "Cancel").clicked()
     })
     .inner
 }
@@ -1412,22 +1403,16 @@ fn rename_group_dialog(
     let Dialog::RenameGroup { group, name, error } = d else {
         return true;
     };
-    ui.heading("Rename the group");
+    layout::title(ui, "Rename the group");
     ui.label("Its jobs, their history and its schedule are kept.");
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let l = ui.label("Group name");
-        let r = ui.text_edit_singleline(name).labelled_by(l.id);
-        if ui.memory(|m| m.focused().is_none()) {
-            r.request_focus();
-        }
-    });
+    group_name(ui, name);
     if let Some(e) = error {
         ui.label(colored(ui, Tone::Bad, visible(e)));
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui.button("Rename").clicked() {
+        if primary(ui, true, None, "Rename").clicked() {
             match rename(paths, group, name.trim(), tasks, state) {
                 Ok(warning) => {
                     requests.extend(warning.map(Request::Error));
@@ -1437,7 +1422,7 @@ fn rename_group_dialog(
                 Err(e) => *error = Some(e),
             }
         }
-        ui.button("Cancel").clicked()
+        push(ui, "Cancel").clicked()
     })
     .inner
 }
@@ -1493,37 +1478,35 @@ fn colors_dialog(ui: &mut Ui, d: &mut Dialog, paths: &Paths, requests: &mut Vec<
     else {
         return true;
     };
-    ui.heading(format!("Colors of the group {}", visible(&group.join("/"))));
+    layout::title(
+        ui,
+        format!("Colors of the group {}", visible(&group.join("/"))),
+    );
     ui.label("For all jobs of the group, also in groups within it that have no own colors.");
     ui.add_space(6.0);
-    egui::Grid::new("colors")
-        .num_columns(2)
-        .spacing([12.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("Background");
-            color_picker(ui, "Background", "none", background);
-            ui.end_row();
-            ui.label("Text");
-            color_picker(ui, "Text", "none", text);
-            ui.end_row();
-            ui.label("Example");
-            let dark = ui.visuals().dark_mode;
-            let fill = background.map_or(egui::Color32::TRANSPARENT, |c| row_fill(c, dark));
-            egui::Frame::group(ui.style()).fill(fill).show(ui, |ui| {
-                let mut example = RichText::new("Name of a job");
-                if let Some(c) = text {
-                    example = example.color(rgb(*c, dark));
-                }
-                ui.label(example);
-            });
-            ui.end_row();
+    row(ui, "Background", "", |ui, _| {
+        color_picker(ui, "Background", "none", background);
+    });
+    row(ui, "Text", "", |ui, _| {
+        color_picker(ui, "Text", "none", text);
+    });
+    row(ui, "Example", "", |ui, _| {
+        let dark = ui.visuals().dark_mode;
+        let fill = background.map_or(egui::Color32::TRANSPARENT, |c| row_fill(c, dark));
+        egui::Frame::group(ui.style()).fill(fill).show(ui, |ui| {
+            let mut example = RichText::new("Name of a job");
+            if let Some(c) = text {
+                example = example.color(rgb(*c, dark));
+            }
+            ui.label(example);
         });
+    });
     if let Some(e) = error {
         ui.label(colored(ui, Tone::Bad, visible(e)));
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui.button("Save").clicked() {
+        if primary(ui, true, None, "Save").clicked() {
             let saved = change_group(&paths.jobs_dir(), group, |g| {
                 g.background = *background;
                 g.text = *text;
@@ -1536,7 +1519,7 @@ fn colors_dialog(ui: &mut Ui, d: &mut Dialog, paths: &Paths, requests: &mut Vec<
                 Err(e) => *error = Some(e.to_string()),
             }
         }
-        ui.button("Cancel").clicked()
+        push(ui, "Cancel").clicked()
     })
     .inner
 }
@@ -1547,26 +1530,29 @@ fn icon_dialog(
     icon: &mut Option<JobIcon>,
     requests: &mut Vec<Request>,
 ) -> bool {
-    ui.heading(match files.len() {
-        1 => "Symbol of the job".to_owned(),
-        n => format!("Symbol of {n} jobs"),
-    });
+    layout::title(
+        ui,
+        match files.len() {
+            1 => "Symbol of the job".to_owned(),
+            n => format!("Symbol of {n} jobs"),
+        },
+    );
     icon_picker(ui, icon);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui.button("Save").clicked() {
+        if primary(ui, true, None, "Save").clicked() {
             change_jobs(files.iter().map(PathBuf::as_path), requests, |j| {
                 j.icon.clone_from(icon);
             });
             return true;
         }
-        ui.button("Cancel").clicked()
+        push(ui, "Cancel").clicked()
     })
     .inner
 }
 
 fn delete_dialog(ui: &mut Ui, files: &[PathBuf], data: &Data, requests: &mut Vec<Request>) -> bool {
-    ui.heading("Delete jobs?");
+    layout::title(ui, "Delete jobs?");
     for f in files {
         let name = data.tree.jobs.iter().find(|e| e.path == *f);
         ui.label(name.map_or_else(|| show(f), |e| visible(&e.job.name)));
@@ -1576,7 +1562,7 @@ fn delete_dialog(ui: &mut Ui, files: &[PathBuf], data: &Data, requests: &mut Vec
     );
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui.button("Delete").clicked() {
+        if primary(ui, true, None, "Delete").clicked() {
             for f in files {
                 if let Err(e) = remove_job(f) {
                     requests.push(Request::Error(e.to_string()));
@@ -1585,7 +1571,7 @@ fn delete_dialog(ui: &mut Ui, files: &[PathBuf], data: &Data, requests: &mut Vec
             requests.push(Request::Refresh);
             return true;
         }
-        ui.button("Cancel").clicked()
+        push(ui, "Cancel").clicked()
     })
     .inner
 }

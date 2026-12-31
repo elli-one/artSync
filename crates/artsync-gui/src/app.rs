@@ -14,16 +14,17 @@ use artsync_core::task::{Choice, Done, Notify, Phase, Task};
 use artsync_daemon::client::{Client, ServiceState};
 use eframe::egui::{self, RichText, Ui};
 
-use crate::appearance;
+use crate::appearance::{self, serif, skin};
 use crate::data::{Data, Watcher};
 use crate::editor::Editor;
 use crate::gpu_fallback;
 use crate::history_view::HistoryView;
 use crate::import_view::ImportView;
 use crate::job_list::{self, JobList};
+use crate::layout::{self, MARGIN, Nav};
 use crate::plan_view::PlanView;
 use crate::settings_view::SettingsView;
-use crate::widgets::{Tone, colored};
+use crate::widgets::{Tone, colored, icon};
 
 pub enum Tab {
     Plan(Box<PlanView>),
@@ -31,6 +32,18 @@ pub enum Tab {
     History(Box<HistoryView>),
     Import(Box<ImportView>),
     Settings(Box<SettingsView>),
+}
+
+impl Tab {
+    /// The entry of the navigation it belongs to.
+    fn nav(&self) -> Option<Nav> {
+        match self {
+            Self::Plan(_) | Self::Edit(_) => None,
+            Self::History(_) => Some(Nav::History),
+            Self::Import(_) => Some(Nav::Import),
+            Self::Settings(_) => Some(Nav::Settings),
+        }
+    }
 }
 
 /// What a view wants the application to do.
@@ -92,16 +105,7 @@ pub struct App {
 
 impl App {
     pub fn new(paths: Paths, ctx: &egui::Context, quit: Arc<AtomicBool>) -> Self {
-        // The proportional font has no arrows, the other one that is included does.
-        let mut fonts = egui::FontDefinitions::default();
-        let proportional = fonts.families.entry(egui::FontFamily::Proportional);
-        proportional.or_default().push("Hack".into());
-        ctx.set_fonts(fonts);
-        ctx.all_styles_mut(|s| {
-            s.spacing.item_spacing = egui::vec2(8.0, 5.0);
-            s.spacing.button_padding = egui::vec2(8.0, 3.0);
-            s.interaction.selectable_labels = false;
-        });
+        appearance::prepare(ctx);
         let ui_state = load_ui_state(&paths.ui_state_file());
         let c = ctx.clone();
         let notify: Notify = Arc::new(move || {
@@ -339,64 +343,127 @@ impl App {
         }
     }
 
-    /// The tabs, and on the right the version.
+    /// The name of the program and the pages; below them the jobs that are open.
     fn header(&mut self, ui: &mut Ui) {
-        const VERSION: &str = concat!("artsync ", env!("CARGO_PKG_VERSION"));
-        ui.horizontal_top(|ui| {
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let text = ui
-                .painter()
-                .layout_no_wrap(VERSION.into(), font, egui::Color32::GRAY);
-            let width = ui.available_width() - text.size().x - 2.0 * ui.spacing().item_spacing.x;
-            ui.vertical(|ui| {
-                ui.set_width(width);
-                self.tab_bar(ui);
-            });
-            // In line with the tabs.
-            let size = egui::vec2(text.size().x, ui.spacing().interact_size.y);
-            ui.add_sized(size, egui::Label::new(colored(ui, Tone::Weak, VERSION)));
-        });
+        const VERSION: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
+        // Every line counts in a low window.
+        let is_low = is_low(ui);
+        let height = if is_low { 30.0 } else { 56.0 };
+        let width = ui.available_width();
+        let entry = ((width - 80.0) / Nav::ALL.len() as f32).clamp(58.0, 92.0);
+        let navigation = entry * Nav::ALL.len() as f32;
+        let s = skin(ui);
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                if width > navigation + height {
+                    layout::logo(ui, if is_low { 24.0 } else { 46.0 });
+                }
+                let left = ui.available_width() - navigation;
+                if left > 150.0 {
+                    let name =
+                        RichText::new("artSync").font(serif(if is_low { 17.0 } else { 25.0 }));
+                    let version = RichText::new(VERSION).size(12.5).color(s.weak);
+                    if is_low {
+                        ui.label(name);
+                        ui.label(version);
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.spacing_mut().interact_size.y = 0.0;
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(name);
+                                ui.label(version);
+                            });
+                            if left > 330.0 {
+                                let what = "Mirrors folders and shows every change first.";
+                                ui.label(RichText::new(what).color(s.weak));
+                            }
+                        });
+                    }
+                }
+                let right = egui::Layout::right_to_left(egui::Align::Center);
+                ui.with_layout(right, |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for page in Nav::ALL.into_iter().rev() {
+                        let size = egui::vec2(entry, height);
+                        if layout::nav(ui, page, self.page() == Some(page), size).clicked() {
+                            self.go_to(page);
+                        }
+                    }
+                });
+            },
+        );
+        if self.tabs.iter().any(|t| t.nav().is_none()) {
+            self.job_tabs(ui);
+        }
+    }
+
+    /// The page that is shown, unless it is an open job.
+    fn page(&self) -> Option<Nav> {
+        match self.active {
+            0 => Some(Nav::Jobs),
+            n => self.tabs[n - 1].nav(),
+        }
+    }
+
+    fn go_to(&mut self, page: Nav) {
+        let open = self.tabs.iter().position(|t| t.nav() == Some(page));
+        match (page, open) {
+            (Nav::Jobs, _) => self.active = 0,
+            (_, Some(i)) => self.active = i + 1,
+            (Nav::History, None) => self.handle(Request::History(None)),
+            (Nav::Import, None) => self.handle(Request::Import),
+            (Nav::Settings, None) => self.handle(Request::Settings),
+        }
     }
 
     fn gpu_hint(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(colored(ui, Tone::Warn, gpu_fallback::HINT));
-            if ui.button("Schließen").clicked() {
-                self.shows_gpu_hint = false;
-            }
+        layout::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(colored(ui, Tone::Warn, gpu_fallback::HINT));
+                if layout::push(ui, "Schließen").clicked() {
+                    self.shows_gpu_hint = false;
+                }
+            });
         });
     }
 
-    fn tab_bar(&mut self, ui: &mut Ui) {
+    /// The jobs that were compared, run or edited.
+    fn job_tabs(&mut self, ui: &mut Ui) {
         let mut close = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.active, 0, RichText::new("Jobs").strong());
+        let shown = egui::Id::unique("shown job tab");
+        let is_new = ui.data(|d| d.get_temp(shown)) != Some(self.active);
+        ui.data_mut(|d| d.insert_temp(shown, self.active));
+        in_line(ui, "job tabs", |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
             for (i, t) in self.tabs.iter().enumerate() {
-                ui.separator();
-                let (title, asks) = match t {
-                    Tab::Plan(v) => (
-                        visible(&v.task.job.job.name),
-                        v.task.phase() == Phase::Asking,
-                    ),
-                    Tab::Edit(e) => (e.title(), false),
-                    Tab::History(_) => ("History".into(), false),
-                    Tab::Import(_) => ("Import".into(), false),
-                    Tab::Settings(_) => ("Settings".into(), false),
+                let (icon, title) = match t {
+                    Tab::Plan(v) => {
+                        let name = visible(&v.task.job.job.name);
+                        let title = match v.task.phase() {
+                            Phase::Asking => colored(ui, Tone::Warn, format!("{name} ?")),
+                            _ => RichText::new(name),
+                        };
+                        (icon::COMPARE, title)
+                    }
+                    Tab::Edit(e) => (icon::EDIT, RichText::new(e.title())),
+                    Tab::History(_) | Tab::Import(_) | Tab::Settings(_) => continue,
                 };
-                let mut text = RichText::new(&title);
-                if asks {
-                    text = colored(ui, Tone::Warn, format!("{title} ?"));
+                let (r, x) = layout::job_tab(ui, icon, title, self.active == i + 1);
+                if is_new && self.active == i + 1 {
+                    r.scroll_to_me(None);
                 }
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let r = ui.selectable_value(&mut self.active, i + 1, text);
-                if r.middle_clicked() {
+                if r.clicked() {
+                    self.active = i + 1;
+                    // Scrolling could move the × under the pointer.
+                    ui.data_mut(|d| d.insert_temp(shown, self.active));
+                }
+                if r.middle_clicked() || x.clicked() {
                     close = Some(i + 1);
                 }
-                let r = ui.add(egui::Button::new("×").frame(false));
-                if r.on_hover_text(format!("Close {title}")).clicked() {
-                    close = Some(i + 1);
-                }
-                ui.spacing_mut().item_spacing.x = 8.0;
             }
         });
         if let Some(i) = close {
@@ -412,61 +479,83 @@ impl App {
         }
     }
 
+    /// The settings are saved when they are left, and read again when they are opened.
+    fn leave_settings(&mut self) {
+        let is_settings = |t: &Tab| matches!(t, Tab::Settings(_));
+        if let Some(i) = self.tabs.iter().position(is_settings)
+            && self.active != i + 1
+        {
+            self.close_tab(i + 1);
+        }
+    }
+
     fn status_bar(&self, ui: &mut Ui) {
-        let running: Vec<_> = self.active_tasks().collect();
-        ui.horizontal(|ui| {
-            if running.is_empty() {
-                let n = self.data.tree.jobs.len();
-                ui.label(colored(
-                    ui,
-                    Tone::Weak,
-                    format!("{}, none in progress", crate::widgets::count(n, "job")),
-                ));
-            } else {
-                let rate: f64 = running
-                    .iter()
-                    .filter_map(|t| t.progress())
-                    .map(|p| p.rate)
-                    .sum();
-                let mut text = format!("{} in progress", running.len());
-                if rate >= 1.0 {
-                    text += &format!("  ·  {}/s", human_bytes(rate as u64));
-                }
-                ui.label(text);
-                let asking = running
-                    .iter()
-                    .filter(|t| t.phase() == Phase::Asking)
-                    .count();
-                if asking > 0 {
-                    ui.label(colored(ui, Tone::Warn, format!("{asking} waiting for you")));
-                }
-            }
-            let (tone, text) = match self.service() {
-                ServiceState::Connected => (Tone::Weak, "service running".into()),
-                ServiceState::Connecting => (Tone::Weak, String::new()),
-                ServiceState::Unusable(why) => (Tone::Bad, why),
-                ServiceState::Absent if self.data.needs_service() => (
-                    Tone::Warn,
-                    "service not running: jobs do not start by themselves".into(),
-                ),
-                ServiceState::Absent => (Tone::Weak, "service not running".into()),
-            };
-            ui.label(colored(ui, tone, visible(&text)));
-            if let Some(e) = &self.data.error {
-                ui.label(colored(ui, Tone::Bad, visible(e)));
-            }
+        let s = skin(ui);
+        let frame = egui::Frame::new()
+            .fill(s.panel)
+            .stroke(egui::Stroke::new(1.0, s.line))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(12, 6));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 0.0;
+            in_line(ui, "status", |ui| self.status(ui));
         });
+    }
+
+    fn status(&self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing = egui::vec2(16.0, 2.0);
+        let label = |ui: &mut Ui, tone: Option<Tone>, text: String| {
+            let text = match tone {
+                Some(t) => colored(ui, t, text),
+                None => RichText::new(text),
+            };
+            ui.label(text.size(13.0));
+        };
+        let running: Vec<_> = self.active_tasks().collect();
+        if running.is_empty() {
+            let n = crate::widgets::count(self.data.tree.jobs.len(), "job");
+            label(ui, None, format!("{n}, none in progress"));
+        } else {
+            let progress = running.iter().filter_map(|t| t.progress());
+            let rate: f64 = progress.map(|p| p.rate).sum();
+            let mut text = format!("{} in progress", running.len());
+            if rate >= 1.0 {
+                text += &format!("  ·  {}/s", human_bytes(rate as u64));
+            }
+            label(ui, None, text);
+            let asking = running.iter().filter(|t| t.phase() == Phase::Asking);
+            let asking = asking.count();
+            if asking > 0 {
+                label(ui, Some(Tone::Warn), format!("{asking} waiting for you"));
+            }
+        }
+        let (tone, text) = match self.service() {
+            ServiceState::Connected => (Tone::Good, "service running".into()),
+            ServiceState::Connecting => (Tone::Weak, String::new()),
+            ServiceState::Unusable(why) => (Tone::Bad, why),
+            ServiceState::Absent if self.data.needs_service() => (
+                Tone::Warn,
+                "service not running: jobs do not start by themselves".into(),
+            ),
+            ServiceState::Absent => (Tone::Weak, "service not running".into()),
+        };
+        if !text.is_empty() {
+            label(ui, Some(tone), visible(&text));
+        }
+        if let Some(e) = &self.data.error {
+            label(ui, Some(Tone::Bad), visible(e));
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(e) = &self.error {
             let mut close = false;
-            let r = egui::Modal::new(egui::Id::unique("error")).show(ctx, |ui| {
-                ui.set_width(420.0);
-                ui.heading("That did not work");
+            let r = layout::dialog(ctx, "error", 420.0, |ui| {
+                layout::title(ui, "That did not work");
                 ui.label(visible(e));
                 ui.add_space(6.0);
-                close = ui.button("OK").clicked();
+                close = layout::primary(ui, true, None, "OK").clicked();
             });
             if close || r.should_close() {
                 self.error = None;
@@ -476,9 +565,8 @@ impl App {
             let n = self.active_tasks().filter(|t| blocks_closing(t)).count();
             let unsaved = self.has_unsaved();
             let (mut stop, mut back) = (false, false);
-            let r = egui::Modal::new(egui::Id::unique("quit")).show(ctx, |ui| {
-                ui.set_width(420.0);
-                ui.heading("Quit artsync?");
+            let r = layout::dialog(ctx, "quit", 420.0, |ui| {
+                layout::title(ui, "Quit artsync?");
                 if n > 0 {
                     let runs = crate::widgets::count(n, "run");
                     ui.label(format!(
@@ -488,12 +576,8 @@ impl App {
                 if unsaved {
                     ui.label("Changes to a job have not been saved and will be lost.");
                 }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let label = if n > 0 { "Stop and quit" } else { "Quit" };
-                    stop = ui.button(label).clicked();
-                    back = ui.button("Continue working").clicked();
-                });
+                let label = if n > 0 { "Stop and quit" } else { "Quit" };
+                (stop, back) = layout::decision(ui, true, label, "Continue working");
             });
             if stop {
                 self.quitting = true;
@@ -533,6 +617,8 @@ impl App {
             }
             ctx.request_repaint_after(Duration::from_millis(100));
         } else {
+            self.active = 0;
+            self.leave_settings();
             self.save_state();
             let rest = self.active_tasks().filter(|t| ends_with_window(t));
             *self
@@ -585,9 +671,7 @@ impl App {
             Theme::Light => egui::ThemePreference::Light,
             Theme::Dark => egui::ThemePreference::Dark,
         });
-        for (theme, dark) in [(egui::Theme::Dark, true), (egui::Theme::Light, false)] {
-            ctx.set_visuals_of(theme, appearance::visuals(look.palette, dark));
-        }
+        appearance::apply(ctx, look.palette);
         ctx.set_zoom_factor(look.zoom);
         self.look = Some(look.clone());
     }
@@ -608,16 +692,34 @@ impl App {
         if self.active_tasks().next().is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        egui::Panel::top("tabs").show(ui, |ui| self.header(ui));
+        self.leave_settings();
+        let bar = egui::Frame::new().fill(skin(ui).background);
+        let at = |top, bottom| egui::Margin {
+            left: MARGIN,
+            right: MARGIN,
+            top,
+            bottom,
+        };
+        egui::Panel::top("header")
+            .frame(bar.inner_margin(at(10, 10)))
+            .show_separator_line(false)
+            .show(ui, |ui| self.header(ui));
         if self.shows_gpu_hint {
-            egui::Panel::top("gpu_hint").show(ui, |ui| self.gpu_hint(ui));
+            egui::Panel::top("gpu_hint")
+                .frame(bar.inner_margin(at(0, 8)))
+                .show_separator_line(false)
+                .show(ui, |ui| self.gpu_hint(ui));
         }
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        egui::Panel::bottom("status")
+            .frame(bar.inner_margin(at(8, 10)))
+            .show_separator_line(false)
+            .show(ui, |ui| self.status_bar(ui));
         let mut requests = Vec::new();
         let has_service = self.client.is_connected();
-        egui::CentralPanel::default().show(ui, |ui| {
+        let page = egui::CentralPanel::default().frame(bar.inner_margin(at(0, 0)));
+        page.show(ui, |ui| {
             if self.quitting {
-                ui.centered_and_justified(|ui| ui.heading("Stopping …"));
+                layout::filling_card(ui, |ui| layout::empty(ui, "Stopping …"));
                 return;
             }
             // Every tab has its own scroll position.
@@ -679,5 +781,22 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
+    }
+}
+
+/// A low window needs its height for the page.
+fn is_low(ui: &Ui) -> bool {
+    ui.ctx().content_rect().height() < 520.0
+}
+
+/// Wraps, but scrolls sideways in a low window.
+fn in_line(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    if is_low(ui) {
+        egui::ScrollArea::horizontal()
+            .id_salt(id)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| ui.horizontal(add));
+    } else {
+        ui.horizontal_wrapped(add);
     }
 }

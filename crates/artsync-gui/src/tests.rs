@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use artsync_config::{Job, OnConnect, Paths, When, job_file, load_job, load_tree, save_job};
 use artsync_core::history;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use tempfile::TempDir;
 
 use crate::app::{App, Request};
@@ -202,7 +202,7 @@ fn comparing_leaving_out_and_running() {
     assert!(w.sees("overwrites 1 and deletes 1 entries"));
     assert!(w.sees("2 entries are left out"));
     w.shot("confirm");
-    w.click("▶ Start");
+    w.click("Start");
     w.until("the run is finished", |a| {
         a.tasks.last().is_some_and(|t| !t.dry_run && !t.is_active())
     });
@@ -263,15 +263,15 @@ fn many_deletions_have_to_be_typed() {
     w.until_phase(Phase::Asking);
     w.click("Run");
     w.shot("deletions");
-    w.click("▶ Start");
+    w.click("Start");
     assert_eq!(w.app().tasks[0].phase(), Phase::Asking);
     w.type_into("Type 3 to confirm the deletions:", "2");
-    w.click("▶ Start");
+    w.click("Start");
     assert_eq!(w.app().tasks[0].phase(), Phase::Asking);
     w.click("Back");
     w.click("Run");
     w.type_into("Type 3 to confirm the deletions:", "3");
-    w.click("▶ Start");
+    w.click("Start");
     w.until_phase(Phase::Done);
     assert!(!w.path("backup/a/old.txt").exists());
 }
@@ -299,7 +299,7 @@ fn commands_are_shown_before_they_are_executed() {
     });
     assert_eq!(fs::read_to_string(w.path("mark")).unwrap(), "pre\n");
     w.click("Run");
-    w.click("▶ Start");
+    w.click("Start");
     w.until_phase(Phase::Done);
     assert_eq!(fs::read_to_string(w.path("mark")).unwrap(), "pre\ngood\n");
 }
@@ -321,7 +321,7 @@ fn running_all_jobs_without_asking() {
     assert!(w.sees("4 jobs. 1 are disabled"));
     w.click("Run without asking");
     w.shot("series");
-    w.click("▶ Start");
+    w.click("Start");
     w.until("all are finished", |a| {
         a.tasks.len() == 4 && a.tasks.iter().all(|t| !t.is_active())
     });
@@ -757,6 +757,9 @@ fn several_runs_have_a_bar_each() {
         running.count() == 2
     });
     w.app().tasks.iter().for_each(|t| t.pause(true));
+    w.until("both have stopped copying", |a| {
+        a.tasks.iter().all(|t| t.state().paused.is_some())
+    });
     w.h.run_steps(2);
     assert!(w.sees("2 running · "));
     let bars = w.h.query_all_by_label_contains(" % · paused");
@@ -945,7 +948,7 @@ fn a_new_rule_applies_to_the_plan_that_is_waiting() {
     );
     assert!(w.sees("is left out of this run"));
     w.click("Run");
-    w.click("▶ Start");
+    w.click("Start");
     w.until_phase(Phase::Done);
     assert!(w.path("backup/a/trash/older.txt").exists());
     assert!(!w.path("backup/a/old.txt").exists());
@@ -1030,6 +1033,7 @@ fn schedules() {
     w.request(Request::Edit(w.job("a")));
     assert!(w.sees("the job does not start by itself"));
     w.type_into("At", ", 18:00");
+    w.scroll_to("Execute the commands of this job without asking");
     w.click("Execute the commands of this job without asking");
     assert!(!w.sees("the job does not start by itself"));
     w.shot("editor-schedule");
@@ -1094,7 +1098,7 @@ fn a_job_runs_at_once() {
     assert!(w.sees("Not started"));
     w.click("Run");
     w.type_into("Type 3 to confirm the deletions:", "3");
-    w.click("▶ Start");
+    w.click("Start");
     w.until("b is copied", |a| a.tasks.iter().all(|t| !t.is_active()));
     assert!(w.path("backup/b/letter.txt").exists());
     assert!(!w.path("backup/b/old.txt").exists());
@@ -1138,7 +1142,7 @@ fn deleting_first_makes_space() {
     w.click("Delete surplus files first");
     w.click("Run");
     assert!(w.sees("BEFORE copying"));
-    w.click("▶ Start");
+    w.click("Start");
     w.until("the run is finished", |a| {
         !a.tasks[0].dry_run && !a.tasks[0].is_active()
     });
@@ -1339,7 +1343,13 @@ fn themes() {
         example(d, "b", |_| {});
     });
     w.request(Request::Settings);
-    for (mode, palette) in [("dark", "Nord"), ("light", "Solarized"), ("dark", "Forest")] {
+    for (mode, palette) in [
+        ("light", "Standard"),
+        ("light", "Slate"),
+        ("dark", "Nord"),
+        ("light", "Solarized"),
+        ("dark", "Forest"),
+    ] {
         w.click(mode);
         w.click(palette);
         w.shot(&format!("settings-{palette}"));
@@ -1350,6 +1360,80 @@ fn themes() {
     }
     let look = &w.app().ui_state.look;
     assert_eq!(look.palette, artsync_config::Palette::Forest);
+}
+
+/// The window can be small, and 200 % halve what fits into it.
+#[test]
+fn every_page_fits_into_the_window() {
+    use eframe::egui::accesskit::Role;
+    let mut w = Window::new(|d| {
+        example(d, "Group/a", |j| {
+            j.hooks.post = vec!["true".into()];
+            j.automation.schedule = Some(artsync_config::Schedule::new(When::Day {
+                at: vec!["02:30".parse().unwrap()],
+                weekdays: Vec::new(),
+            }));
+        });
+        example(d, "b", |j| j.safety.max_delete_percent = 10);
+    });
+    w.request(Request::Compare {
+        file: w.job("b"),
+        delete_first: false,
+    });
+    w.until_phase(Phase::Done);
+    w.request(Request::Edit(w.job("Group/a")));
+    w.request(Request::New(Vec::new()));
+    for (width, height) in [
+        (1280.0, 760.0),
+        (900.0, 700.0),
+        (640.0, 400.0),
+        (320.0, 200.0),
+    ] {
+        w.h.set_size(egui::vec2(width, height));
+        for page in [
+            "Jobs",
+            "History",
+            "Import",
+            "Settings",
+            "b",
+            "Edit Group-a",
+            "New job",
+        ] {
+            w.h.run_steps(2);
+            w.h.get_by_role_and_label(Role::Tab, page).click();
+            w.h.run_steps(4);
+            w.shot(&format!("fits-{width}-{page}"));
+            let mut n = 0;
+            for role in [
+                Role::Button,
+                Role::CheckBox,
+                Role::TextInput,
+                Role::ComboBox,
+            ] {
+                for node in w.h.query_all_by_role(role) {
+                    let (rect, name) = (node.rect(), node.accesskit_node().label());
+                    // The tabs of the jobs scroll sideways in a low window.
+                    let is_tab = name.as_ref().is_some_and(|n| n.starts_with("Close "));
+                    let fits = is_tab || rect.left() >= 0.0 && rect.right() <= width;
+                    assert!(fits, "{width}, {page}: {name:?} at {rect:?}");
+                    n += 1;
+                }
+            }
+            assert!(n > 0 || page == "Jobs");
+        }
+    }
+}
+
+#[test]
+fn settings_are_saved_when_the_page_is_left() {
+    let mut w = Window::new(|d| example(d, "a", |_| {}));
+    let dir = w.path("logs");
+    w.click("Settings");
+    w.type_into("Folder", dir.to_str().unwrap());
+    w.click("Jobs");
+    assert!(w.app().tabs.is_empty());
+    let saved = artsync_config::load_settings(&w.app().paths.settings_file()).unwrap();
+    assert_eq!(saved.logs.dir, Some(dir));
 }
 
 #[test]

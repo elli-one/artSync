@@ -8,6 +8,7 @@ use artsync_core::names::{show, visible};
 use artsync_core::{Action, DiffKind, Filter, Kind, Plan, PlanItem, Rule, exclude_pattern};
 use eframe::egui::{self, Ui};
 
+use crate::layout;
 use crate::widgets::{self, Tone, colored, count};
 
 /// More patterns than this make the filter slow and hard to understand.
@@ -145,8 +146,7 @@ impl RuleDialog {
     pub fn show(&mut self, ctx: &egui::Context, plan: &Plan) -> Option<Decision> {
         self.check(plan);
         let mut decision = None;
-        let r = egui::Modal::new(egui::Id::unique("rule")).show(ctx, |ui| {
-            ui.set_width(560.0);
+        let r = layout::dialog(ctx, "rule", 560.0, |ui| {
             decision = self.contents(ui, plan);
         });
         if decision.is_none() && r.should_close() {
@@ -156,7 +156,7 @@ impl RuleDialog {
     }
 
     fn contents(&mut self, ui: &mut Ui, plan: &Plan) -> Option<Decision> {
-        ui.heading("Exclude permanently");
+        layout::title(ui, "Exclude permanently");
         ui.label("Adds rules to the filter of the job. They apply to all runs from now on.");
         ui.add_space(4.0);
         let (only, name) = match self.entries.as_slice() {
@@ -241,18 +241,13 @@ impl RuleDialog {
         if let Some(e) = &self.error {
             ui.label(colored(ui, Tone::Bad, visible(e)));
         }
-        ui.add_space(6.0);
         let can_save = self.matches.is_ok() && !self.lines().is_empty();
-        let clicked = ui.horizontal(|ui| {
-            let label = if self.lines().len() == 1 {
-                "Add rule"
-            } else {
-                "Add rules"
-            };
-            let save = ui.add_enabled(can_save, egui::Button::new(label)).clicked();
-            (save, ui.button("Cancel").clicked())
-        });
-        match clicked.inner {
+        let label = if self.lines().len() == 1 {
+            "Add rule"
+        } else {
+            "Add rules"
+        };
+        match layout::decision(ui, can_save, label, "Cancel") {
             (true, _) => match self.save() {
                 Ok(()) => {
                     let matches = std::mem::replace(&mut self.matches, Ok(Vec::new()));
@@ -273,13 +268,10 @@ impl RuleDialog {
             return;
         }
         let before = (self.choice, self.folder.clone());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let label = "Everything in the folder";
             ui.radio_value(&mut self.choice, Choice::Folder, label);
-            let list = egui::ComboBox::from_id_salt("folder")
-                .selected_text(show(&self.folder))
-                .width(330.0)
-                .truncate();
+            let list = layout::list(ui, "folder", show(&self.folder), 300.0);
             list.show_ui(ui, |ui| {
                 for f in &self.folders {
                     let r = ui.selectable_label(self.folder == *f, show(f));

@@ -32,6 +32,7 @@ modules:
       - install -Dm644 -t /app/share/applications packaging/io.github.elli_one.artsync.desktop
       - install -Dm644 -t /app/share/icons/hicolor/scalable/apps packaging/io.github.elli_one.artsync.svg
       - install -Dm644 -t /app/share/metainfo packaging/io.github.elli_one.artsync.metainfo.xml
+      - install -Dm644 crates/artsync-gui/assets/OFL.txt /app/share/licenses/artsync/fonts-OFL.txt
     sources:
       - type: dir
         path: ../..

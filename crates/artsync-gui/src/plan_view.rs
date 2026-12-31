@@ -20,10 +20,15 @@ use artsync_core::{
 use eframe::egui::{self, RichText, Ui};
 
 use crate::app::Request;
+use crate::appearance::{bold, skin};
 use crate::data::Data;
+use crate::layout::{
+    self, Page, button, card, empty, field, filter, heading, primary, push, toggle_value,
+};
 use crate::rule_dialog::{Decision, RuleDialog, changed_hint, common_folders};
 use crate::widgets::{
-    self, Tone, button, cell, colored, duration, icon, keep_widths, status_icon, status_tone,
+    self, Tone, cell, colored, column_name, duration, icon, keep_widths, menu_item, status_icon,
+    status_tone,
 };
 use artsync_core::task::{Answer, Choice, Done, Level, Phase, Question, Task};
 
@@ -241,23 +246,31 @@ impl PlanView {
     ) {
         self.follow_plan();
         let task = Arc::clone(&self.task);
-        self.header(ui, data, state.confirm_run, requests);
-        ui.separator();
-        self.progress(ui, &task);
-        self.result(ui, &task);
-        if self.filter_changed {
-            changed_hint(ui, task.phase() == Phase::Asking);
-        }
-        messages(ui, &task);
-        if self.is_open() {
-            self.follow_space(ui.ctx());
-            self.space(ui);
-        }
-        if self.plan.is_some() {
-            self.warnings(ui);
-            self.filters(ui, state);
-            self.list(ui, state, requests);
-        }
+        Page::show(ui, |ui, page| {
+            card(ui, |ui| {
+                self.header(ui, data, state.confirm_run, requests);
+                self.progress(ui, &task);
+                self.result(ui, &task);
+                if self.filter_changed {
+                    changed_hint(ui, task.phase() == Phase::Asking);
+                }
+                messages(ui, &task);
+                if self.is_open() {
+                    self.follow_space(ui.ctx());
+                    self.space(ui);
+                }
+                self.warnings(ui);
+            });
+            page.rest(ui, 200.0, |ui| {
+                heading(ui, "Changes");
+                if self.plan.is_some() {
+                    self.filters(ui, state);
+                    self.list(ui, state, requests);
+                } else {
+                    empty(ui, "They appear here after the comparison.");
+                }
+            });
+        });
         self.questions(ui.ctx(), requests);
     }
 
@@ -322,70 +335,128 @@ impl PlanView {
             .iter()
             .map(|e| &e.path)
             .find(|p| **p == job.file || std::fs::canonicalize(p).is_ok_and(|c| c == job.file));
+        let file = file.cloned();
+        self.job_box(ui, |v, ui| v.actions(ui, file.as_ref(), confirm, requests));
+    }
+
+    /// Shown from right to left if they are next to the name.
+    fn actions(
+        &mut self,
+        ui: &mut Ui,
+        file: Option<&PathBuf>,
+        confirm: bool,
+        requests: &mut Vec<Request>,
+    ) {
         let phase = self.task.phase();
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(visible(&job.job.name));
-            ui.label(format!(
-                "{}  →  {}",
-                show(&job.job.source),
-                show(&job.job.target)
-            ));
-        });
-        ui.horizontal(|ui| {
-            let idle = phase == Phase::Done;
-            if let Some(file) = file.filter(|_| idle) {
-                if button(ui, icon::COMPARE, "Compare again").clicked() {
-                    requests.push(Request::Compare {
-                        file: file.clone(),
-                        delete_first: false,
+        let idle = phase == Phase::Done;
+        if let Some(file) = file.filter(|_| idle) {
+            if button(ui, icon::COMPARE, "Compare again").clicked() {
+                requests.push(Request::Compare {
+                    file: file.clone(),
+                    delete_first: false,
+                });
+            }
+            if button(ui, icon::EDIT, "Edit job").clicked() {
+                requests.push(Request::Edit(file.clone()));
+            }
+        }
+        if self.is_open() {
+            let enabled = self.task.job.job.enabled;
+            let run = primary(ui, enabled, Some(icon::RUN), "Run");
+            if run
+                .on_disabled_hover_text("The job is disabled; enable it in the editor")
+                .clicked()
+                && let Some(p) = &self.rest
+            {
+                if confirm || has_questions(p) {
+                    self.confirm = Some(Confirm {
+                        plan: Arc::clone(p),
+                        allow: Allow::default(),
+                        typed: String::new(),
                     });
-                }
-                if button(ui, icon::EDIT, "Edit job").clicked() {
-                    requests.push(Request::Edit(file.clone()));
-                }
-            }
-            if self.is_open() {
-                let enabled = job.job.enabled;
-                let run = widgets::button_if(ui, enabled, icon::RUN, "Run");
-                if run
-                    .on_disabled_hover_text("The job is disabled; enable it in the editor")
-                    .clicked()
-                    && let Some(p) = &self.rest
-                {
-                    if confirm || has_questions(p) {
-                        self.confirm = Some(Confirm {
-                            plan: Arc::clone(p),
-                            allow: Allow::default(),
-                            typed: String::new(),
-                        });
-                    } else {
-                        self.start(Allow::default(), requests);
-                    }
-                }
-            }
-            if phase != Phase::Done {
-                let label = if self.task.is_stopping() {
-                    "Stopping …"
-                } else if phase == Phase::Asking {
-                    "Cancel"
                 } else {
-                    "Stop"
-                };
-                if button(ui, icon::STOP, label).clicked() {
-                    self.task.stop();
+                    self.start(Allow::default(), requests);
                 }
             }
-            if phase == Phase::Running {
-                let paused = self.task.state().paused.is_some();
-                let (icon, label) = if paused {
-                    (icon::RUN, "Continue")
-                } else {
-                    (icon::PAUSE, "Pause")
-                };
-                if button(ui, icon, label).clicked() {
-                    self.task.pause(!paused);
-                }
+        }
+        if phase != Phase::Done {
+            let label = if self.task.is_stopping() {
+                "Stopping …"
+            } else if phase == Phase::Asking {
+                "Cancel"
+            } else {
+                "Stop"
+            };
+            if button(ui, icon::STOP, label).clicked() {
+                self.task.stop();
             }
+        }
+        if phase == Phase::Running {
+            let paused = self.task.state().paused.is_some();
+            let (icon, label) = if paused {
+                (icon::RUN, "Continue")
+            } else {
+                (icon::PAUSE, "Pause")
+            };
+            if button(ui, icon, label).clicked() {
+                self.task.pause(!paused);
+            }
+        }
+    }
+
+    /// What it is about. The colored frame means that the job is in progress.
+    fn job_box(&mut self, ui: &mut Ui, actions: impl FnOnce(&mut Self, &mut Ui)) {
+        let s = skin(ui);
+        let line = if self.task.is_active() {
+            s.accent
+        } else {
+            s.line
+        };
+        let frame = egui::Frame::new()
+            .stroke(egui::Stroke::new(1.5, line))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(12, 7));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let size = egui::vec2(ui.available_width(), 36.0);
+            if size.x < 720.0 {
+                ui.horizontal(|ui| self.names(ui));
+                ui.horizontal_wrapped(|ui| actions(self, ui));
+                return;
+            }
+            let right = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, right, |ui| {
+                actions(self, ui);
+                let left = egui::Layout::left_to_right(egui::Align::Center);
+                ui.with_layout(left, |ui| self.names(ui));
+            });
+        });
+    }
+
+    fn names(&self, ui: &mut Ui) {
+        let (s, job) = (skin(ui), &self.task.job.job);
+        let size = egui::Vec2::splat(34.0);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let (fill, tint) = if self.task.is_active() {
+            (s.accent, s.on_accent())
+        } else {
+            (s.button, s.text)
+        };
+        let symbol = match &job.icon {
+            Some(i) => visible(&i.symbol),
+            None => icon::TARGET.0.to_owned(),
+        };
+        let paint = ui.painter();
+        paint.circle_filled(rect.center(), 17.0, fill);
+        let font = egui::FontId::proportional(17.0);
+        let center = egui::Align2::CENTER_CENTER;
+        paint.text(rect.center(), center, symbol, font, tint);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().interact_size.y = 0.0;
+            cell(ui, RichText::new(visible(&job.name)).font(bold(15.0)));
+            let way = format!("{}  →  {}", show(&job.source), show(&job.target));
+            cell(ui, colored(ui, Tone::Weak, &way)).on_hover_text(way);
         });
     }
 
@@ -413,10 +484,14 @@ impl PlanView {
             Phase::Running => {
                 let Some(p) = progress else { return };
                 if let Some(PauseReason::TargetFull { needed, available }) = &s.paused {
+                    let warn = ui.visuals().warn_fg_color;
                     egui::Frame::group(ui.style())
-                        .fill(ui.visuals().warn_fg_color.gamma_multiply(0.15))
+                        .fill(warn.gamma_multiply(0.12))
+                        .stroke(egui::Stroke::new(1.0, warn))
                         .show(ui, |ui| {
-                            ui.strong("Paused: the target is full");
+                            ui.set_width(ui.available_width());
+                            let text = "Paused: the target is full";
+                            ui.label(RichText::new(text).font(bold(14.0)));
                             ui.label(format!(
                                 "{} available, the next file has {}. Make space and continue, or stop the run.",
                                 human_bytes(*available),
@@ -429,7 +504,13 @@ impl PlanView {
                 } else {
                     format!("{} %", p.percent())
                 };
-                ui.add(egui::ProgressBar::new(p.fraction()).text(label));
+                ui.horizontal(|ui| {
+                    let right = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.with_layout(right, |ui| {
+                        ui.label(RichText::new(label).font(bold(14.0)));
+                        layout::progress(ui, p.fraction());
+                    });
+                });
                 let mut text = format!(
                     "{} of {} entries  ·  {} of {}",
                     p.items,
@@ -493,7 +574,7 @@ impl PlanView {
                 if let Some(why) = &r.aborted {
                     text += &format!(": {why}");
                 }
-                ui.label(colored(ui, status_tone(&status), text).strong());
+                ui.label(colored(ui, status_tone(&status), text).font(bold(14.0)));
                 let d = &r.done;
                 ui.label(format!(
                     "{} copied, {} overwritten ({}), {} deleted, {} errors, {} warnings, {}",
@@ -525,7 +606,10 @@ impl PlanView {
                 }
                 match log {
                     Some(p) => {
-                        if ui.button("Open log").on_hover_text(show(p)).clicked() {
+                        if button(ui, icon::LOGS, "Open log")
+                            .on_hover_text(show(p))
+                            .clicked()
+                        {
                             widgets::open(p);
                         }
                     }
@@ -667,6 +751,7 @@ impl PlanView {
             .as_ref()
             .map_or_else(PlanSummary::default, |p| p.summary.clone());
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
             for c in Category::ALL {
                 let n = c.count(&summary);
                 let hidden = state.hidden.get(&id).is_some_and(|h| h.contains(c.name()));
@@ -679,7 +764,7 @@ impl PlanView {
                 } else {
                     colored(ui, c.tone(), text)
                 };
-                let r = ui.selectable_label(!hidden, text);
+                let r = filter(ui, !hidden, text);
                 if r.on_hover_text("Show or hide these entries").clicked() {
                     let set = state.hidden.entry(id.clone()).or_default();
                     if !set.remove(c.name()) {
@@ -696,11 +781,16 @@ impl PlanView {
                 format!("Unchanged {}", summary.equal),
             ));
             ui.separator();
-            ui.selectable_value(&mut state.tree, false, "List");
-            ui.selectable_value(&mut state.tree, true, "Tree");
-            ui.separator();
-            let l = ui.label("Search");
-            ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(180.0))
+            toggle_value(ui, &mut state.tree, false, "List");
+            toggle_value(ui, &mut state.tree, true, "Tree");
+            // The name stays next to its field.
+            if ui.available_size_before_wrap().x < 260.0 {
+                ui.end_row();
+            } else {
+                ui.separator();
+            }
+            let l = ui.label(colored(ui, Tone::Weak, "Search"));
+            ui.add(field(&mut self.search).desired_width(180.0))
                 .labelled_by(l.id);
         });
     }
@@ -768,7 +858,7 @@ impl PlanView {
             .header(height + 2.0, |mut h| {
                 for name in COLUMNS {
                     h.col(|ui| {
-                        ui.strong(name);
+                        column_name(ui, &look, name);
                     });
                 }
             })
@@ -798,10 +888,10 @@ impl PlanView {
                     }
                     resp.context_menu(|ui| {
                         if is_open {
-                            if button(ui, icon::LEAVE_OUT, "Leave out of this run").clicked() {
+                            if menu_item(ui, icon::LEAVE_OUT, "Leave out of this run").clicked() {
                                 leave_out = Some((path.clone(), row, true));
                             }
-                            if button(ui, icon::INCLUDE, "Include again").clicked() {
+                            if menu_item(ui, icon::INCLUDE, "Include again").clicked() {
                                 leave_out = Some((path.clone(), row, false));
                             }
                             // Of all selected entries, if this is one of them.
@@ -825,17 +915,17 @@ impl PlanView {
                                 }
                             }
                         }
-                        if button(ui, icon::EXCLUDE, "Exclude permanently…").clicked() {
+                        if menu_item(ui, icon::EXCLUDE, "Exclude permanently…").clicked() {
                             exclude = Some((path.clone(), row));
                         }
                         ui.separator();
-                        if button(ui, icon::SOURCE, "Open the folder in the source").clicked() {
+                        if menu_item(ui, icon::SOURCE, "Open the folder in the source").clicked() {
                             widgets::open(&existing_folder(&p.source, &path));
                         }
-                        if button(ui, icon::TARGET, "Open the folder in the target").clicked() {
+                        if menu_item(ui, icon::TARGET, "Open the folder in the target").clicked() {
                             widgets::open(&existing_folder(&p.target, &path));
                         }
-                        if button(ui, icon::COPY, "Copy path").clicked() {
+                        if menu_item(ui, icon::COPY, "Copy path").clicked() {
                             ui.ctx().copy_text(path.to_string_lossy().into_owned());
                         }
                     });
@@ -966,9 +1056,8 @@ impl PlanView {
         let question = self.task.state().question.clone();
         if let Some(Question::Hooks(hooks)) = question {
             let mut answer = None;
-            egui::Modal::new(egui::Id::unique("hooks")).show(ctx, |ui| {
-                ui.set_width(560.0);
-                ui.heading("This job contains commands");
+            layout::dialog(ctx, "hooks", 560.0, |ui| {
+                layout::title(ui, "This job contains commands");
                 ui.label("Only execute them if you know what they do.");
                 egui::ScrollArea::vertical()
                     .max_height(260.0)
@@ -981,14 +1070,14 @@ impl PlanView {
                         }
                     });
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Execute them").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if push(ui, "Execute them").clicked() {
                         answer = Some(Answer::Hooks(true));
                     }
-                    if ui.button("Run without them").clicked() {
+                    if push(ui, "Run without them").clicked() {
                         answer = Some(Answer::Hooks(false));
                     }
-                    if ui.button("Cancel").clicked() {
+                    if push(ui, "Cancel").clicked() {
                         answer = Some(Answer::Cancel);
                     }
                 });
@@ -1010,8 +1099,7 @@ impl PlanView {
             c.plan = Arc::clone(p);
         }
         let mut decision = None;
-        let r = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
-            ui.set_width(560.0);
+        let r = layout::dialog(ctx, "confirm", 560.0, |ui| {
             decision = c.show(ui);
         });
         match decision {
@@ -1075,7 +1163,7 @@ impl Confirm {
     fn show(&mut self, ui: &mut Ui) -> Option<bool> {
         let p = &self.plan;
         let deletions = p.summary.deletions();
-        ui.heading(format!("Run {}?", visible(&p.job_name)));
+        layout::title(ui, format!("Run {}?", visible(&p.job_name)));
         ui.label(format!("Target: {}", show(&p.target)));
         let overwritten = p.items.iter().filter(|i| i.overwrites()).count();
         let new = p.summary.copy_new.count;
@@ -1130,7 +1218,7 @@ impl Confirm {
                 Need::Deletions(n) => {
                     ui.horizontal(|ui| {
                         let l = ui.label(format!("Type {n} to confirm the deletions:"));
-                        ui.add(egui::TextEdit::singleline(&mut self.typed).desired_width(90.0))
+                        ui.add(field(&mut self.typed).desired_width(90.0))
                             .labelled_by(l.id);
                     });
                     self.allow.deletions = (self.typed.trim() == n.to_string()).then_some(n);
@@ -1148,13 +1236,10 @@ impl Confirm {
         ui.add_space(8.0);
         let allowed = blockers(p, &self.allow).is_empty();
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(allowed, egui::Button::new("▶ Start"))
-                .clicked()
-            {
+            if primary(ui, allowed, Some(icon::RUN), "Start").clicked() {
                 return Some(true);
             }
-            ui.button("Back").clicked().then_some(false)
+            push(ui, "Back").clicked().then_some(false)
         })
         .inner
     }

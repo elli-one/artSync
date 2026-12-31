@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use artsync_config::{Look, UiState};
 use eframe::egui::{
-    self, AtomExt, Color32, CornerRadius, FontId, Response, RichText, Role, Sense, Stroke,
-    StrokeKind, Ui, Vec2, WidgetInfo,
+    self, AtomExt, Color32, CornerRadius, Response, RichText, Role, StrokeKind, Ui, Vec2,
+    WidgetInfo,
 };
 use egui_extras::{Column, TableBuilder};
+
+use crate::appearance::{bold, skin};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -22,15 +24,34 @@ pub enum Tone {
     Weak,
 }
 
-pub fn color(ui: &Ui, tone: Tone) -> Color32 {
-    let dark = ui.visuals().dark_mode;
+impl Tone {
+    #[cfg(test)]
+    pub const ALL: [Self; 6] = [
+        Self::Good,
+        Self::Change,
+        Self::Warn,
+        Self::Bad,
+        Self::Info,
+        Self::Weak,
+    ];
+}
+
+pub fn color(ui: &Ui, t: Tone) -> Color32 {
+    match t {
+        // The only one that belongs to the theme.
+        Tone::Weak => skin(ui).weak,
+        t => tone(t, ui.visuals().dark_mode),
+    }
+}
+
+pub fn tone(tone: Tone, dark: bool) -> Color32 {
     let (d, l) = match tone {
-        Tone::Good => ((115, 200, 120), (20, 115, 45)),
-        Tone::Change => ((110, 175, 245), (20, 90, 180)),
-        Tone::Warn => ((235, 180, 70), (150, 90, 0)),
-        Tone::Bad => ((245, 115, 105), (185, 30, 30)),
-        Tone::Info => ((120, 200, 205), (0, 110, 120)),
-        Tone::Weak => ((150, 150, 150), (105, 105, 105)),
+        Tone::Good => ((118, 200, 104), (20, 110, 45)),
+        Tone::Change => ((120, 182, 245), (20, 88, 175)),
+        Tone::Warn => ((255, 184, 64), (138, 82, 0)),
+        Tone::Bad => ((250, 128, 112), (165, 20, 20)),
+        Tone::Info => ((120, 200, 205), (0, 102, 112)),
+        Tone::Weak => ((168, 168, 168), (96, 96, 96)),
     };
     let (r, g, b) = if dark { d } else { l };
     Color32::from_rgb(r, g, b)
@@ -57,7 +78,6 @@ pub mod icon {
     pub const NEW: Icon = Icon("➕", Tone::Good);
     pub const IMPORT: Icon = Icon("📥", Tone::Info);
     pub const HISTORY: Icon = Icon("🕓", Tone::Change);
-    pub const SETTINGS: Icon = Icon("⚙", Tone::Weak);
     pub const COPY: Icon = Icon("🗐", Tone::Info);
     pub const MOVE: Icon = Icon("➡", Tone::Change);
     pub const DELETE: Icon = Icon("🗑", Tone::Bad);
@@ -79,64 +99,24 @@ pub mod icon {
     pub const LOGS: Icon = Icon("📄", Tone::Info);
 
     #[cfg(test)]
-    pub const ALL: [Icon; 28] = [
-        COMPARE, RUN, STOP, PAUSE, EDIT, NEW, IMPORT, HISTORY, SETTINGS, COPY, MOVE, DELETE,
-        SOURCE, TARGET, SCHEDULE, SELECT, LEAVE_OUT, INCLUDE, EXCLUDE, FOLDER, NEW_GROUP, ENABLE,
-        DISABLE, COLORS, SYMBOL, OPEN_ALL, CLOSE_ALL, LOGS,
+    pub const ALL: [Icon; 27] = [
+        COMPARE, RUN, STOP, PAUSE, EDIT, NEW, IMPORT, HISTORY, COPY, MOVE, DELETE, SOURCE, TARGET,
+        SCHEDULE, SELECT, LEAVE_OUT, INCLUDE, EXCLUDE, FOLDER, NEW_GROUP, ENABLE, DISABLE, COLORS,
+        SYMBOL, OPEN_ALL, CLOSE_ALL, LOGS,
     ];
 }
 
-/// A button with a symbol. Its name, e.g. for screen readers, is only the text.
-pub fn button(ui: &mut Ui, icon: Icon, text: &str) -> Response {
-    button_if(ui, true, icon, text)
+/// An entry of a context menu. Its name, e.g. for screen readers, is only the text.
+pub fn menu_item(ui: &mut Ui, icon: Icon, text: &str) -> Response {
+    menu_item_if(ui, true, icon, text)
 }
 
-pub fn button_if(ui: &mut Ui, on: bool, icon: Icon, text: &str) -> Response {
+pub fn menu_item_if(ui: &mut Ui, on: bool, icon: Icon, text: &str) -> Response {
     let size = ui.text_style_height(&egui::TextStyle::Button) + 3.0;
     let symbol = colored(ui, icon.1, icon.0).atom_size(Vec2::splat(size));
     let r = ui.add_enabled(on, egui::Button::new((symbol, text)));
     r.widget_info(|| WidgetInfo::labeled(Role::Button, on, text));
     r
-}
-
-/// A button of the toolbar: a large symbol above the text.
-pub fn tool(ui: &mut Ui, on: bool, icon: Icon, text: &str) -> Response {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let tint = if on {
-        color(ui, icon.1)
-    } else {
-        Color32::PLACEHOLDER
-    };
-    let symbol = ui
-        .painter()
-        .layout_no_wrap(icon.0.into(), FontId::proportional(21.0), tint);
-    let label = ui
-        .painter()
-        .layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
-    let size = Vec2::new((label.size().x + 18.0).max(66.0), label.size().y + 36.0);
-    ui.add_enabled_ui(on, |ui| {
-        let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-        r.widget_info(|| WidgetInfo::labeled(Role::Button, on, text));
-        let v = ui.style().interact(&r);
-        let radius = CornerRadius::same(6);
-        ui.painter().rect(
-            rect,
-            radius,
-            v.weak_bg_fill,
-            v.bg_stroke,
-            StrokeKind::Inside,
-        );
-        let weak = ui.visuals().weak_text_color();
-        let at = |y: f32, w: f32| egui::pos2(rect.center().x - w / 2.0, y);
-        let y = rect.top() + 17.0 - symbol.size().y / 2.0;
-        let pos = at(y, symbol.size().x);
-        ui.painter().galley(pos, symbol, weak);
-        let pos = at(rect.bottom() - 5.0 - label.size().y, label.size().x);
-        let text_color = if on { v.text_color() } else { weak };
-        ui.painter().galley(pos, label, text_color);
-        r
-    })
-    .inner
 }
 
 pub fn colored(ui: &Ui, tone: Tone, text: impl Into<String>) -> RichText {
@@ -192,7 +172,7 @@ pub fn row_frame(row: &Response, look: &Look, is_selected: bool) {
     let ctx = &row.ctx;
     let v = &ctx.global_style().visuals;
     let stroke = if is_selected {
-        Stroke::new(1.0, v.selection.stroke.color)
+        v.widgets.active.bg_stroke
     } else if row.hovered() {
         v.widgets.hovered.bg_stroke
     } else {
@@ -307,6 +287,12 @@ pub fn keep_widths(ui: &Ui, state: &mut UiState, view: &str, widths: &[f32]) {
         state.columns.insert(view.to_owned(), widths);
         ui.ctx().request_repaint();
     }
+}
+
+/// The name of a column.
+pub fn column_name(ui: &mut Ui, look: &Look, text: impl Into<String>) {
+    let text = RichText::new(text).font(bold((look.table_font - 0.5).max(9.0)));
+    cell(ui, text.color(skin(ui).weak));
 }
 
 /// Text in one line that shows everything when the pointer is on it.

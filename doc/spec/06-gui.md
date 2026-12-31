@@ -13,6 +13,31 @@
 - Mehrere Jobs sind gleichzeitig sichtbar und können parallel laufen.
 - Große Pläne (100k+ Einträge) müssen flüssig bleiben → virtualisierte Listen.
 
+## Layout
+
+Übernommen von artQSurround und artRecord, damit die Programme zusammengehören. Alle Seiten
+benutzen dieselben Bausteine aus `layout.rs`; Farben und Schriften stehen in `appearance.rs`.
+
+- **Kopf:** Logo, Name in Serifenschrift, Version und eine Zeile Beschreibung; rechts die Navigation
+  **Jobs**, **History**, **Import**, **Settings** (Symbol über dem Text, die aktive Seite ist
+  unterstrichen). Diese Seiten sind fest und haben kein ×.
+- **Job-Tabs:** Jeder verglichene, laufende oder bearbeitete Job hat einen schließbaren Tab in einer
+  zweiten Zeile. Ohne solche Tabs fehlt die Zeile.
+- **Karten:** Inhalte stehen in Karten mit doppeltem Rahmen und kleiner Überschrift in Großbuchstaben.
+  Die wichtigste Aktion einer Seite oder eines Dialogs hat die Akzentfarbe.
+- **Formulare** (Settings, Editor, Import, Dialoge): Bezeichnung links, wo nötig mit einer Erklärung
+  darunter, Eingabe rechts. Settings und Editor haben ab 1000 Punkten Breite zwei Spalten, sonst eine.
+- **Editor:** Alle Abschnitte sind immer offen; Speichern, Schließen und die Fehler stehen unten in
+  einer eigenen Karte und bleiben beim Scrollen sichtbar.
+- **Job-Kasten** in Vergleich und Lauf: Name, Pfade und Aktionen; mit Rahmen in der Akzentfarbe,
+  solange der Job läuft oder auf eine Antwort wartet.
+- **Statusleiste** unten auf allen Seiten.
+- **Farben:** *Standard* sind die warmen Farben der anderen Programme mit Bernstein als Akzent. Ein
+  Test prüft in allen Themen, hell und dunkel, den Kontrast der Texte.
+- **Schriften:** Noto Sans und Noto Serif, mitgeliefert (SIL Open Font License).
+- **Kleine Fenster:** Unter 520 Punkten Höhe (auch durch Zoom) wird der Kopf einzeilig, Job-Tabs und
+  Statusleiste scrollen seitlich statt umzubrechen. Passt eine Seite nicht, scrollt sie.
+
 ## Ansichten
 
 ### 1. Jobliste (Hauptfenster)
@@ -30,15 +55,16 @@ auf einen Blick sieht, was wann zuletzt gelaufen ist und ob es geklappt hat.
 | Next run | nächster Termin des Jobs oder seiner Gruppe, oder „when connected“ |
 | Status | idle · scanning · running (Fortschrittsbalken) · paused · error |
 
-- Werkzeugleiste (farbige Symbole über dem Text): **Compare**, **Run** / **Run selected (n)**, **Stop**,
-  **New job**, **New group**, **Edit**, **Delete**, **History**, **Import**, **Settings**. *Run all* gibt es nicht, dafür Strg+A
+- Werkzeugleiste (farbiges Symbol neben dem Text): **Run** / **Run selected (n)**, **Compare**, **Stop**,
+  **Edit**, **Delete**, **New job**, **New group**. *Run all* gibt es nicht, dafür Strg+A. History, Import
+  und Settings stehen in der Navigation, die Historie eines Jobs in seinem Kontextmenü
 - Doppelklick: Compare (Vorschau), nicht direkt Run
 - Kontextmenü: Run, Compare, Edit, Duplicate, Delete, Move to group, Open source/target
 - Mehrfachauswahl: mehrere Jobs gleichzeitig starten
 - Gruppen: *New group* (auch innerhalb einer Gruppe) legt den Ordner an, auf Wunsch gleich mit dem
   ersten Job. Gruppen ohne Jobs sind sichtbar; nur solche lassen sich löschen
 - Gruppe ausführen: Jobs der Gruppe nacheinander (oder parallel, falls in `group.json` erlaubt)
-- Statusleiste: Anzahl laufender Jobs, Gesamtrate
+- Statusleiste: Anzahl laufender Jobs, Gesamtrate, wartende Rückfragen, Zustand des Dienstes
 
 **Beim ersten Start** (keine Jobs vorhanden): Dialog *Import from FreeFileSync?* mit
 Ordnerauswahl, danach Vorschau der erkannten Jobs (siehe 09). Der Import ist auch
@@ -143,7 +169,7 @@ jederzeit über *Import…* erreichbar.
   mitgelieferten Schriften, keine Bilddateien.
 - **Settings:** Farbthema (Standard, Slate, Nord, Solarized, Forest, je hell und dunkel), Schriftgröße und Zeilenhöhe der Tabellen, Rahmen um die Zeilen, Größe von allem
   (`look` in `ui-state.json`); parallele Jobs, Benachrichtigungen, Logs (`settings.json`). Änderungen
-  gelten sofort.
+  gelten sofort; gespeichert wird auch beim Wechsel auf eine andere Seite und beim Beenden.
 - **Grafik:** fest OpenGL (`glow`), rund 10 MB Grafikspeicher. Mit `wgpu` wären es über 200 MB. Meldungen
   eines Laufs lösen höchstens alle 50 ms ein neues Bild aus.
 - **Grafiktreiber ausgefallen** (NVIDIA-Update ohne Neustart): Der OpenGL-Kontext lässt sich nicht

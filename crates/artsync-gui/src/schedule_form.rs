@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use artsync_config::{Schedule, TimeOfDay, Weekday, When};
 use eframe::egui::{self, Ui};
 
+use crate::layout::{check, choice, row, text};
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Every {
     #[default]
@@ -97,7 +99,7 @@ impl ScheduleForm {
         }
     }
 
-    /// Rows for a grid with two columns.
+    /// Rows of a form.
     pub fn show(&mut self, ui: &mut Ui) {
         const NAMES: [(Every, &str); 4] = [
             (Every::Never, "no schedule"),
@@ -105,76 +107,44 @@ impl ScheduleForm {
             (Every::Month, "every month"),
             (Every::Hours, "every few hours"),
         ];
-        let l = ui.label("Schedule");
-        let current = NAMES.iter().find(|n| n.0 == self.every);
-        egui::ComboBox::from_id_salt("schedule")
-            .selected_text(current.map_or("", |n| n.1))
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                for (v, name) in NAMES {
-                    ui.selectable_value(&mut self.every, v, name);
-                }
-            })
-            .response
-            .labelled_by(l.id);
-        ui.end_row();
-        let time = |ui: &mut Ui, label: &str, value: &mut String, hint: &str| {
-            let l = ui.label(label);
-            ui.add(egui::TextEdit::singleline(value).desired_width(200.0))
-                .labelled_by(l.id)
-                .on_hover_text(hint);
-            ui.end_row();
-        };
+        choice(ui, "Schedule", "", &mut self.every, &NAMES);
         match self.every {
             Every::Never => return,
             Every::Day => {
-                time(
-                    ui,
-                    "At",
-                    &mut self.times,
-                    "One or more times, e.g. 02:30, 18:00",
-                );
-                ui.label("On");
-                ui.horizontal(|ui| {
-                    for d in Weekday::ALL {
-                        let mut on = self.weekdays.contains(&d);
-                        if ui.checkbox(&mut on, d.name()).changed() {
-                            if on {
-                                self.weekdays.insert(d);
-                            } else {
-                                self.weekdays.remove(&d);
+                text(ui, "At", &mut self.times, "")
+                    .on_hover_text("One or more times, e.g. 02:30, 18:00");
+                row(ui, "On", "", |ui, _| {
+                    ui.horizontal_wrapped(|ui| {
+                        for d in Weekday::ALL {
+                            let mut on = self.weekdays.contains(&d);
+                            if ui.checkbox(&mut on, d.name()).changed() {
+                                if on {
+                                    self.weekdays.insert(d);
+                                } else {
+                                    self.weekdays.remove(&d);
+                                }
                             }
                         }
-                    }
+                    });
                 });
-                ui.end_row();
             }
             Every::Month => {
-                let l = ui.label("On day");
-                ui.add(egui::DragValue::new(&mut self.day).range(1..=31))
-                    .labelled_by(l.id)
-                    .on_hover_text("In shorter months the last day");
-                ui.end_row();
-                time(ui, "At", &mut self.time, "e.g. 02:30");
+                row(ui, "On day", "", |ui, id| {
+                    ui.add(egui::DragValue::new(&mut self.day).range(1..=31))
+                        .labelled_by(id)
+                        .on_hover_text("In shorter months the last day");
+                });
+                text(ui, "At", &mut self.time, "").on_hover_text("e.g. 02:30");
             }
-            Every::Hours => {
-                let l = ui.label("Every");
-                ui.add(
-                    egui::DragValue::new(&mut self.hours)
-                        .range(1..=8760)
-                        .suffix(" h"),
-                )
-                .labelled_by(l.id);
-                ui.end_row();
-            }
+            Every::Hours => row(ui, "Every", "", |ui, id| {
+                let hours = egui::DragValue::new(&mut self.hours);
+                ui.add(hours.range(1..=8760).suffix(" h")).labelled_by(id);
+            }),
         }
-        ui.label("");
-        ui.checkbox(&mut self.catch_up, "Catch up on missed runs")
-            .on_hover_text(
-                "If the computer was off or asleep at that time, the job runs once, some \
-                 minutes after it is on again",
-            );
-        ui.end_row();
+        check(ui, "Catch up on missed runs", &mut self.catch_up).on_hover_text(
+            "If the computer was off or asleep at that time, the job runs once, some \
+             minutes after it is on again",
+        );
     }
 }
 

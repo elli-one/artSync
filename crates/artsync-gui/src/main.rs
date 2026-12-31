@@ -9,6 +9,7 @@ mod gpu_fallback;
 mod history_view;
 mod import_view;
 mod job_list;
+mod layout;
 mod plan_view;
 mod rule_dialog;
 mod schedule_form;

@@ -63,6 +63,7 @@ assets = [
     ["../../packaging/io.github.elli_one.artsync.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
     ["../../packaging/io.github.elli_one.artsync.metainfo.xml", "usr/share/metainfo/", "644"],
     ["../../README.md", "usr/share/doc/artsync/", "644"],
+    ["assets/OFL.txt", "usr/share/doc/artsync/fonts-OFL.txt", "644"],
 ]
 
 [lints]

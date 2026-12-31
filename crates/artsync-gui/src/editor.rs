@@ -19,8 +19,12 @@ use eframe::egui::{self, Ui};
 use crate::app::Request;
 use crate::appearance::{icon_picker, icon_text};
 use crate::job_list::{name_and_group, target_file};
+use crate::layout::{
+    button, card, check, choice, decision, dialog, field, lines, list, message, note, number, path,
+    primary, push, row, scroll, section, text, title, two_columns, unnamed,
+};
 use crate::schedule_form::ScheduleForm;
-use crate::widgets::{FolderDialog, Tone, colored};
+use crate::widgets::{FolderDialog, Tone, cell, colored, icon};
 
 pub struct Editor {
     /// Job file and its contents when it was opened. `None` for a new job.
@@ -258,32 +262,34 @@ impl Editor {
         }
         let (job, problems) = self.result();
         let is_new = self.original.is_none();
-        egui::Panel::bottom("editor-buttons").show(ui, |ui| {
-            for p in &problems {
-                ui.label(colored(ui, Tone::Bad, visible(p)));
-            }
-            if let Some(e) = &self.error {
-                ui.label(colored(ui, Tone::Bad, visible(e)));
-            }
-            ui.horizontal(|ui| {
-                let label = if is_new { "Create" } else { "Save" };
-                let can_save = problems.is_empty() && (is_new || self.is_changed());
-                if ui.add_enabled(can_save, egui::Button::new(label)).clicked() {
-                    self.save(&job, paths, false, requests);
-                }
-                if ui.button("Close").clicked() && self.may_close() {
-                    requests.push(Request::CloseTab);
-                }
-                if let Some((f, _)) = &self.original {
-                    ui.label(colored(ui, Tone::Weak, show(f)));
-                }
-            });
-        });
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
+        let above = egui::Margin {
+            top: 8,
+            ..Default::default()
+        };
+        egui::Panel::bottom("editor-buttons")
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(above))
             .show(ui, |ui| {
-                self.form(ui, &job, has_service);
+                card(ui, |ui| {
+                    for p in problems.iter().chain(&self.error) {
+                        message(ui, Tone::Bad, visible(p));
+                    }
+                    ui.horizontal(|ui| {
+                        let label = if is_new { "Create" } else { "Save" };
+                        let can_save = problems.is_empty() && (is_new || self.is_changed());
+                        if primary(ui, can_save, None, label).clicked() {
+                            self.save(&job, paths, false, requests);
+                        }
+                        if push(ui, "Close").clicked() && self.may_close() {
+                            requests.push(Request::CloseTab);
+                        }
+                        if let Some((f, _)) = &self.original {
+                            cell(ui, colored(ui, Tone::Weak, show(f))).on_hover_text(show(f));
+                        }
+                    });
+                });
             });
+        scroll(ui, |ui| self.form(ui, &job, has_service));
         self.dialogs(ui.ctx(), &job, paths, requests);
     }
 
@@ -330,14 +336,14 @@ impl Editor {
     ) {
         if let Some(now) = self.conflict.take() {
             let (mut keep, mut load, mut back) = (false, false, false);
-            egui::Modal::new(egui::Id::unique("conflict")).show(ctx, |ui| {
-                ui.set_width(440.0);
-                ui.heading("The job file was changed");
+            dialog(ctx, "conflict", 520.0, |ui| {
+                title(ui, "The job file was changed");
                 ui.label("Another program changed the file since you opened it here.");
-                ui.horizontal(|ui| {
-                    load = ui.button("Load the file, discard my changes").clicked();
-                    keep = ui.button("Overwrite the file").clicked();
-                    back = ui.button("Back").clicked();
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    load = push(ui, "Load the file, discard my changes").clicked();
+                    keep = push(ui, "Overwrite the file").clicked();
+                    back = push(ui, "Back").clicked();
                 });
             });
             if keep {
@@ -353,14 +359,10 @@ impl Editor {
         }
         if self.ask_close {
             let (mut discard, mut back) = (false, false);
-            let r = egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.heading("Discard your changes?");
+            let r = dialog(ctx, "unsaved", 380.0, |ui| {
+                title(ui, "Discard your changes?");
                 ui.label("They have not been saved.");
-                ui.horizontal(|ui| {
-                    discard = ui.button("Discard").clicked();
-                    back = ui.button("Back").clicked();
-                });
+                (discard, back) = decision(ui, true, "Discard", "Back");
             });
             if discard {
                 requests.push(Request::CloseTab);
@@ -369,209 +371,185 @@ impl Editor {
         }
     }
 
+    /// What is needed for every job is on the left, on top in a narrow window.
     fn form(&mut self, ui: &mut Ui, result: &Job, has_service: bool) {
-        let is_new = self.original.is_none();
-        section(ui, "Job", true, |ui| {
-            if is_new {
-                name_and_group(ui, &mut self.group, &mut self.key, &self.groups);
-            }
-            grid(ui, "job", |ui| {
-                text(ui, "Name", &mut self.job.name, "");
-                path(ui, "Source", &mut self.text.source, &self.browse_source);
-                path(ui, "Target", &mut self.text.target, &self.browse_target);
-                self.device(ui);
-                ui.label("");
-                ui.checkbox(&mut self.job.enabled, "Enabled");
-                ui.end_row();
-                lines(ui, "Notes", &mut self.job.notes, 2);
-                ui.label("Symbol");
-                ui.horizontal(|ui| {
-                    let current = match &self.job.icon {
-                        Some(i) => icon_text(ui, i, None).size(18.0),
-                        None => colored(ui, Tone::Weak, "none"),
-                    };
-                    ui.menu_button(current, |ui| icon_picker(ui, &mut self.job.icon))
-                        .response
-                        .on_hover_text("Shown in front of the name in the job list");
+        two_columns(ui, |ui, side| {
+            if side == 0 {
+                section(ui, "Job", |ui| self.basics(ui));
+                section(ui, "Automatic start", |ui| {
+                    self.automation(ui, result, has_service);
                 });
-                ui.end_row();
-            });
-            if let Some(f) = &self.job.imported_from {
-                ui.label(colored(
-                    ui,
-                    Tone::Weak,
-                    format!("Imported from {}", show(f)),
-                ));
+                section(ui, "Commands", |ui| self.commands(ui));
+                section(ui, "Metadata", |ui| self.metadata(ui));
+            } else {
+                section(ui, "Filter", |ui| self.filter(ui, result));
+                section(ui, "Comparison and deletion", |ui| self.comparison(ui));
+                section(ui, "Behaviour", |ui| self.behaviour(ui));
             }
-        });
-        let is_open = !self.opened.0.automation.is_default();
-        section(ui, "Automatic start", is_open, |ui| {
-            self.automation(ui, result, has_service);
-        });
-        section(ui, "Filter", true, |ui| self.filter(ui, result));
-        self.comparison(ui);
-        self.behaviour(ui);
-        section(ui, "Commands", !self.job.hooks.is_empty(), |ui| {
-            ui.label(
-                "One shell command per line. artsync asks before it executes them. \
-                 The result is in $ARTSYNC_STATUS.",
-            );
-            grid(ui, "hooks", |ui| {
-                lines(ui, "Before the scan", &mut self.text.pre, 2);
-                lines(ui, "After success", &mut self.text.post_success, 2);
-                lines(ui, "After an error", &mut self.text.post_error, 2);
-                lines(ui, "After every run", &mut self.text.post, 2);
-                number(
-                    ui,
-                    "Time limit",
-                    &mut self.job.hooks.timeout_s,
-                    " s",
-                    "0 = no limit",
-                );
-            });
         });
     }
 
+    fn basics(&mut self, ui: &mut Ui) {
+        if self.original.is_none() {
+            name_and_group(ui, &mut self.group, &mut self.key, &self.groups);
+        }
+        text(ui, "Name", &mut self.job.name, "");
+        path(ui, "Source", &mut self.text.source, &self.browse_source);
+        path(ui, "Target", &mut self.text.target, &self.browse_target);
+        self.device(ui);
+        check(ui, "Enabled", &mut self.job.enabled);
+        lines(ui, "Notes", &mut self.job.notes, 2);
+        row(ui, "Symbol", "", |ui, _| {
+            let current = match &self.job.icon {
+                Some(i) => icon_text(ui, i, None).size(18.0),
+                None => colored(ui, Tone::Weak, "none"),
+            };
+            ui.menu_button(current, |ui| icon_picker(ui, &mut self.job.icon))
+                .response
+                .on_hover_text("Shown in front of the name in the job list");
+        });
+        if let Some(f) = &self.job.imported_from {
+            note(ui, &format!("Imported from {}", show(f)));
+        }
+    }
+
+    fn commands(&mut self, ui: &mut Ui) {
+        note(
+            ui,
+            "One shell command per line. artsync asks before it executes them. \
+             The result is in $ARTSYNC_STATUS.",
+        );
+        lines(ui, "Before the scan", &mut self.text.pre, 2);
+        lines(ui, "After success", &mut self.text.post_success, 2);
+        lines(ui, "After an error", &mut self.text.post_error, 2);
+        lines(ui, "After every run", &mut self.text.post, 2);
+        let limit = &mut self.job.hooks.timeout_s;
+        number(ui, "Time limit", limit, " s", "0 = no limit");
+    }
+
     fn automation(&mut self, ui: &mut Ui, result: &Job, has_service: bool) {
-        ui.label(
+        note(
+            ui,
             "The job then runs without asking. If it violates a safety rule, e.g. too many \
              deletions or a missing disk, it is not executed, and you are notified.",
         );
         if !has_service {
-            ui.label(colored(
+            message(
                 ui,
                 Tone::Warn,
                 "This needs the background service, which is not running. \
                  \"artsync-daemon install\" sets it up.",
-            ));
-        }
-        grid(ui, "automation", |ui| {
-            self.text.schedule.show(ui);
-            choice(
-                ui,
-                "When the target device is connected",
-                &mut self.job.automation.on_connect,
-                &[
-                    (OnConnect::Nothing, "do nothing"),
-                    (OnConnect::Ask, "ask whether to run"),
-                    (OnConnect::Run, "run without asking"),
-                ],
             );
-            if !result.hooks.is_empty() {
-                let mut approved = self.job.automation.approves(&result.hooks);
-                ui.label("");
-                let r = ui.checkbox(
-                    &mut approved,
-                    "Execute the commands of this job without asking",
-                );
-                if r.changed() {
-                    self.job.automation.approved_commands =
-                        approved.then(|| result.hooks.fingerprint());
-                }
-                r.on_hover_text(
-                    "Applies to the commands as they are now. If they are changed, they have \
-                     to be approved again.",
-                );
-                ui.end_row();
-                let is_automatic = result.automation.schedule.is_some()
-                    || result.automation.on_connect != OnConnect::Nothing;
-                if is_automatic && !approved {
-                    ui.label("");
-                    ui.label(colored(
-                        ui,
-                        Tone::Warn,
-                        "Without this, the job does not start by itself.",
-                    ));
-                    ui.end_row();
-                }
-            }
-        });
+        }
+        self.text.schedule.show(ui);
+        choice(
+            ui,
+            "When the target device is connected",
+            "",
+            &mut self.job.automation.on_connect,
+            &[
+                (OnConnect::Nothing, "do nothing"),
+                (OnConnect::Ask, "ask whether to run"),
+                (OnConnect::Run, "run without asking"),
+            ],
+        );
+        if result.hooks.is_empty() {
+            return;
+        }
+        let mut approved = self.job.automation.approves(&result.hooks);
+        let label = "Execute the commands of this job without asking";
+        let r = check(ui, label, &mut approved);
+        if r.changed() {
+            self.job.automation.approved_commands = approved.then(|| result.hooks.fingerprint());
+        }
+        r.on_hover_text(
+            "Applies to the commands as they are now. If they are changed, they have \
+             to be approved again.",
+        );
+        let is_automatic = result.automation.schedule.is_some()
+            || result.automation.on_connect != OnConnect::Nothing;
+        if is_automatic && !approved {
+            unnamed(ui, |ui| {
+                let text = "Without this, the job does not start by itself.";
+                message(ui, Tone::Warn, text);
+            });
+        }
     }
 
     /// The device that the target must be on.
     fn device(&mut self, ui: &mut Ui) {
-        let l = ui.label("Target device");
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.text.uuid)
-                    .desired_width(300.0)
-                    .hint_text("any (UUID of the filesystem)"),
-            )
-            .labelled_by(l.id)
-            .on_hover_text("If given, the job only runs if the target is on this device");
-            egui::ComboBox::from_id_salt("volumes")
-                .selected_text("connected drives")
-                .width(180.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(self.text.uuid.is_empty(), "any device")
-                        .clicked()
-                    {
-                        self.text.uuid.clear();
+        row(ui, "Target device", "", |ui, id| {
+            ui.add(field(&mut self.text.uuid).hint_text("any (UUID of the filesystem)"))
+                .labelled_by(id)
+                .on_hover_text("If given, the job only runs if the target is on this device");
+            let drives = list(ui, "volumes", "connected drives", 300.0);
+            drives.show_ui(ui, |ui| {
+                let is_any = self.text.uuid.is_empty();
+                if ui.selectable_label(is_any, "any device").clicked() {
+                    self.text.uuid.clear();
+                }
+                for (point, fs, id) in &self.volumes {
+                    let uuid = id.trim_start_matches("uuid:");
+                    let r = ui.selectable_label(
+                        self.text.uuid == uuid,
+                        format!("{} ({fs})", show(point)),
+                    );
+                    if r.on_hover_text(uuid).clicked() {
+                        self.text.uuid = uuid.to_owned();
                     }
-                    for (point, fs, id) in &self.volumes {
-                        let uuid = id.trim_start_matches("uuid:");
-                        let r = ui.selectable_label(
-                            self.text.uuid == uuid,
-                            format!("{} ({fs})", show(point)),
-                        );
-                        if r.on_hover_text(uuid).clicked() {
-                            self.text.uuid = uuid.to_owned();
-                        }
-                    }
-                });
+                }
+            });
         });
-        ui.end_row();
     }
 
     fn filter(&mut self, ui: &mut Ui, result: &Job) {
         let f = &mut self.job.filter;
-        grid(ui, "filter", |ui| {
-            choice(
-                ui,
-                "Syntax",
-                &mut f.syntax,
-                &[
-                    (FilterSyntax::Glob, "Globs (only ** matches across folders)"),
-                    (FilterSyntax::Ffs, "FreeFileSync (* matches across folders)"),
-                ],
-            );
-            lines(ui, "Include", &mut self.text.include, 2);
-            lines(ui, "Exclude", &mut self.text.exclude, 6);
-            text(
-                ui,
-                "Smallest size",
-                &mut self.text.size_min,
-                "bytes, empty = no limit",
-            );
-            text(
-                ui,
-                "Largest size",
-                &mut self.text.size_max,
-                "bytes, empty = no limit",
-            );
-            check(
-                ui,
-                "Distinguish upper and lower case",
-                &mut f.case_sensitive,
-            );
-            check(
-                ui,
-                "Delete excluded entries in the target (otherwise they stay)",
-                &mut f.delete_excluded_in_target,
-            );
-        });
-        ui.horizontal(|ui| {
-            if ui
-                .button("Show what is excluded")
-                .on_hover_text("Scans the source with this filter; nothing is changed")
-                .clicked()
-            {
-                self.preview = Some(Preview::start(result, ui.ctx()));
-            }
-            if self.preview.is_some() && ui.button("Close the list").clicked() {
-                self.preview = None;
-            }
+        choice(
+            ui,
+            "Syntax",
+            "",
+            &mut f.syntax,
+            &[
+                (FilterSyntax::Glob, "Globs (only ** matches across folders)"),
+                (FilterSyntax::Ffs, "FreeFileSync (* matches across folders)"),
+            ],
+        );
+        lines(ui, "Include", &mut self.text.include, 2);
+        lines(ui, "Exclude", &mut self.text.exclude, 6);
+        text(
+            ui,
+            "Smallest size",
+            &mut self.text.size_min,
+            "bytes, empty = no limit",
+        );
+        text(
+            ui,
+            "Largest size",
+            &mut self.text.size_max,
+            "bytes, empty = no limit",
+        );
+        check(
+            ui,
+            "Distinguish upper and lower case",
+            &mut f.case_sensitive,
+        );
+        check(
+            ui,
+            "Delete excluded entries in the target (otherwise they stay)",
+            &mut f.delete_excluded_in_target,
+        );
+        unnamed(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, icon::COMPARE, "Show what is excluded")
+                    .on_hover_text("Scans the source with this filter; nothing is changed")
+                    .clicked()
+                {
+                    self.preview = Some(Preview::start(result, ui.ctx()));
+                }
+                if self.preview.is_some() && push(ui, "Close the list").clicked() {
+                    self.preview = None;
+                }
+            });
         });
         if let Some(p) = &self.preview {
             p.show(ui);
@@ -579,183 +557,180 @@ impl Editor {
     }
 
     fn comparison(&mut self, ui: &mut Ui) {
-        section(ui, "Comparison and deletion", false, |ui| {
-            let j = &mut self.job;
-            grid(ui, "compare", |ui| {
-                choice(
-                    ui,
-                    "Compare by",
-                    &mut j.compare.method,
-                    &[
-                        (CompareMethod::SizeMtime, "size and time"),
-                        (CompareMethod::SizeOnly, "size only"),
-                        (CompareMethod::Hash, "contents (reads everything)"),
-                    ],
-                );
-                ui.label("Tolerance for times");
-                ui.add(egui::DragValue::new(&mut j.compare.mtime_tolerance_ms).suffix(" ms"));
-                ui.end_row();
-                text(
-                    ui,
-                    "Ignored time shifts",
-                    &mut self.text.time_shifts,
-                    "hours, e.g. 1",
-                );
-                choice(
-                    ui,
-                    "Surplus entries in the target",
-                    &mut j.delete.mode,
-                    &[
-                        (DeleteMode::Delete, "delete"),
-                        (DeleteMode::Versioned, "move to a version directory"),
-                        (DeleteMode::Never, "keep"),
-                    ],
-                );
-                if j.delete.mode == DeleteMode::Versioned {
-                    text(
-                        ui,
-                        "Version directory",
-                        &mut self.text.version_dir,
-                        "name in the target, or a path",
-                    );
-                    check(
-                        ui,
-                        "Also keep versions of overwritten files",
-                        &mut j.delete.version_overwritten,
-                    );
-                    number(
-                        ui,
-                        "Keep versions for",
-                        &mut j.delete.keep_days,
-                        " days",
-                        "0 = forever",
-                    );
-                }
-                ui.label("Ask if more is deleted than");
-                ui.add(
-                    egui::DragValue::new(&mut j.safety.max_delete_percent)
-                        .range(0..=100)
-                        .suffix(" %"),
-                );
-                ui.end_row();
-                check(
-                    ui,
-                    "Do not run if the source is empty",
-                    &mut j.safety.abort_if_source_empty,
-                );
-            });
+        let j = &mut self.job;
+        choice(
+            ui,
+            "Compare by",
+            "",
+            &mut j.compare.method,
+            &[
+                (CompareMethod::SizeMtime, "size and time"),
+                (CompareMethod::SizeOnly, "size only"),
+                (CompareMethod::Hash, "contents (reads everything)"),
+            ],
+        );
+        row(ui, "Tolerance for times", "", |ui, id| {
+            let drag = egui::DragValue::new(&mut j.compare.mtime_tolerance_ms);
+            ui.add(drag.suffix(" ms")).labelled_by(id);
         });
+        text(
+            ui,
+            "Ignored time shifts",
+            &mut self.text.time_shifts,
+            "hours, e.g. 1",
+        );
+        choice(
+            ui,
+            "Surplus entries in the target",
+            "",
+            &mut j.delete.mode,
+            &[
+                (DeleteMode::Delete, "delete"),
+                (DeleteMode::Versioned, "move to a version directory"),
+                (DeleteMode::Never, "keep"),
+            ],
+        );
+        if j.delete.mode == DeleteMode::Versioned {
+            text(
+                ui,
+                "Version directory",
+                &mut self.text.version_dir,
+                "name in the target, or a path",
+            );
+            check(
+                ui,
+                "Also keep versions of overwritten files",
+                &mut j.delete.version_overwritten,
+            );
+            number(
+                ui,
+                "Keep versions for",
+                &mut j.delete.keep_days,
+                " days",
+                "0 = forever",
+            );
+        }
+        row(ui, "Ask if more is deleted than", "", |ui, id| {
+            let drag = egui::DragValue::new(&mut j.safety.max_delete_percent);
+            ui.add(drag.range(0..=100).suffix(" %")).labelled_by(id);
+        });
+        check(
+            ui,
+            "Do not run if the source is empty",
+            &mut j.safety.abort_if_source_empty,
+        );
+    }
+
+    fn metadata(&mut self, ui: &mut Ui) {
+        let m = &mut self.job.metadata;
+        check(ui, "Times", &mut m.times);
+        check(ui, "Permissions", &mut m.mode);
+        choice(
+            ui,
+            "Owner",
+            "",
+            &mut m.owner,
+            &[
+                (OwnerMode::Never, "do not keep"),
+                (OwnerMode::IfPossible, "keep if possible"),
+                (OwnerMode::Always, "always keep (needs root)"),
+            ],
+        );
+        check(ui, "Extended attributes", &mut m.xattr);
+        check(ui, "Access control lists", &mut m.acl);
     }
 
     fn behaviour(&mut self, ui: &mut Ui) {
-        section(ui, "Metadata", false, |ui| {
-            let m = &mut self.job.metadata;
-            grid(ui, "metadata", |ui| {
-                check(ui, "Times", &mut m.times);
-                check(ui, "Permissions", &mut m.mode);
-                choice(
-                    ui,
-                    "Owner",
-                    &mut m.owner,
-                    &[
-                        (OwnerMode::Never, "do not keep"),
-                        (OwnerMode::IfPossible, "keep if possible"),
-                        (OwnerMode::Always, "always keep (needs root)"),
-                    ],
-                );
-                check(ui, "Extended attributes", &mut m.xattr);
-                check(ui, "Access control lists", &mut m.acl);
-            });
-        });
-        section(ui, "Behaviour", false, |ui| {
-            let b = &mut self.job.behaviour;
-            grid(ui, "behaviour", |ui| {
-                choice(
-                    ui,
-                    "Symbolic links",
-                    &mut b.symlinks,
-                    &[
-                        (SymlinkMode::CopyLink, "copy as links"),
-                        (SymlinkMode::Follow, "copy what they point to"),
-                        (SymlinkMode::Skip, "skip"),
-                    ],
-                );
-                check(ui, "Keep hard links", &mut b.hardlinks);
-                check(ui, "Stay on one filesystem", &mut b.one_filesystem);
-                number(
-                    ui,
-                    "Parallel copies",
-                    &mut b.parallel_copies,
-                    "",
-                    "1 or 2 for hard disks",
-                );
-                choice(
-                    ui,
-                    "Write to the device",
-                    &mut b.fsync,
-                    &[
-                        (FsyncMode::EndOfRun, "at the end of the run"),
-                        (FsyncMode::PerFile, "after every file"),
-                        (FsyncMode::Off, "do not wait"),
-                    ],
-                );
-                choice(
-                    ui,
-                    "If the target is full",
-                    &mut b.on_target_full,
-                    &[
-                        (OnTargetFull::Pause, "pause"),
-                        (OnTargetFull::Abort, "end the run"),
-                    ],
-                );
-                choice(
-                    ui,
-                    "Slow target",
-                    &mut b.slow_target,
-                    &[
-                        (SlowTarget::Off, "write normally"),
-                        (SlowTarget::Auto, "recognize automatically"),
-                        (SlowTarget::Bounded, "write in blocks"),
-                        (SlowTarget::Smr, "disk with SMR: also wait"),
-                    ],
-                );
-                if b.slow_target != SlowTarget::Off {
-                    number(ui, "Block size", &mut b.slow_block_mib, " MiB", "");
-                    number(ui, "Wait", &mut b.slow_pause_s, " s", "");
-                }
-                check(
-                    ui,
-                    "Verify: read every copy again and compare it",
-                    &mut b.verify,
-                );
-                check(
-                    ui,
-                    "Fast mode: do not scan the target in every run",
-                    &mut b.fast_mode,
-                );
-                if b.fast_mode {
-                    number(
-                        ui,
-                        "Scan it in every n-th run",
-                        &mut b.full_scan_every,
-                        "",
-                        "",
-                    );
-                }
-                number(ui, "Repeat after errors", &mut b.retry, " times", "");
-                number(ui, "Wait before repeating", &mut b.retry_delay_s, " s", "");
-                choice(
-                    ui,
-                    "Logs of successful runs",
-                    &mut self.job.logs.keep_successful,
-                    &[
-                        (None, "as in the global settings"),
-                        (Some(true), "keep"),
-                        (Some(false), "discard"),
-                    ],
-                );
-            });
-        });
+        let b = &mut self.job.behaviour;
+        choice(
+            ui,
+            "Symbolic links",
+            "",
+            &mut b.symlinks,
+            &[
+                (SymlinkMode::CopyLink, "copy as links"),
+                (SymlinkMode::Follow, "copy what they point to"),
+                (SymlinkMode::Skip, "skip"),
+            ],
+        );
+        check(ui, "Keep hard links", &mut b.hardlinks);
+        check(ui, "Stay on one filesystem", &mut b.one_filesystem);
+        number(
+            ui,
+            "Parallel copies",
+            &mut b.parallel_copies,
+            "",
+            "1 or 2 for hard disks",
+        );
+        choice(
+            ui,
+            "Write to the device",
+            "",
+            &mut b.fsync,
+            &[
+                (FsyncMode::EndOfRun, "at the end of the run"),
+                (FsyncMode::PerFile, "after every file"),
+                (FsyncMode::Off, "do not wait"),
+            ],
+        );
+        choice(
+            ui,
+            "If the target is full",
+            "",
+            &mut b.on_target_full,
+            &[
+                (OnTargetFull::Pause, "pause"),
+                (OnTargetFull::Abort, "end the run"),
+            ],
+        );
+        choice(
+            ui,
+            "Slow target",
+            "",
+            &mut b.slow_target,
+            &[
+                (SlowTarget::Off, "write normally"),
+                (SlowTarget::Auto, "recognize automatically"),
+                (SlowTarget::Bounded, "write in blocks"),
+                (SlowTarget::Smr, "disk with SMR: also wait"),
+            ],
+        );
+        if b.slow_target != SlowTarget::Off {
+            number(ui, "Block size", &mut b.slow_block_mib, " MiB", "");
+            number(ui, "Wait", &mut b.slow_pause_s, " s", "");
+        }
+        check(
+            ui,
+            "Verify: read every copy again and compare it",
+            &mut b.verify,
+        );
+        check(
+            ui,
+            "Fast mode: do not scan the target in every run",
+            &mut b.fast_mode,
+        );
+        if b.fast_mode {
+            number(
+                ui,
+                "Scan it in every n-th run",
+                &mut b.full_scan_every,
+                "",
+                "",
+            );
+        }
+        number(ui, "Repeat after errors", &mut b.retry, " times", "");
+        number(ui, "Wait before repeating", &mut b.retry_delay_s, " s", "");
+        choice(
+            ui,
+            "Logs of successful runs",
+            "",
+            &mut self.job.logs.keep_successful,
+            &[
+                (None, "as in the global settings"),
+                (Some(true), "keep"),
+                (Some(false), "discard"),
+            ],
+        );
     }
 }
 
@@ -789,7 +764,7 @@ impl Preview {
                     .request_repaint_after(std::time::Duration::from_millis(250));
             }
             Some(Err(e)) => {
-                ui.label(colored(ui, Tone::Bad, visible(e)));
+                message(ui, Tone::Bad, visible(e));
             }
             Some(Ok(x)) => {
                 ui.label(format!(
@@ -833,89 +808,4 @@ fn excluded(job: &Job, control: &ScanControl) -> Result<Excluded, String> {
         included: r.stats.entries(),
         paths,
     })
-}
-
-fn section(ui: &mut Ui, title: &str, open: bool, add: impl FnOnce(&mut Ui)) {
-    egui::CollapsingHeader::new(egui::RichText::new(title).strong())
-        .default_open(open)
-        .show(ui, add);
-}
-
-fn grid(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Grid::new(id)
-        .num_columns(2)
-        .min_col_width(190.0)
-        .spacing([12.0, 6.0])
-        .show(ui, add);
-}
-
-fn text(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
-    let l = ui.label(label);
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(hint)
-            .desired_width(420.0),
-    )
-    .labelled_by(l.id);
-    ui.end_row();
-}
-
-fn lines(ui: &mut Ui, label: &str, value: &mut String, rows: usize) {
-    let l = ui.label(label);
-    ui.add(
-        egui::TextEdit::multiline(value)
-            .desired_rows(rows)
-            .desired_width(420.0)
-            .code_editor(),
-    )
-    .labelled_by(l.id);
-    ui.end_row();
-}
-
-fn path(ui: &mut Ui, label: &str, value: &mut String, dialog: &FolderDialog) {
-    let l = ui.label(label);
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(value).desired_width(420.0))
-            .labelled_by(l.id);
-        if ui.button("Browse…").clicked() {
-            dialog.open(value.as_ref(), ui.ctx());
-        }
-    });
-    ui.end_row();
-}
-
-fn check(ui: &mut Ui, label: &str, value: &mut bool) {
-    ui.label("");
-    ui.checkbox(value, label);
-    ui.end_row();
-}
-
-fn number(ui: &mut Ui, label: &str, value: &mut u32, suffix: &str, hint: &str) {
-    let l = ui.label(label);
-    let r = ui
-        .add(egui::DragValue::new(value).suffix(suffix))
-        .labelled_by(l.id);
-    if !hint.is_empty() {
-        r.on_hover_text(hint);
-    }
-    ui.end_row();
-}
-
-fn choice<T: PartialEq + Copy>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str)]) {
-    let l = ui.label(label);
-    let current = options
-        .iter()
-        .find(|(v, _)| v == value)
-        .map_or("?", |o| o.1);
-    egui::ComboBox::from_id_salt(label)
-        .selected_text(current)
-        .width(260.0)
-        .show_ui(ui, |ui| {
-            for (v, name) in options {
-                ui.selectable_value(value, *v, *name);
-            }
-        })
-        .response
-        .labelled_by(l.id);
-    ui.end_row();
 }
