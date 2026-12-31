@@ -1,3 +1,14 @@
+artsync (0.2.0-3) unstable; urgency=low
+
+  * New layout like artQSurround and artRecord: header with navigation, cards,
+    warm colors. Settings, editor and dialogs have the same form; the editor
+    shows all sections at once. All pages fit into small windows.
+  * Jobs without a successful run for more than 7 days are marked in the job
+    list, and groups show how many there are. The number of days is in the
+    settings and can be different for every group.
+
+ -- elli-one <elli-one@users.noreply.github.com>  Thu, 31 Dec 2026 14:52:27 +0000
+
 artsync (0.2.0-2) unstable; urgency=low
 
   * The window opens although the graphics driver does not work, for example
